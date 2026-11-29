@@ -1,0 +1,486 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
+import {
+  createDefaultConfig,
+  createDefaultNotificationHealth,
+  createDefaultWatchdogState,
+} from '../../src/shared/schemas.js';
+import type {
+  Event,
+  ExtensionRequest,
+  ExtensionResponse,
+  ExtensionRuntimeState,
+  LocalIncidentRecord,
+  TimelineEntry,
+} from '../../src/shared/types.js';
+import { SidePanelApp } from '../../src/ui/sidepanel/SidePanelApp.js';
+
+function createRuntimeState(
+  incidentsById: Record<string, LocalIncidentRecord>,
+): ExtensionRuntimeState {
+  return {
+    config: {
+      ...createDefaultConfig(),
+      proxyConfig: { mode: 'scoped', scheme: 'SOCKS5', host: 'proxy.corp.internal', port: 1080 },
+      teamAliases: { 'team-pay': 'Payments SRE' },
+    },
+    hasSecrets: { apiKeyPassword: true, proxyPassword: false },
+    incidentsById,
+    watchdog: {
+      ...createDefaultWatchdogState(),
+      lastSuccessAt: new Date(Date.now() - 8000).toISOString(),
+    },
+    notificationHealth: {
+      ...createDefaultNotificationHealth(),
+      platform: 'mac',
+      desktopDeliveryStatus: 'blocked_suspected',
+    },
+    pollLogs: [],
+    cachedIncidentAttributes: [],
+    cachedEventAttributes: [],
+  };
+}
+
+function createIncidents(): Record<string, LocalIncidentRecord> {
+  const now = Date.now();
+  return {
+    'inc-checkout': {
+      incident: {
+        id: 'inc-checkout',
+        displayId: 'INC-94821',
+        summary: 'Primary Checkout PostgreSQL write pool exhausted in eu-de',
+        priority: 1,
+        state: 'assignedToTeam',
+        owner: '-',
+        team: 'team-pay',
+        createdTime: new Date(now - 300_000).toISOString(),
+        escalationTime: new Date(now + 222_000).toISOString(),
+        eventSources: ['Prometheus'],
+        resource: { displayName: 'checkout-db', name: 'prod-checkout-db-01' },
+        urls: [
+          {
+            url: 'https://runbooks.corp.internal/checkout-db/failover',
+            description: 'Checkout DB Failover & Pool Drain',
+          },
+        ],
+      },
+      triageBucket: 'triggered',
+      localAckedAt: null,
+      snoozedUntil: null,
+      firstSeenAt: new Date(now - 300_000).toISOString(),
+      lastAlertedAt: null,
+      notes: [
+        {
+          id: 'note-1',
+          createdAt: '2026-11-29T16:33:00.000Z',
+          text: 'Checked pg_stat_activity: 410 idle-in-transaction sessions.',
+        },
+      ],
+    },
+    'inc-kafka': {
+      incident: {
+        id: 'inc-kafka',
+        displayId: 'INC-94819',
+        summary: 'Kafka consumer lag on billing-settlement-eu exceeding 45k',
+        priority: 2,
+        state: 'inProgress',
+        owner: 'anton.k',
+        team: 'Core Platform',
+        createdTime: new Date(now - 600_000).toISOString(),
+        eventSources: ['Alertmanager'],
+        resource: { name: 'billing-kafka' },
+      },
+      triageBucket: 'acknowledged',
+      localAckedAt: new Date(now - 120_000).toISOString(),
+      localAckedBy: 'anton.k',
+      snoozedUntil: null,
+      firstSeenAt: new Date(now - 600_000).toISOString(),
+      lastAlertedAt: null,
+      notes: [],
+    },
+  };
+}
+
+const CHECKOUT_EVENTS: readonly Event[] = [
+  {
+    id: 'ev-1',
+    summary: 'pgbouncer_pool_waiting_clients > 250',
+    severity: 100,
+    flapping: true,
+    resource: { displayName: 'prod-checkout-db-01', name: 'checkout-db' },
+    runbook: 'https://runbooks.corp.internal/checkout-db/idle-tx',
+    urls: [{ url: 'https://kibana.corp.internal/checkout', description: 'Kibana Logs' }],
+  },
+];
+
+const CHECKOUT_TIMELINE: readonly TimelineEntry[] = [
+  {
+    id: 'tl-1',
+    type: 'created',
+    timestamp: '2026-11-29T16:30:15.000Z',
+    policyName: 'P1-Checkout-SLO',
+    description: 'Triggered by Policy P1-Checkout-SLO',
+  },
+  {
+    id: 'tl-2',
+    type: 'ownerchange',
+    timestamp: '2026-11-29T16:32:18.000Z',
+    team: 'Payments SRE',
+    owner: 'anton.k',
+  },
+];
+
+const KAFKA_EVENTS: readonly Event[] = [
+  {
+    id: 'ev-k1',
+    summary: 'billing-worker-v3 lag > 25k',
+    severity: 80,
+    flapping: false,
+    resource: { name: 'billing-kafka' },
+    runbook: [
+      { name: 'Kafka Partition Rebalance', url: 'https://runbooks.corp.internal/kafka/rebalance' },
+    ],
+  },
+];
+
+const KAFKA_TIMELINE: readonly TimelineEntry[] = [
+  {
+    id: 'tl-k1',
+    type: 'comment',
+    timestamp: '2026-11-29T16:28:00.000Z',
+    commentBy: 'anton.k',
+    comment: 'Scaling consumer pods to 12',
+  },
+  {
+    id: 'tl-k2',
+    type: 'statechange',
+    timestamp: '2026-11-29T16:29:00.000Z',
+    newState: 'inProgress',
+  },
+];
+
+describe('SidePanelApp', () => {
+  const originalChrome = (globalThis as { chrome?: typeof chrome }).chrome;
+  const originalClipboard = navigator.clipboard;
+
+  afterEach(() => {
+    if (originalChrome === undefined) {
+      delete (globalThis as { chrome?: unknown }).chrome;
+    } else {
+      (globalThis as { chrome?: typeof chrome }).chrome = originalChrome;
+    }
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: originalClipboard,
+    });
+    delete document.documentElement.dataset['theme'];
+    vi.restoreAllMocks();
+  });
+
+  it('requests opt-in tabs permission, tracks tab switch listeners, matches active tab domain to runbooks, and fetches events & timeline lazily', async () => {
+    const user = userEvent.setup();
+    const state = createRuntimeState(createIncidents());
+    const requestPermission = vi.fn().mockResolvedValue(true);
+    const tabsQuery = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { url: 'https://grafana.corp.internal/d/checkout-db', title: 'Checkout DB Pool' },
+      ])
+      .mockResolvedValue([
+        { url: 'https://kafka-ui.corp.internal/clusters/billing-kafka', title: 'Kafka UI' },
+      ]);
+    const createTab = vi.fn().mockResolvedValue({ id: 99 });
+
+    let onActivatedCb: (() => void) | undefined;
+    let onUpdatedCb:
+      | ((tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void)
+      | undefined;
+
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        getURL: (p: string) => `chrome-extension://id/${p}`,
+        openOptionsPage: vi.fn().mockResolvedValue(undefined),
+      },
+      permissions: {
+        contains: vi.fn().mockResolvedValue(false),
+        request: requestPermission,
+      },
+      tabs: {
+        query: tabsQuery,
+        create: createTab,
+        onActivated: {
+          addListener: vi.fn((fn: () => void) => {
+            onActivatedCb = fn;
+          }),
+          removeListener: vi.fn(),
+        },
+        onUpdated: {
+          addListener: vi.fn((fn: NonNullable<typeof onUpdatedCb>) => {
+            onUpdatedCb = fn;
+          }),
+          removeListener: vi.fn(),
+        },
+      },
+    };
+
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        if (req.incidentId === 'inc-checkout') {
+          return Promise.resolve({
+            ok: true,
+            type: 'FETCH_INCIDENT_DETAILS',
+            incidentId: req.incidentId,
+            events: CHECKOUT_EVENTS,
+            timeline: CHECKOUT_TIMELINE,
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: KAFKA_EVENTS,
+          timeline: KAFKA_TIMELINE,
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state });
+    });
+
+    const { container } = render(<SidePanelApp initialState={state} requestHandler={reqHandler} />);
+
+    expect(screen.getByText('TAB CONTEXT · OPT-IN')).toBeInTheDocument();
+    expect(screen.getByText('macOS DND may hide alerts')).toBeInTheDocument();
+
+    // Lazy details fetch for selected incident (inc-checkout)
+    await waitFor(() => {
+      expect(screen.getByText('pgbouncer_pool_waiting_clients > 250')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/FLAPPING/)).toBeInTheDocument();
+    expect(
+      screen.getByText('[P1-Checkout-SLO] Triggered by Policy P1-Checkout-SLO'),
+    ).toBeInTheDocument();
+
+    // Enable optional tabs permission
+    await user.click(screen.getByRole('button', { name: 'Enable Tab Context' }));
+    await waitFor(() => {
+      expect(screen.getByText('TAB CONTEXT · checkout-db')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Matched')).toBeInTheDocument();
+    expect(
+      screen.getAllByRole('link', { name: /Checkout DB Failover & Pool Drain/i }).length,
+    ).toBeGreaterThan(0);
+
+    // Fire tab change listeners (onActivated & onUpdated)
+    await act(async () => {
+      onActivatedCb?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('TAB CONTEXT · billing-kafka')).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      onUpdatedCb?.(1, { status: 'complete' }, { active: true } as chrome.tabs.Tab);
+      await Promise.resolve();
+    });
+
+    // Switch to second incident and verify lazy timeline + RunbookRef[] rendering
+    await user.click(screen.getByRole('button', { name: /INC-94819/i }));
+    await waitFor(() => {
+      expect(screen.getByText('@anton.k: Scaling consumer pods to 12')).toBeInTheDocument();
+    });
+    expect(screen.getByText('State -> inProgress')).toBeInTheDocument();
+    expect(
+      screen.getAllByRole('link', { name: /Kafka Partition Rebalance/i }).length,
+    ).toBeGreaterThan(0);
+
+    // Force refresh details
+    await user.click(screen.getByRole('button', { name: 'Refresh details' }));
+    expect(reqHandler).toHaveBeenCalledWith({
+      type: 'FETCH_INCIDENT_DETAILS',
+      incidentId: 'inc-kafka',
+      forceRefresh: true,
+    });
+
+    // NotificationBanner default openOptions (#alerts) + dismiss
+    await user.click(screen.getByRole('button', { name: 'Fix Alerts →' }));
+    await waitFor(() => {
+      expect(createTab).toHaveBeenCalledWith({
+        url: 'chrome-extension://id/src/ui/options/options.html#alerts',
+      });
+    });
+    await user.click(screen.getByRole('button', { name: 'Dismiss notification warning' }));
+    expect(screen.queryByText('macOS DND may hide alerts')).not.toBeInTheDocument();
+
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('filters incidents with fuzzy search, adds local notes, copies Markdown, and dispatches Ack & Resolve', async () => {
+    const user = userEvent.setup();
+    let currentState = createRuntimeState(createIncidents());
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const onOpenOptions = vi.fn();
+    const onOpenUrl = vi.fn();
+
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: CHECKOUT_EVENTS,
+          timeline: CHECKOUT_TIMELINE,
+        });
+      }
+      if (req.type === 'ADD_INCIDENT_NOTE') {
+        return Promise.resolve({
+          ok: true,
+          type: 'ADD_INCIDENT_NOTE',
+          incidentId: req.incidentId,
+          note: {
+            id: 'note-2',
+            createdAt: '2026-11-29T16:40:00.000Z',
+            text: req.text,
+          },
+        });
+      }
+      if (req.type === 'ACK_INCIDENT') {
+        const rec = currentState.incidentsById[req.incidentId];
+        if (rec !== undefined) {
+          currentState = {
+            ...currentState,
+            incidentsById: {
+              ...currentState.incidentsById,
+              [req.incidentId]: {
+                ...rec,
+                triageBucket: 'acknowledged',
+                localAckedAt: new Date().toISOString(),
+              },
+            },
+          };
+        }
+        return Promise.resolve({
+          ok: true,
+          type: 'ACK_INCIDENT',
+          incidentId: req.incidentId,
+          state: currentState,
+        });
+      }
+      if (req.type === 'RESOLVE_INCIDENT') {
+        const rec = currentState.incidentsById[req.incidentId];
+        if (rec !== undefined) {
+          currentState = {
+            ...currentState,
+            incidentsById: {
+              ...currentState.incidentsById,
+              [req.incidentId]: { ...rec, triageBucket: 'resolved' },
+            },
+          };
+        }
+        return Promise.resolve({
+          ok: true,
+          type: 'RESOLVE_INCIDENT',
+          incidentId: req.incidentId,
+          state: currentState,
+        });
+      }
+      if (req.type === 'POLL_NOW') {
+        return Promise.resolve({ ok: true, type: 'POLL_NOW', state: currentState });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state: currentState });
+    });
+
+    const { container } = render(
+      <SidePanelApp
+        initialState={currentState}
+        requestHandler={reqHandler}
+        initialTabsPermission={true}
+        initialActiveTab={{ url: 'https://unknown.corp/home', title: 'Home' }}
+        onOpenOptions={onOpenOptions}
+        onOpenUrl={onOpenUrl}
+      />,
+    );
+
+    expect(screen.getByText('No match')).toBeInTheDocument();
+
+    // Wait for initial details fetch
+    await waitFor(() => {
+      expect(screen.getByText('EVENTS (1)')).toBeInTheDocument();
+    });
+
+    // Add local note
+    const noteInput = screen.getByLabelText('Add incident note');
+    await user.type(noteInput, 'Restarted checkout-worker-7f9b');
+    await user.click(screen.getByRole('button', { name: 'Add' }));
+    expect(reqHandler).toHaveBeenCalledWith({
+      type: 'ADD_INCIDENT_NOTE',
+      incidentId: 'inc-checkout',
+      text: 'Restarted checkout-worker-7f9b',
+    });
+    expect(screen.getByText('Restarted checkout-worker-7f9b')).toBeInTheDocument();
+
+    // Copy Markdown
+    await user.click(screen.getByRole('button', { name: 'Copy Markdown' }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copiedMd = String(writeText.mock.calls[0]?.[0] ?? '');
+    expect(copiedMd).toContain('## INC-94821 (P1) — checkout-db');
+    expect(copiedMd).toContain('Restarted checkout-worker-7f9b');
+    expect(screen.getByText('Copied!')).toBeInTheDocument();
+
+    // Fuzzy search filtering + highlight + empty search result
+    const searchInput = screen.getByLabelText('Fuzzy search active incidents');
+    await user.type(searchInput, 'kfk');
+    expect(container.querySelectorAll('mark.fuzzy-hl').length).toBeGreaterThan(0);
+    await user.clear(searchInput);
+    await user.type(searchInput, 'nomatchxyz');
+    expect(screen.getByText(/No active incidents match/)).toBeInTheDocument();
+    await user.clear(searchInput);
+
+    // Triage actions & external navigation
+    await user.click(screen.getByRole('button', { name: 'Open Incident ↗' }));
+    expect(onOpenUrl).toHaveBeenCalledWith('https://oncallmanager.ibm.com/incidents/inc-checkout');
+
+    await user.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    expect(reqHandler).toHaveBeenCalledWith({
+      type: 'ACK_INCIDENT',
+      incidentId: 'inc-checkout',
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Resolve' }));
+    expect(reqHandler).toHaveBeenCalledWith({
+      type: 'RESOLVE_INCIDENT',
+      incidentId: 'inc-checkout',
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Poll now' }));
+    expect(reqHandler).toHaveBeenCalledWith({ type: 'POLL_NOW' });
+
+    await user.click(screen.getByRole('button', { name: 'Options' }));
+    expect(onOpenOptions).toHaveBeenCalledWith(undefined);
+  });
+
+  it('handles load failure and retry cleanly', async () => {
+    const state = createRuntimeState({});
+    const reqHandler = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: 'Failed to load workspace' })
+      .mockResolvedValueOnce({ ok: true, type: 'GET_STATE', state });
+
+    render(<SidePanelApp requestHandler={reqHandler} />);
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load workspace')).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'Retry' }).click();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('No active incidents in queue.')).toBeInTheDocument();
+  });
+});

@@ -1,0 +1,159 @@
+@import 'tailwindcss';
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --ext-bg: #0c0d10;
+  --ext-surface: #111318;
+  --ext-surface-2: #171a21;
+  --ext-hover: #1b1f27;
+  --ext-focus-bg: #1e232d;
+  --ext-footer: #0f1116;
+  --ext-chrome: #1a1c22;
+  --ext-hairline: rgba(255, 255, 255, 0.085);
+  --ext-hairline-strong: rgba(255, 255, 255, 0.16);
+  --ext-fg: #eceef2;
+  --ext-fg-2: #b4bac6;
+  --ext-muted: #7c8494;
+  --ext-input: #0a0b0e;
+  --ext-ring: #60a5fa;
+  --ext-action-bg: #eceef2;
+  --ext-action-fg: #0c0d10;
+  --ext-urgent: #f87171;
+  --ext-urgent-strong: #dc2626;
+  --ext-urgent-wash: rgba(239, 68, 68, 0.045);
+  --ext-urgent-wash-hover: rgba(239, 68, 68, 0.085);
+  --ext-warn: #f59e0b;
+  --ext-warn-wash: rgba(245, 158, 11, 0.06);
+  --ext-ok: #34d399;
+  --ext-hl-bg: rgba(96, 165, 250, 0.22);
+  --ext-hl-fg: #93c5fd;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --ext-bg: #ffffff;
+  --ext-surface: #fafafa;
+  --ext-surface-2: #f3f4f6;
+  --ext-hover: #f4f5f7;
+  --ext-focus-bg: #eef2f7;
+  --ext-footer: #f7f8fa;
+  --ext-chrome: #ebedf0;
+  --ext-hairline: rgba(15, 23, 42, 0.09);
+  --ext-hairline-strong: rgba(15, 23, 42, 0.18);
+  --ext-fg: #111318;
+  --ext-fg-2: #3b4252;
+  --ext-muted: #646d7e;
+  --ext-input: #ffffff;
+  --ext-ring: #2563eb;
+  --ext-action-bg: #111318;
+  --ext-action-fg: #ffffff;
+  --ext-urgent: #dc2626;
+  --ext-urgent-strong: #b91c1c;
+  --ext-urgent-wash: rgba(220, 38, 38, 0.038);
+  --ext-urgent-wash-hover: rgba(220, 38, 38, 0.075);
+  --ext-warn: #b45309;
+  --ext-warn-wash: rgba(217, 119, 6, 0.06);
+  --ext-ok: #15803d;
+  --ext-hl-bg: rgba(37, 99, 235, 0.14);
+  --ext-hl-fg: #1d4ed8;
+}
+
+html,
+body {
+  background-color: var(--ext-bg);
+  color: var(--ext-fg);
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono-ops {
+  font-family:
+    'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.ext-row {
+  background-color: transparent;
+}
+
+.ext-row:hover {
+  background-color: var(--ext-hover);
+}
+
+.ext-row-urgent {
+  background-color: var(--ext-urgent-wash);
+}
+
+.ext-row-urgent:hover {
+  background-color: var(--ext-urgent-wash-hover);
+}
+
+.ext-row-focused {
+  background-color: var(--ext-focus-bg) !important;
+  outline: 1.5px solid var(--ext-ring);
+  outline-offset: -1.5px;
+}
+
+.fuzzy-hl {
+  background: var(--ext-hl-bg);
+  color: var(--ext-hl-fg);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+:where(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--ext-ring);
+  outline-offset: 1px;
+}
+
+.ext-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.ext-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ext-scroll::-webkit-scrollbar-thumb {
+  background: var(--ext-hairline-strong);
+  border-radius: 2px;
+}
+
+@keyframes syncBar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.sync-progress {
+  animation: syncBar 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .sync-progress {
+    animation: none !important;
+    transform: none !important;
+    width: 100% !important;
+  }
+}

@@ -1,0 +1,1159 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type SyntheticEvent,
+} from 'react';
+import { searchIncidents } from '../../shared/fuzzy-search.js';
+import type {
+  Event,
+  ExtensionRequest,
+  ExtensionResponse,
+  ExtensionRuntimeState,
+  LocalIncidentRecord,
+  TimelineEntry,
+} from '../../shared/types.js';
+import { HighlightText } from '../components/HighlightText.js';
+import {
+  buildIncidentWebUrl,
+  formatEscalationLabel,
+  formatProxyModeTag,
+  getChromeApi,
+  openExtensionOptionsPage,
+  openExternalUrl,
+  sanitizeExternalUrl,
+  toSearchableIncidents,
+  type SearchableIncidentRecord,
+} from '../components/IncidentRow.js';
+import { NotificationBanner } from '../components/NotificationBanner.js';
+import {
+  applyThemePreference,
+  sendExtensionRequest,
+  subscribeStateUpdates,
+} from '../runtime-client.js';
+
+export interface ActiveTabInfo {
+  readonly url: string;
+  readonly title?: string | undefined;
+}
+
+export interface SidePanelAppProps {
+  readonly initialState?: ExtensionRuntimeState | undefined;
+  readonly requestHandler?: ((req: ExtensionRequest) => Promise<ExtensionResponse>) | undefined;
+  readonly onOpenOptions?: ((hash?: string) => void) | undefined;
+  readonly onOpenUrl?: ((url: string) => void) | undefined;
+  readonly initialTabsPermission?: boolean | undefined;
+  readonly initialActiveTab?: ActiveTabInfo | null | undefined;
+}
+
+interface ContextualRunbookLink {
+  readonly label: string;
+  readonly url: string;
+}
+
+interface TabMatchResult {
+  readonly hostname: string;
+  readonly matchedService: string | null;
+  readonly matchedIncidentId: string | null;
+  readonly runbooks: readonly ContextualRunbookLink[];
+}
+
+interface IncidentDetailsCacheEntry {
+  readonly events: readonly Event[];
+  readonly timeline: readonly TimelineEntry[];
+}
+
+function extractRunbooksFromRecord(
+  record: LocalIncidentRecord,
+  eventsOverride?: readonly Event[],
+): readonly ContextualRunbookLink[] {
+  const seen = new Set<string>();
+  const links: ContextualRunbookLink[] = [];
+
+  const pushLink = (rawUrl: string | undefined, label: string | undefined): void => {
+    const safeUrl = sanitizeExternalUrl(rawUrl);
+    if (safeUrl === undefined || seen.has(safeUrl)) {
+      return;
+    }
+    seen.add(safeUrl);
+    links.push({
+      label: label !== undefined && label.trim().length > 0 ? label.trim() : safeUrl,
+      url: safeUrl,
+    });
+  };
+
+  if (record.incident.urls !== undefined) {
+    for (const u of record.incident.urls) {
+      pushLink(u.url, u.description);
+    }
+  }
+
+  const events = eventsOverride ?? record.cachedEvents ?? [];
+  for (const event of events) {
+    if (event.urls !== undefined) {
+      for (const u of event.urls) {
+        pushLink(u.url, u.description);
+      }
+    }
+    if (typeof event.runbook === 'string') {
+      pushLink(event.runbook, `Runbook (${event.resource?.name ?? record.incident.displayId})`);
+    } else if (event.runbook !== undefined) {
+      for (const rb of event.runbook) {
+        pushLink(rb.url, rb.name ?? rb.description);
+      }
+    }
+  }
+
+  return links;
+}
+
+function tokenizeUrlContext(tab: ActiveTabInfo): {
+  hostname: string;
+  tokens: readonly string[];
+} {
+  try {
+    const parsed = new URL(tab.url);
+    const raw =
+      `${parsed.hostname} ${parsed.pathname} ${parsed.search} ${tab.title ?? ''}`.toLowerCase();
+    const parts = raw
+      .split(/[^a-z0-9-]+/)
+      .filter((tok) => tok.length >= 3 && tok !== 'https' && tok !== 'http' && tok !== 'www');
+    return { hostname: parsed.hostname, tokens: Array.from(new Set(parts)) };
+  } catch {
+    return { hostname: tab.url, tokens: [] };
+  }
+}
+
+function matchActiveTabContext(
+  tab: ActiveTabInfo | null,
+  items: readonly SearchableIncidentRecord[],
+  detailsById: Readonly<Record<string, IncidentDetailsCacheEntry>>,
+): TabMatchResult | null {
+  if (tab === null || tab.url.trim().length === 0) {
+    return null;
+  }
+
+  const { hostname, tokens } = tokenizeUrlContext(tab);
+  if (tokens.length === 0) {
+    return { hostname, matchedService: null, matchedIncidentId: null, runbooks: [] };
+  }
+
+  let bestScore = 0;
+  let bestItem: SearchableIncidentRecord | null = null;
+
+  for (const item of items) {
+    const events = detailsById[item.id]?.events ?? item.record.cachedEvents ?? [];
+    const haystack = [
+      item.service,
+      item.summary,
+      item.displayId,
+      item.teamAlias,
+      ...item.eventSources,
+      ...events.map(
+        (e) => `${e.summary} ${e.resource?.name ?? ''} ${e.resource?.displayName ?? ''}`,
+      ),
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    let score = 0;
+    const serviceLower = item.service.toLowerCase();
+    for (const token of tokens) {
+      if (serviceLower.includes(token)) {
+        score += 4;
+      } else if (haystack.includes(token)) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestItem = item;
+    }
+  }
+
+  if (bestItem === null) {
+    return { hostname, matchedService: null, matchedIncidentId: null, runbooks: [] };
+  }
+
+  const runbooks = extractRunbooksFromRecord(bestItem.record, detailsById[bestItem.id]?.events);
+
+  return {
+    hostname,
+    matchedService: bestItem.service,
+    matchedIncidentId: bestItem.id,
+    runbooks,
+  };
+}
+
+function formatUtcShort(isoString: string | undefined): string {
+  if (isoString === undefined || isoString.length === 0) {
+    return '--:--';
+  }
+  const ms = Date.parse(isoString);
+  if (Number.isNaN(ms)) {
+    return isoString;
+  }
+  return new Date(ms).toISOString().slice(11, 19);
+}
+
+function formatTimelineEntryText(entry: TimelineEntry): string {
+  switch (entry.type) {
+    case 'comment': {
+      const author = entry.commentBy !== undefined ? `@${entry.commentBy}: ` : '';
+      return `${author}${entry.comment ?? entry.description ?? 'Comment added'}`;
+    }
+    case 'ownerchange': {
+      const targetParts = [
+        entry.team,
+        entry.owner !== undefined ? `@${entry.owner}` : undefined,
+      ].filter((part): part is string => part !== undefined && part.length > 0 && part !== '-');
+      const target = targetParts.length > 0 ? targetParts.join(' / ') : 'queue';
+      return entry.description ?? `Assigned to ${target}`;
+    }
+    case 'statechange': {
+      const transition =
+        entry.newState !== undefined ? `State -> ${entry.newState}` : 'State updated';
+      return entry.description ?? transition;
+    }
+    case 'created':
+    case 'instance': {
+      const policy = entry.policyName !== undefined ? `[${entry.policyName}] ` : '';
+      return `${policy}${entry.description ?? entry.type}`;
+    }
+  }
+}
+
+function buildMarkdownReport(
+  item: SearchableIncidentRecord,
+  events: readonly Event[],
+  timeline: readonly TimelineEntry[],
+): string {
+  const lines: string[] = [
+    `## ${item.displayLabel} (P${String(item.priority)}) — ${item.service}`,
+    `- **Summary:** ${item.summary}`,
+    `- **State:** ${item.record.triageBucket} (${item.state})`,
+    `- **Team / Owner:** ${item.teamAlias} / ${item.owner === '-' ? 'Unassigned' : `@${item.owner}`}`,
+  ];
+
+  if (events.length > 0) {
+    lines.push('', '### Correlated Events');
+    for (const ev of events) {
+      const res = ev.resource?.displayName ?? ev.resource?.name ?? '';
+      const flap = ev.flapping === true ? ' [FLAPPING]' : '';
+      lines.push(
+        `- [sev ${String(ev.severity)}] ${res.length > 0 ? `${res}: ` : ''}${ev.summary}${flap}`,
+      );
+    }
+  }
+
+  if (timeline.length > 0) {
+    lines.push('', '### Escalation Timeline');
+    for (const entry of timeline) {
+      const ts = formatUtcShort(entry.timestamp ?? entry.createdTime);
+      lines.push(`- \`${ts}\` ${formatTimelineEntryText(entry)}`);
+    }
+  }
+
+  lines.push('', '### Notes');
+  if (item.record.notes.length === 0) {
+    lines.push('- No notes recorded.');
+  } else {
+    for (const note of item.record.notes) {
+      lines.push(`- \`${formatUtcShort(note.createdAt)}\` ${note.text}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Persistent Chrome Side Panel active debugging workspace.
+ * Surfaces opt-in active-tab runbook matching, fuzzy incident filtering,
+ * lazy `/events` & `/timeline` fetch, and local notes with Markdown export.
+ */
+export function SidePanelApp({
+  initialState,
+  requestHandler,
+  onOpenOptions,
+  onOpenUrl,
+  initialTabsPermission,
+  initialActiveTab,
+}: SidePanelAppProps): ReactNode {
+  const sendReq = requestHandler ?? sendExtensionRequest;
+  const [runtimeState, setRuntimeState] = useState<ExtensionRuntimeState | null>(
+    initialState ?? null,
+  );
+  const [isInitialLoading, setIsInitialLoading] = useState<boolean>(initialState === undefined);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailsById, setDetailsById] = useState<Record<string, IncidentDetailsCacheEntry>>({});
+  const [fetchingDetailsId, setFetchingDetailsId] = useState<string | null>(null);
+  const [noteInput, setNoteInput] = useState<string>('');
+  const [noteSaving, setNoteSaving] = useState<boolean>(false);
+  const [copiedNotice, setCopiedNotice] = useState<boolean>(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [hasTabsPermission, setHasTabsPermission] = useState<boolean>(
+    initialTabsPermission ?? false,
+  );
+  const [activeTab, setActiveTab] = useState<ActiveTabInfo | null>(initialActiveTab ?? null);
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState<boolean>(false);
+
+  const fetchedIdsRef = useRef<Set<string>>(new Set());
+
+  const fetchState = useCallback(async () => {
+    const response = await sendReq({ type: 'GET_STATE' });
+    if (response.ok && response.type === 'GET_STATE') {
+      setRuntimeState(response.state);
+      setLoadError(null);
+      setIsInitialLoading(false);
+      return;
+    }
+    if (!response.ok) {
+      setLoadError(response.error);
+      setIsInitialLoading(false);
+    }
+  }, [sendReq]);
+
+  useEffect(() => {
+    if (initialState !== undefined) {
+      setRuntimeState(initialState);
+      setIsInitialLoading(false);
+      return;
+    }
+    void fetchState();
+  }, [initialState, fetchState]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeStateUpdates(() => {
+      void fetchState();
+    });
+    return unsubscribe;
+  }, [fetchState]);
+
+  useEffect(() => {
+    applyThemePreference(runtimeState?.config.theme ?? 'system');
+  }, [runtimeState?.config.theme]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const queryCurrentActiveTab = useCallback(async () => {
+    const chromeApi = getChromeApi();
+    if (typeof chromeApi?.tabs?.query !== 'function') {
+      return;
+    }
+    try {
+      const tabs = await chromeApi.tabs.query({ active: true, currentWindow: true });
+      const current = tabs[0];
+      if (current?.url !== undefined && current.url.length > 0) {
+        setActiveTab({
+          url: current.url,
+          ...(current.title !== undefined ? { title: current.title } : {}),
+        });
+      }
+    } catch {
+      // Ignore query errors if tab is restricted
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialTabsPermission !== undefined) {
+      if (initialTabsPermission && initialActiveTab === undefined) {
+        void queryCurrentActiveTab();
+      }
+      return;
+    }
+    const chromeApi = getChromeApi();
+    if (typeof chromeApi?.permissions?.contains !== 'function') {
+      return;
+    }
+    void chromeApi.permissions
+      .contains({ permissions: ['tabs'] })
+      .then((granted) => {
+        setHasTabsPermission(granted);
+        if (granted) {
+          void queryCurrentActiveTab();
+        }
+      })
+      .catch(() => undefined);
+  }, [initialTabsPermission, initialActiveTab, queryCurrentActiveTab]);
+
+  useEffect(() => {
+    const chromeApi = getChromeApi();
+    if (!hasTabsPermission || chromeApi?.tabs === undefined) {
+      return;
+    }
+    const tabsApi = chromeApi.tabs;
+    const onActivated = (): void => {
+      void queryCurrentActiveTab();
+    };
+    const onUpdated = (
+      _tabId: number,
+      changeInfo: chrome.tabs.TabChangeInfo,
+      tab: chrome.tabs.Tab,
+    ): void => {
+      if (tab.active && (changeInfo.url !== undefined || changeInfo.status === 'complete')) {
+        void queryCurrentActiveTab();
+      }
+    };
+
+    tabsApi.onActivated.addListener(onActivated);
+    tabsApi.onUpdated.addListener(onUpdated);
+    return () => {
+      tabsApi.onActivated.removeListener(onActivated);
+      tabsApi.onUpdated.removeListener(onUpdated);
+    };
+  }, [hasTabsPermission, queryCurrentActiveTab]);
+
+  const handleRequestTabsPermission = useCallback(async () => {
+    const chromeApi = getChromeApi();
+    if (typeof chromeApi?.permissions?.request !== 'function') {
+      return;
+    }
+    try {
+      const granted = await chromeApi.permissions.request({ permissions: ['tabs'] });
+      setHasTabsPermission(granted);
+      if (granted) {
+        await queryCurrentActiveTab();
+      }
+    } catch {
+      // Permission request cancelled or denied
+    }
+  }, [queryCurrentActiveTab]);
+
+  const openItems = useMemo(() => {
+    if (runtimeState === null) {
+      return [];
+    }
+    return toSearchableIncidents(
+      runtimeState.incidentsById,
+      runtimeState.config.teamAliases,
+    ).filter((item) => item.record.triageBucket !== 'resolved');
+  }, [runtimeState]);
+
+  const allItems = useMemo(() => {
+    if (runtimeState === null) {
+      return [];
+    }
+    return toSearchableIncidents(runtimeState.incidentsById, runtimeState.config.teamAliases);
+  }, [runtimeState]);
+
+  const searchHits = useMemo(() => {
+    if (runtimeState === null) {
+      return [];
+    }
+    return searchIncidents(openItems, searchQuery, {
+      teamAliases: runtimeState.config.teamAliases,
+    });
+  }, [openItems, searchQuery, runtimeState]);
+
+  const selectedItem = useMemo(() => {
+    if (selectedId !== null) {
+      const explicit = allItems.find((item) => item.id === selectedId);
+      if (explicit !== undefined) {
+        return explicit;
+      }
+    }
+    return searchHits[0]?.item ?? openItems[0] ?? allItems[0] ?? null;
+  }, [selectedId, allItems, searchHits, openItems]);
+
+  const loadIncidentDetails = useCallback(
+    async (incidentId: string, forceRefresh = false) => {
+      if (!forceRefresh && fetchedIdsRef.current.has(incidentId)) {
+        return;
+      }
+      fetchedIdsRef.current.add(incidentId);
+      setFetchingDetailsId(incidentId);
+      const response = await sendReq({
+        type: 'FETCH_INCIDENT_DETAILS',
+        incidentId,
+        ...(forceRefresh ? { forceRefresh: true } : {}),
+      });
+      setFetchingDetailsId((prev) => (prev === incidentId ? null : prev));
+      if (response.ok && response.type === 'FETCH_INCIDENT_DETAILS') {
+        setDetailsById((prev) => ({
+          ...prev,
+          [incidentId]: {
+            events: response.events,
+            timeline: response.timeline,
+          },
+        }));
+      }
+    },
+    [sendReq],
+  );
+
+  useEffect(() => {
+    if (selectedItem === null) {
+      return;
+    }
+    const cachedAlready =
+      detailsById[selectedItem.id] !== undefined ||
+      (selectedItem.record.cachedEvents !== undefined &&
+        selectedItem.record.cachedTimeline !== undefined);
+    if (!cachedAlready && !fetchedIdsRef.current.has(selectedItem.id)) {
+      void loadIncidentDetails(selectedItem.id);
+    }
+  }, [selectedItem, detailsById, loadIncidentDetails]);
+
+  const selectedEvents: readonly Event[] = useMemo(() => {
+    if (selectedItem === null) {
+      return [];
+    }
+    return detailsById[selectedItem.id]?.events ?? selectedItem.record.cachedEvents ?? [];
+  }, [selectedItem, detailsById]);
+
+  const selectedTimeline: readonly TimelineEntry[] = useMemo(() => {
+    if (selectedItem === null) {
+      return [];
+    }
+    return detailsById[selectedItem.id]?.timeline ?? selectedItem.record.cachedTimeline ?? [];
+  }, [selectedItem, detailsById]);
+
+  const selectedRunbooks = useMemo(() => {
+    if (selectedItem === null) {
+      return [];
+    }
+    return extractRunbooksFromRecord(selectedItem.record, selectedEvents);
+  }, [selectedItem, selectedEvents]);
+
+  const tabMatch = useMemo(
+    () => (hasTabsPermission ? matchActiveTabContext(activeTab, openItems, detailsById) : null),
+    [hasTabsPermission, activeTab, openItems, detailsById],
+  );
+
+  const openOptions = useCallback(
+    (hash?: string) => {
+      if (onOpenOptions !== undefined) {
+        onOpenOptions(hash);
+        return;
+      }
+      openExtensionOptionsPage(hash);
+    },
+    [onOpenOptions],
+  );
+
+  const openUrl = useCallback(
+    (url: string | undefined) => {
+      const safe = sanitizeExternalUrl(url);
+      if (safe === undefined) {
+        return;
+      }
+      if (onOpenUrl !== undefined) {
+        onOpenUrl(safe);
+        return;
+      }
+      openExternalUrl(safe);
+    },
+    [onOpenUrl],
+  );
+
+  const handleAck = async (incidentId: string): Promise<void> => {
+    const response = await sendReq({ type: 'ACK_INCIDENT', incidentId });
+    if (response.ok && response.type === 'ACK_INCIDENT') {
+      setRuntimeState(response.state);
+    }
+  };
+
+  const handleResolve = async (incidentId: string): Promise<void> => {
+    const response = await sendReq({ type: 'RESOLVE_INCIDENT', incidentId });
+    if (response.ok && response.type === 'RESOLVE_INCIDENT') {
+      setRuntimeState(response.state);
+    }
+  };
+
+  const handleAddNote = async (event: SyntheticEvent): Promise<void> => {
+    event.preventDefault();
+    if (selectedItem === null) {
+      return;
+    }
+    const trimmed = noteInput.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    setNoteSaving(true);
+    const response = await sendReq({
+      type: 'ADD_INCIDENT_NOTE',
+      incidentId: selectedItem.id,
+      text: trimmed,
+    });
+    setNoteSaving(false);
+    if (response.ok && response.type === 'ADD_INCIDENT_NOTE') {
+      setNoteInput('');
+      setRuntimeState((prev) => {
+        if (prev === null) {
+          return null;
+        }
+        const existing = prev.incidentsById[selectedItem.id];
+        if (existing === undefined) {
+          return prev;
+        }
+        return {
+          ...prev,
+          incidentsById: {
+            ...prev.incidentsById,
+            [selectedItem.id]: {
+              ...existing,
+              notes: [...existing.notes, response.note],
+            },
+          },
+        };
+      });
+    }
+  };
+
+  const handleCopyMarkdown = async (): Promise<void> => {
+    if (selectedItem === null) {
+      return;
+    }
+    const markdown = buildMarkdownReport(selectedItem, selectedEvents, selectedTimeline);
+    try {
+      await navigator.clipboard.writeText(markdown);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+    setCopiedNotice(true);
+    window.setTimeout(() => {
+      setCopiedNotice(false);
+    }, 1400);
+  };
+
+  const isSyncing =
+    isInitialLoading || (runtimeState?.watchdog.isPolling ?? false) || fetchingDetailsId !== null;
+  const proxyTag =
+    runtimeState !== null ? formatProxyModeTag(runtimeState.config.proxyConfig) : 'SYS';
+
+  return (
+    <div
+      className="min-h-screen flex flex-col"
+      style={{ backgroundColor: 'var(--ext-surface)', color: 'var(--ext-fg)' }}
+    >
+      {/* Top Bar */}
+      <header
+        className="px-3.5 py-2.5 border-b flex items-center justify-between gap-2 text-xs shrink-0"
+        style={{ backgroundColor: 'var(--ext-surface)', borderColor: 'var(--ext-hairline)' }}
+      >
+        <span className="font-semibold">Incident Workspace</span>
+        <div className="flex items-center gap-2.5">
+          <span className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+            {proxyTag}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              void sendReq({ type: 'POLL_NOW' }).then((res) => {
+                if (res.ok && res.type === 'POLL_NOW') {
+                  setRuntimeState(res.state);
+                }
+              });
+            }}
+            aria-label="Poll now"
+            className="underline cursor-pointer bg-transparent border-0 p-0"
+            style={{ color: 'var(--ext-fg-2)' }}
+          >
+            Sync
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              openOptions();
+            }}
+            className="underline cursor-pointer bg-transparent border-0 p-0"
+            style={{ color: 'var(--ext-fg-2)' }}
+          >
+            Options
+          </button>
+        </div>
+      </header>
+
+      {/* Thin 2px Sync Bar */}
+      {isSyncing && (
+        <div
+          role="progressbar"
+          aria-label="Loading workspace data"
+          className="h-[2px] w-full overflow-hidden shrink-0"
+          style={{ backgroundColor: 'var(--ext-surface-2)' }}
+        >
+          <div
+            className="sync-progress h-full w-1/3"
+            style={{ backgroundColor: 'var(--ext-ring)' }}
+          />
+        </div>
+      )}
+
+      {runtimeState !== null && !notifBannerDismissed && (
+        <NotificationBanner
+          health={runtimeState.notificationHealth}
+          onOpenAlertsGuide={() => {
+            openOptions('#alerts');
+          }}
+          onDismiss={() => {
+            setNotifBannerDismissed(true);
+          }}
+        />
+      )}
+
+      <main className="flex-1 overflow-y-auto ext-scroll">
+        {loadError !== null && runtimeState === null ? (
+          <div className="px-4 py-10 text-center space-y-2 text-xs">
+            <div style={{ color: 'var(--ext-urgent)' }}>{loadError}</div>
+            <button
+              type="button"
+              onClick={() => {
+                void fetchState();
+              }}
+              className="underline cursor-pointer bg-transparent border-0"
+              style={{ color: 'var(--ext-fg)' }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Active-Tab Contextual Runbooks Strip */}
+            <section
+              aria-label="Active tab context"
+              className="px-3.5 py-2.5 border-b space-y-2"
+              style={{ backgroundColor: 'var(--ext-bg)', borderColor: 'var(--ext-hairline)' }}
+            >
+              {!hasTabsPermission ? (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+                      TAB CONTEXT · OPT-IN
+                    </div>
+                    <div className="mt-0.5" style={{ color: 'var(--ext-fg-2)' }}>
+                      Match active browser tab domain to service runbooks.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleRequestTabsPermission();
+                    }}
+                    className="px-2.5 py-1 rounded-[4px] text-xs font-medium shrink-0 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--ext-action-bg)',
+                      color: 'var(--ext-action-fg)',
+                    }}
+                  >
+                    Enable Tab Context
+                  </button>
+                </div>
+              ) : tabMatch !== null ? (
+                <>
+                  <div className="flex items-center justify-between text-xs font-mono-ops gap-2">
+                    <span className="truncate" style={{ color: 'var(--ext-muted)' }}>
+                      TAB CONTEXT · {tabMatch.matchedService ?? tabMatch.hostname}
+                    </span>
+                    <span
+                      className="shrink-0"
+                      style={{
+                        color:
+                          tabMatch.matchedService !== null ? 'var(--ext-ok)' : 'var(--ext-muted)',
+                      }}
+                    >
+                      {tabMatch.matchedService !== null ? 'Matched' : 'No match'}
+                    </span>
+                  </div>
+                  {tabMatch.runbooks.length > 0 ? (
+                    <div className="space-y-1">
+                      {tabMatch.runbooks.map((rb) => (
+                        <a
+                          key={rb.url}
+                          href={rb.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center justify-between py-0.5 text-xs hover:underline"
+                          style={{ color: 'var(--ext-fg)' }}
+                        >
+                          <span className="truncate">{rb.label}</span>
+                          <span
+                            className="font-mono-ops shrink-0"
+                            style={{ color: 'var(--ext-muted)' }}
+                          >
+                            ↗
+                          </span>
+                        </a>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                      Observing {tabMatch.hostname} · Select an incident for correlated runbooks.
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="text-xs font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+                  TAB CONTEXT · Waiting for active tab
+                </div>
+              )}
+            </section>
+
+            {/* Fuzzy Search Input */}
+            <div className="px-3.5 py-2 border-b" style={{ borderColor: 'var(--ext-hairline)' }}>
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(event) => {
+                  setSearchQuery(event.target.value);
+                }}
+                placeholder="Fuzzy filter active incidents..."
+                aria-label="Fuzzy search active incidents"
+                className="w-full px-2.5 py-1 rounded-[4px] text-xs border outline-none"
+                style={{
+                  backgroundColor: 'var(--ext-input)',
+                  borderColor: 'var(--ext-hairline-strong)',
+                  color: 'var(--ext-fg)',
+                }}
+              />
+            </div>
+
+            {/* Active Incident Selector List */}
+            {searchHits.length === 0 ? (
+              <div
+                className="px-3.5 py-4 border-b text-xs"
+                style={{ borderColor: 'var(--ext-hairline)', color: 'var(--ext-muted)' }}
+              >
+                {openItems.length === 0
+                  ? 'No active incidents in queue.'
+                  : `No active incidents match "${searchQuery}".`}
+              </div>
+            ) : (
+              <ul
+                aria-label="Active incidents"
+                className="m-0 p-0 list-none divide-y border-b"
+                style={{ borderColor: 'var(--ext-hairline)' }}
+              >
+                {searchHits.map(({ item, highlights }) => {
+                  const isSelected = selectedItem?.id === item.id;
+                  const isTriggered = item.record.triageBucket === 'triggered';
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedId(item.id);
+                        }}
+                        aria-current={isSelected ? 'true' : undefined}
+                        className={`w-full text-left px-3.5 py-2 text-xs cursor-pointer border-0 transition-colors ${
+                          isTriggered ? 'ext-row ext-row-urgent' : 'ext-row'
+                        }`}
+                        style={isSelected ? { backgroundColor: 'var(--ext-focus-bg)' } : undefined}
+                      >
+                        <span className="flex items-center justify-between font-mono-ops gap-2">
+                          <span className={`truncate ${isTriggered ? 'font-semibold' : ''}`}>
+                            <HighlightText text={item.displayLabel} ranges={highlights.displayId} />{' '}
+                            · <HighlightText text={item.service} ranges={highlights.service} />
+                          </span>
+                          <span
+                            className="shrink-0"
+                            style={{
+                              color: isTriggered ? 'var(--ext-urgent)' : 'var(--ext-muted)',
+                            }}
+                          >
+                            {isTriggered ? formatEscalationLabel(item.record, nowMs) : "Ack'd"}
+                          </span>
+                        </span>
+                        <span
+                          className="block line-clamp-1 mt-0.5"
+                          style={{ color: 'var(--ext-fg-2)' }}
+                        >
+                          <HighlightText text={item.summary} ranges={highlights.summary} />
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {/* Selected Incident Detail, Events, Timeline & Notes */}
+            {selectedItem !== null && (
+              <>
+                {/* Selected Summary & Triage Actions */}
+                <section
+                  aria-label="Selected incident details"
+                  className="px-3.5 py-3 border-b space-y-2"
+                  style={{ backgroundColor: 'var(--ext-bg)', borderColor: 'var(--ext-hairline)' }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono-ops">
+                    <span className="font-semibold">
+                      P{selectedItem.priority} · {selectedItem.displayLabel} ·{' '}
+                      {selectedItem.service}
+                    </span>
+                    <span style={{ color: 'var(--ext-muted)' }}>{selectedItem.teamAlias}</span>
+                  </div>
+                  <div className="text-xs font-medium leading-snug">{selectedItem.summary}</div>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs">
+                    {selectedItem.record.triageBucket === 'triggered' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleAck(selectedItem.id);
+                        }}
+                        className="px-2.5 py-1 rounded-[4px] text-xs font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--ext-action-bg)',
+                          color: 'var(--ext-action-fg)',
+                        }}
+                      >
+                        Acknowledge
+                      </button>
+                    )}
+                    {selectedItem.record.triageBucket !== 'resolved' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleResolve(selectedItem.id);
+                        }}
+                        className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer bg-transparent"
+                        style={{
+                          borderColor: 'var(--ext-hairline-strong)',
+                          color: 'var(--ext-fg-2)',
+                        }}
+                      >
+                        Resolve
+                      </button>
+                    )}
+                    {runtimeState !== null && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openUrl(
+                            buildIncidentWebUrl(
+                              selectedItem.record.incident,
+                              runtimeState.config.incidentWebUrlTemplate,
+                            ),
+                          );
+                        }}
+                        className="px-2 py-1 rounded-[4px] border text-xs cursor-pointer bg-transparent"
+                        style={{
+                          borderColor: 'var(--ext-hairline)',
+                          color: 'var(--ext-fg-2)',
+                        }}
+                      >
+                        Open Incident ↗
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadIncidentDetails(selectedItem.id, true);
+                      }}
+                      className="ml-auto text-xs underline cursor-pointer bg-transparent border-0 p-0"
+                      style={{ color: 'var(--ext-muted)' }}
+                    >
+                      Refresh details
+                    </button>
+                  </div>
+                  {selectedRunbooks.length > 0 && (
+                    <div
+                      className="pt-2 border-t space-y-1"
+                      style={{ borderColor: 'var(--ext-hairline)' }}
+                    >
+                      <div className="text-xs font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+                        INCIDENT RUNBOOKS
+                      </div>
+                      {selectedRunbooks.map((rb) => (
+                        <a
+                          key={rb.url}
+                          href={rb.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center justify-between text-xs hover:underline"
+                          style={{ color: 'var(--ext-fg)' }}
+                        >
+                          <span className="truncate">{rb.label}</span>
+                          <span
+                            className="font-mono-ops shrink-0"
+                            style={{ color: 'var(--ext-muted)' }}
+                          >
+                            ↗
+                          </span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Correlated Events */}
+                <section
+                  aria-label="Correlated events"
+                  className="px-3.5 py-3 border-b space-y-2"
+                  style={{ borderColor: 'var(--ext-hairline)' }}
+                >
+                  <div className="flex items-center justify-between text-xs font-mono-ops">
+                    <span style={{ color: 'var(--ext-muted)' }}>
+                      EVENTS ({selectedEvents.length})
+                    </span>
+                    {fetchingDetailsId === selectedItem.id && (
+                      <span style={{ color: 'var(--ext-muted)' }}>Loading…</span>
+                    )}
+                  </div>
+                  {selectedEvents.length === 0 ? (
+                    <div className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                      No correlated events loaded.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {selectedEvents.map((ev, index) => (
+                        <div
+                          key={ev.id ?? ev.instanceUuid ?? `${selectedItem.id}-ev-${String(index)}`}
+                          className="text-xs space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono-ops">
+                            <span className="truncate" style={{ color: 'var(--ext-fg-2)' }}>
+                              {ev.resource?.displayName ?? ev.resource?.name ?? 'event'}
+                            </span>
+                            <span
+                              className="shrink-0"
+                              style={{
+                                color:
+                                  ev.flapping === true || ev.severity >= 80
+                                    ? 'var(--ext-urgent)'
+                                    : 'var(--ext-muted)',
+                              }}
+                            >
+                              sev {ev.severity}
+                              {ev.flapping === true ? ' · FLAPPING' : ''}
+                            </span>
+                          </div>
+                          <div style={{ color: 'var(--ext-fg)' }}>{ev.summary}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Monospace Escalation Timeline */}
+                <section
+                  aria-label="Escalation timeline"
+                  className="px-3.5 py-3 border-b space-y-2"
+                  style={{ borderColor: 'var(--ext-hairline)' }}
+                >
+                  <div
+                    className="flex items-center justify-between text-xs font-mono-ops"
+                    style={{ color: 'var(--ext-muted)' }}
+                  >
+                    <span>TIMELINE · {selectedItem.displayLabel}</span>
+                    <span>{selectedItem.teamAlias}</span>
+                  </div>
+                  {selectedTimeline.length === 0 ? (
+                    <div className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                      No timeline entries yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {selectedTimeline.map((entry, idx) => (
+                        <div
+                          key={
+                            entry.id ?? entry.timelineUuid ?? `${selectedItem.id}-tl-${String(idx)}`
+                          }
+                          className="flex items-baseline gap-2.5 text-xs"
+                        >
+                          <span
+                            className="font-mono-ops shrink-0"
+                            style={{ color: 'var(--ext-muted)' }}
+                          >
+                            {formatUtcShort(entry.timestamp ?? entry.createdTime)}
+                          </span>
+                          <span style={{ color: 'var(--ext-fg-2)' }}>
+                            {formatTimelineEntryText(entry)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Lightweight Local Incident Notes */}
+                <section aria-label="Local incident notes" className="px-3.5 py-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+                      INCIDENT NOTES (LOCAL)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleCopyMarkdown();
+                      }}
+                      className="text-xs underline cursor-pointer bg-transparent border-0 p-0"
+                      style={{ color: 'var(--ext-fg-2)' }}
+                    >
+                      {copiedNotice ? 'Copied!' : 'Copy Markdown'}
+                    </button>
+                  </div>
+
+                  {selectedItem.record.notes.length === 0 ? (
+                    <div className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                      No notes recorded yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {selectedItem.record.notes.map((note) => (
+                        <div key={note.id} className="flex items-baseline gap-2 text-xs">
+                          <span
+                            className="font-mono-ops shrink-0"
+                            style={{ color: 'var(--ext-muted)' }}
+                          >
+                            {formatUtcShort(note.createdAt).slice(0, 5)}
+                          </span>
+                          <span style={{ color: 'var(--ext-fg-2)' }}>{note.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={(event) => {
+                      void handleAddNote(event);
+                    }}
+                    className="flex items-center gap-1.5 pt-1"
+                  >
+                    <input
+                      type="text"
+                      value={noteInput}
+                      onChange={(event) => {
+                        setNoteInput(event.target.value);
+                      }}
+                      placeholder="Add timestamped debugging note..."
+                      aria-label="Add incident note"
+                      className="flex-1 px-2.5 py-1 rounded-[4px] text-xs border outline-none"
+                      style={{
+                        backgroundColor: 'var(--ext-input)',
+                        borderColor: 'var(--ext-hairline-strong)',
+                        color: 'var(--ext-fg)',
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={noteSaving || noteInput.trim().length === 0}
+                      className="px-2.5 py-1 rounded-[4px] text-xs font-medium cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--ext-action-bg)',
+                        color: 'var(--ext-action-fg)',
+                      }}
+                    >
+                      Add
+                    </button>
+                  </form>
+                </section>
+              </>
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

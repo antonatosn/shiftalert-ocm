@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "IBM On-Call Manager",
+  "version": "1.0.0",
+  "description": "Mission-critical Chrome MV3 incident alerting, proxy routing, and triage console for IBM On-Call Manager.",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
+  "permissions": [
+    "alarms",
+    "notifications",
+    "storage",
+    "offscreen",
+    "idle",
+    "sidePanel",
+    "proxy",
+    "webRequest",
+    "webRequestAuthProvider"
+  ],
+  "optional_permissions": ["tabs"],
+  "host_permissions": ["https://oncallmanager.ibm.com/*"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "src/ui/popup/popup.html",
+    "default_title": "IBM On-Call Manager",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "src/ui/sidepanel/sidepanel.html"
+  },
+  "options_ui": {
+    "page": "src/ui/options/options.html",
+    "open_in_tab": true
+  }
+}

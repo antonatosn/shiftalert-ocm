@@ -1,0 +1,495 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildRequestHeaders,
+  createOcmApiClient,
+  encodeBasicAuthHeader,
+  MAX_V2_PAGES,
+  type OcmApiError,
+  resolveEffectiveApiBaseUrl,
+} from '../../src/background/api-client.js';
+import type { HttpClient } from '../../src/shared/chrome-adapters.js';
+import { createDefaultConfig, createDefaultSecrets } from '../../src/shared/schemas.js';
+import type { ExtensionConfig, ExtensionSecrets, Incident } from '../../src/shared/types.js';
+
+const VALID_UUID = '12345678-1234-1111-8000-1234567890ab';
+
+function makeIncident(overrides: Partial<Incident> = {}): Incident {
+  return {
+    id: VALID_UUID,
+    displayId: 'INC-1001',
+    summary: 'Checkout DB connection pool exhausted',
+    priority: 1,
+    state: 'unassigned',
+    owner: '-',
+    team: 'Payments SRE',
+    createdTime: '2026-11-29T10:00:00.000Z',
+    lastChanged: '2026-11-29T10:01:00.000Z',
+    eventSources: ['checkout-db'],
+    ...overrides,
+  };
+}
+
+function makeConfig(overrides: Partial<ExtensionConfig> = {}): ExtensionConfig {
+  return {
+    ...createDefaultConfig(),
+    apiKeyName: 'key-user',
+    ...overrides,
+  };
+}
+
+function makeSecrets(overrides: Partial<ExtensionSecrets> = {}): ExtensionSecrets {
+  return {
+    ...createDefaultSecrets(),
+    apiKeyPassword: 'key-secret-password',
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('api-client', () => {
+  it('encodes UTF-8 HTTP Basic Auth and always sets credentials: omit', async () => {
+    const fetchMock = vi.fn<HttpClient['fetch']>(() =>
+      Promise.resolve(jsonResponse({ incidents: [makeIncident()], hasMore: false })),
+    );
+    const client = createOcmApiClient({ fetch: fetchMock }, { now: () => 1_764_410_400_000 });
+    const cfg = makeConfig({ apiKeyName: 'ops-user' });
+    const secrets = makeSecrets({ apiKeyPassword: 'p@ss:wörd' });
+
+    const result = await client.queryIncidents(cfg, secrets);
+    expect(result.incidents).toHaveLength(1);
+    expect(result.endpointUsed).toBe('/incidentquery/v2');
+    expect(result.pagesFetched).toBe(1);
+
+    const call = fetchMock.mock.calls[0];
+    expect(call).toBeDefined();
+    const init = call?.[1];
+    expect(init?.credentials).toBe('omit');
+    expect(init?.method).toBe('GET');
+    const headers = init?.headers as Record<string, string>;
+    expect(headers['Authorization']).toBe(encodeBasicAuthHeader('ops-user', 'p@ss:wörd'));
+  });
+
+  it('preserves IBM Authorization over reverseProxyHeaders unless explicitly overridden', () => {
+    const cfg = makeConfig({
+      apiBaseUrl: 'https://oncallmanager.ibm.com/api',
+      apiKeyName: 'ibm-user',
+      proxyConfig: {
+        mode: 'reverse',
+        customBaseUrl: 'https://relay.internal/api/',
+        customHeaderNames: ['X-Gateway-Token', 'Authorization'],
+      },
+    });
+    const secrets = makeSecrets({
+      apiKeyPassword: 'ibm-secret-password',
+      reverseProxyHeaders: {
+        'X-Gateway-Token': 'gw-123',
+        Authorization: 'Bearer relay-token',
+        authorization: 'Bearer lowercase-relay',
+        '   ': 'ignored-blank',
+      },
+    });
+
+    expect(resolveEffectiveApiBaseUrl(cfg)).toBe('https://relay.internal/api');
+
+    const defaultHeaders = buildRequestHeaders(cfg, secrets);
+    expect(defaultHeaders['X-Gateway-Token']).toBe('gw-123');
+    expect(defaultHeaders['Authorization']).toBe(
+      encodeBasicAuthHeader('ibm-user', 'ibm-secret-password'),
+    );
+
+    const overriddenHeaders = buildRequestHeaders(cfg, secrets, {
+      allowAuthorizationOverride: true,
+    });
+    expect(overriddenHeaders['authorization']).toBe('Bearer lowercase-relay');
+  });
+
+  it('paginates /incidentquery/v2 across matchedIncidents & incidents and enforces max 10 pages cap', async () => {
+    let pageCalls = 0;
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      pageCalls += 1;
+      const parsed = new URL(url);
+      if (pageCalls === 1) {
+        expect(parsed.searchParams.get('next_page_token')).toBeNull();
+        return Promise.resolve(
+          jsonResponse({
+            matchedIncidents: [makeIncident({ id: 'inc-1' })],
+            hasMore: true,
+            nextPageToken: 'tok-2',
+            totalMatches: 25,
+          }),
+        );
+      }
+      if (pageCalls === 2) {
+        expect(parsed.searchParams.get('next_page_token')).toBe('tok-2');
+        return Promise.resolve(
+          jsonResponse({
+            incidents: [makeIncident({ id: 'inc-2' }), makeIncident({ id: 'inc-1' })],
+            hasMore: false,
+            totalIncidents: 2,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ incidents: [], hasMore: false }));
+    });
+
+    const client = createOcmApiClient({ fetch: fetchMock });
+    const res = await client.queryIncidents(makeConfig(), makeSecrets());
+    expect(res.pagesFetched).toBe(2);
+    expect(res.incidents.map((i) => i.id)).toEqual(['inc-1', 'inc-2']);
+    expect(res.truncatedByPageCap).toBe(false);
+    expect(res.totalIncidents).toBe(2);
+
+    // Verify 10-page safety cap stops infinite pagination
+    let infinitePage = 0;
+    const infiniteFetch = vi.fn<HttpClient['fetch']>(() => {
+      infinitePage += 1;
+      return Promise.resolve(
+        jsonResponse({
+          incidents: [makeIncident({ id: `inc-${String(infinitePage)}` })],
+          hasMore: true,
+          nextPageToken: `tok-${String(infinitePage + 1)}`,
+        }),
+      );
+    });
+    const cappedClient = createOcmApiClient({ fetch: infiniteFetch });
+    const cappedRes = await cappedClient.queryIncidents(makeConfig(), makeSecrets());
+    expect(cappedRes.pagesFetched).toBe(MAX_V2_PAGES);
+    expect(cappedRes.truncatedByPageCap).toBe(true);
+    expect(cappedRes.incidents).toHaveLength(MAX_V2_PAGES);
+  });
+
+  it('automatically falls back to /incidentquery/v1 on 404 or 501 and warns at 500 cap', async () => {
+    const fallback500 = Array.from({ length: 500 }, (_, i) =>
+      makeIncident({ id: `v1-${String(i)}`, displayId: `INC-${String(i)}` }),
+    );
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.includes('/incidentquery/v2')) {
+        return Promise.resolve(jsonResponse({ message: 'Not found' }, 404));
+      }
+      if (url.includes('/incidentquery/v1')) {
+        expect(url).not.toContain('page_size=');
+        return Promise.resolve(jsonResponse(fallback500, 200));
+      }
+      return Promise.resolve(jsonResponse({}, 500));
+    });
+
+    const client = createOcmApiClient({ fetch: fetchMock });
+    const res = await client.queryIncidents(makeConfig(), makeSecrets(), { pageSize: 50 });
+    expect(res.endpointUsed).toBe('/incidentquery/v1');
+    expect(res.pagesFetched).toBe(1);
+    expect(res.incidents).toHaveLength(500);
+    expect(res.hitV1LimitWarning).toBe(true);
+
+    const fetch501 = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.includes('/incidentquery/v2')) {
+        return Promise.resolve(jsonResponse({ message: 'Not implemented' }, 501));
+      }
+      return Promise.resolve(jsonResponse({ incidents: [makeIncident({ id: 'v1-obj' })] }, 200));
+    });
+    const client501 = createOcmApiClient({ fetch: fetch501 });
+    const res501 = await client501.queryIncidents(makeConfig(), makeSecrets());
+    expect(res501.endpointUsed).toBe('/incidentquery/v1');
+    expect(res501.hitV1LimitWarning).toBe(false);
+    expect(res501.incidents[0]?.id).toBe('v1-obj');
+  });
+
+  it('fetches incident attributes, event attributes, single incident, events, and timeline', async () => {
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.endsWith('/incidentattributes')) {
+        return Promise.resolve(
+          jsonResponse([{ attribute: 'priority', type: 'number', operators: ['==', '<=', '>='] }]),
+        );
+      }
+      if (url.endsWith('/eventattributes')) {
+        return Promise.resolve(
+          jsonResponse({
+            attributes: [{ name: 'severity', type: 'number', operators: ['>='] }],
+          }),
+        );
+      }
+      if (url.endsWith(`/${VALID_UUID}/events`)) {
+        return Promise.resolve(
+          jsonResponse({
+            events: [{ summary: 'CPU > 95%', severity: 100, flapping: true }],
+          }),
+        );
+      }
+      if (url.endsWith(`/${VALID_UUID}/timeline`)) {
+        return Promise.resolve(
+          jsonResponse({
+            timeline: [{ type: 'created', timestamp: '2026-11-29T10:00:00.000Z' }],
+          }),
+        );
+      }
+      if (url.endsWith(`/${VALID_UUID}`)) {
+        return Promise.resolve(jsonResponse(makeIncident()));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const client = createOcmApiClient({ fetch: fetchMock });
+    const cfg = makeConfig();
+    const secrets = makeSecrets();
+
+    const incAttrs = await client.fetchIncidentAttributes(cfg, secrets);
+    expect(incAttrs[0]?.name).toBe('priority');
+
+    const evAttrs = await client.fetchEventAttributes(cfg, secrets);
+    expect(evAttrs[0]?.name).toBe('severity');
+
+    const inc = await client.fetchIncidentById(cfg, secrets, VALID_UUID);
+    expect(inc.id).toBe(VALID_UUID);
+
+    const events = await client.fetchIncidentEvents(cfg, secrets, VALID_UUID);
+    expect(events[0]?.severity).toBe(100);
+
+    const timeline = await client.fetchIncidentTimeline(cfg, secrets, VALID_UUID);
+    expect(timeline[0]?.type).toBe('created');
+
+    await expect(client.fetchIncidentById(cfg, secrets, 'not-a-uuid')).rejects.toMatchObject({
+      category: 'schema',
+    });
+
+    const diag = await client.testConnection(cfg, secrets, {
+      proxyControlStatus: 'controllable_by_this_extension',
+    });
+    expect(diag.diagnostics.ok).toBe(true);
+    expect(diag.diagnostics.attributeCount).toBe(1);
+    expect(diag.diagnostics.proxyControlStatus).toBe('controllable_by_this_extension');
+    expect(diag.eventAttributes).toHaveLength(1);
+  });
+
+  it('classifies auth, proxy_auth, proxy_unreachable, tls, filter_syntax, rate_limit, server, schema, and timeout errors', async () => {
+    const cases: {
+      status: number;
+      body: unknown;
+      expectedCategory: OcmApiError['category'];
+    }[] = [
+      { status: 401, body: { message: 'Invalid credentials' }, expectedCategory: 'auth' },
+      { status: 403, body: { message: 'Missing permission' }, expectedCategory: 'auth' },
+      { status: 407, body: { message: 'Proxy Auth Required' }, expectedCategory: 'proxy_auth' },
+      {
+        status: 400,
+        body: { message: 'Bad filter', errors: [{ code: 'BAD_FILTER', message: 'No parens' }] },
+        expectedCategory: 'filter_syntax',
+      },
+      { status: 429, body: { message: 'Too many requests' }, expectedCategory: 'rate_limit' },
+      { status: 503, body: { message: 'Service unavailable' }, expectedCategory: 'server' },
+    ];
+
+    for (const c of cases) {
+      const client = createOcmApiClient({
+        fetch: () => Promise.resolve(jsonResponse(c.body, c.status)),
+      });
+      await expect(client.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
+        category: c.expectedCategory,
+        httpStatus: c.status,
+      });
+    }
+
+    // Invalid local filter caught before network call
+    const noFetch = vi.fn<HttpClient['fetch']>();
+    const filterClient = createOcmApiClient({ fetch: noFetch });
+    await expect(
+      filterClient.queryIncidents(
+        makeConfig({ serverIncidentFilter: "(state == 'unassigned')" }),
+        makeSecrets(),
+      ),
+    ).rejects.toMatchObject({ category: 'filter_syntax' });
+    expect(noFetch).not.toHaveBeenCalled();
+
+    // Schema errors: empty body, invalid JSON, Zod mismatch
+    const emptyClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response('', { status: 200 })),
+    });
+    await expect(
+      emptyClient.fetchIncidentAttributes(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({
+      category: 'schema',
+    });
+
+    const malformedClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response('{not-json', { status: 200 })),
+    });
+    await expect(
+      malformedClient.fetchIncidentAttributes(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({ category: 'schema' });
+
+    const invalidPayloadClient = createOcmApiClient({
+      fetch: () => Promise.resolve(jsonResponse({ incidents: [{ id: 123 }] })),
+    });
+    await expect(
+      invalidPayloadClient.queryIncidents(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({
+      category: 'schema',
+    });
+
+    // Network/transport errors: proxy_unreachable, tls, network
+    const proxyErrClient = createOcmApiClient({
+      fetch: () => Promise.reject(new Error('net::ERR_PROXY_CONNECTION_FAILED')),
+    });
+    await expect(
+      proxyErrClient.fetchIncidentAttributes(
+        makeConfig({
+          proxyConfig: { mode: 'scoped', scheme: 'HTTP', host: '127.0.0.1', port: 8080 },
+        }),
+        makeSecrets(),
+      ),
+    ).rejects.toMatchObject({ category: 'proxy_unreachable' });
+
+    const tlsErrClient = createOcmApiClient({
+      fetch: () => Promise.reject(new Error('net::ERR_CERT_AUTHORITY_INVALID')),
+    });
+    await expect(
+      tlsErrClient.fetchIncidentAttributes(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({ category: 'tls' });
+
+    const netErrClient = createOcmApiClient({
+      fetch: () => Promise.reject(new Error('ECONNRESET socket hang up')),
+    });
+    const diagErr = await netErrClient.testConnection(makeConfig(), makeSecrets());
+    expect(diagErr.diagnostics.ok).toBe(false);
+    expect(diagErr.diagnostics.errorCategory).toBe('network');
+
+    // Invalid baseUrl, external pre-aborted signal, code-only error details, and non-404 /eventattributes error
+    await expect(
+      netErrClient.fetchIncidentAttributes(
+        makeConfig({ apiBaseUrl: 'not-a-valid-url' }),
+        makeSecrets(),
+      ),
+    ).rejects.toMatchObject({ category: 'network' });
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('Cancelled early'));
+    const abortClient = createOcmApiClient({
+      fetch: (_u, init) => {
+        const reason: unknown = init?.signal?.reason;
+        return Promise.reject(reason instanceof Error ? reason : new Error('aborted'));
+      },
+    });
+    await expect(
+      abortClient.fetchIncidentAttributes(makeConfig(), makeSecrets(), preAborted.signal),
+    ).rejects.toMatchObject({ category: 'network' });
+
+    const stringErrClient = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(
+          jsonResponse({ errors: ['missing operator spacing', { code: 'BAD_FILTER' }] }, 400),
+        ),
+    });
+    await expect(stringErrClient.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject(
+      {
+        category: 'filter_syntax',
+        message: expect.stringContaining('missing operator spacing') as string,
+      },
+    );
+
+    // IBM OCM returns HTTP 400 "Invalid Authorization format" (plain text or JSON) for bad Basic auth
+    const auth400TextClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response('Invalid Authorization format', { status: 400 })),
+    });
+    await expect(
+      auth400TextClient.queryIncidents(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({
+      category: 'auth',
+      httpStatus: 400,
+      message: 'Invalid Authorization format',
+    });
+
+    const auth400JsonClient = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(jsonResponse({ message: 'Invalid API key credentials supplied' }, 400)),
+    });
+    await expect(
+      auth400JsonClient.queryIncidents(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({
+      category: 'auth',
+      httpStatus: 400,
+    });
+
+    const eventAttrsFailClient = createOcmApiClient({
+      fetch: (url) => {
+        if (url.endsWith('/incidentattributes')) {
+          return Promise.resolve(jsonResponse([{ name: 'priority', type: 'number' }], 200));
+        }
+        return Promise.resolve(jsonResponse({ message: 'Forbidden' }, 403));
+      },
+    });
+    const evFailDiag = await eventAttrsFailClient.testConnection(makeConfig(), makeSecrets());
+    expect(evFailDiag.diagnostics.ok).toBe(false);
+    expect(evFailDiag.diagnostics.errorCategory).toBe('auth');
+
+    // Conditional HTTP ETag / Last-Modified -> 304 Not Modified skips JSON parsing
+    const etagFetch = vi.fn<HttpClient['fetch']>((_url, init) => {
+      const headers = init?.headers as Record<string, string>;
+      if (
+        headers['If-None-Match'] === '"rev-1"' &&
+        headers['If-Modified-Since'] === 'Sat, 29 Nov 2025 10:00:00 GMT'
+      ) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 304,
+            headers: {
+              ETag: '"rev-1"',
+              'Last-Modified': 'Sat, 29 Nov 2025 10:00:00 GMT',
+            },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ incidents: [makeIncident()], hasMore: false }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            ETag: '"rev-1"',
+            'Last-Modified': 'Sat, 29 Nov 2025 10:00:00 GMT',
+          },
+        }),
+      );
+    });
+    const etagClient = createOcmApiClient({ fetch: etagFetch });
+    const firstQuery = await etagClient.queryIncidents(makeConfig(), makeSecrets());
+    expect(firstQuery.notModified).toBe(false);
+    expect(firstQuery.etag).toBe('"rev-1"');
+    expect(firstQuery.lastModified).toBe('Sat, 29 Nov 2025 10:00:00 GMT');
+
+    const cachedQuery = await etagClient.queryIncidents(makeConfig(), makeSecrets(), {
+      validators: { etag: firstQuery.etag, lastModified: firstQuery.lastModified },
+    });
+    expect(cachedQuery.notModified).toBe(true);
+    expect(cachedQuery.incidents).toEqual([]);
+    expect(cachedQuery.etag).toBe('"rev-1"');
+    expect(cachedQuery.pagesFetched).toBe(1);
+
+    // Timeout cancellation via AbortController
+    vi.useFakeTimers();
+    try {
+      const slowClient = createOcmApiClient(
+        {
+          fetch: (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(new DOMException('The operation was aborted', 'AbortError'));
+              });
+            }),
+        },
+        { timeoutMs: 250 },
+      );
+      const promise = slowClient.fetchIncidentAttributes(makeConfig(), makeSecrets());
+      const assertion = expect(promise).rejects.toMatchObject({
+        category: 'network',
+        isTimeout: true,
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
