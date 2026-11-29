@@ -44,4 +44,4 @@ ShiftAlert's use of information received from Chrome APIs adheres to the Chrome 
 
 ## 6. Contact
 
-For privacy questions or support, please open an issue on the project repository or contact the developer via the support link listed on the Chrome Web Store page.
+For privacy questions or support, please open an issue at [github.com/antonatosn/shiftalert-ocm/issues](https://github.com/antonatosn/shiftalert-ocm/issues) or contact the developer via the support link listed on the Chrome Web Store page.

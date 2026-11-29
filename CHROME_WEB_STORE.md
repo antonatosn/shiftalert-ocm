@@ -112,8 +112,8 @@ ShiftAlert is an independent, unofficial third-party extension and is not affili
 ### Additional Fields (Store Listing)
 
 - **Official URL:** _(optional — link to your verified GitHub Pages site or leave blank)_
-- **Homepage URL:** `https://github.com/<your-username>/<your-repo>`
-- **Support URL:** `https://github.com/<your-username>/<your-repo>/issues`
+- **Homepage URL:** `https://github.com/antonatosn/shiftalert-ocm`
+- **Support URL:** `https://github.com/antonatosn/shiftalert-ocm/issues`
 - **Google Analytics ID:** _(leave blank — zero analytics)_
 
 ### Screenshot Captions (for accessibility / reference)
@@ -176,8 +176,8 @@ Copy each row verbatim into the Chrome Web Store Privacy tab:
 
 Host [PRIVACY.md](./PRIVACY.md) at a public HTTPS URL—for example:
 
-- GitHub Pages: `https://<your-username>.github.io/<your-repo>/PRIVACY`
-- Public GitHub repository file: `https://github.com/<your-username>/<your-repo>/blob/main/PRIVACY.md`
+- Public GitHub repository file _(ready immediately after pushing)_: `https://github.com/antonatosn/shiftalert-ocm/blob/main/PRIVACY.md`
+- GitHub Pages _(optional)_: `https://antonatosn.github.io/shiftalert-ocm/PRIVACY`
 
 ### Testing Instructions for Chrome Web Store Reviewers
 

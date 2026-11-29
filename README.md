@@ -88,8 +88,10 @@ Built with **TypeScript (strict mode)**, **React 19**, **Tailwind CSS v4**, **Zo
 
 ---
 
-## Privacy & Trademark Notice
+## License, Privacy & Trademark Notice
 
+- **License:** [MIT](./LICENSE)
 - **Privacy Policy:** [PRIVACY.md](./PRIVACY.md)
 - **Store Submission Docs:** [CHROME_WEB_STORE.md](./CHROME_WEB_STORE.md)
+- **Issues & Support:** [github.com/antonatosn/shiftalert-ocm/issues](https://github.com/antonatosn/shiftalert-ocm/issues)
 - **Trademarks:** ShiftAlert is an independent, unofficial third-party project and is not affiliated with, endorsed by, or sponsored by IBM. IBM and IBM On-Call Manager are trademarks of International Business Machines Corporation.
