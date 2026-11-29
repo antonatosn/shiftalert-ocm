@@ -195,7 +195,7 @@ describe('SidePanelApp', () => {
 
     let onActivatedCb: (() => void) | undefined;
     let onUpdatedCb:
-      | ((tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void)
+      | ((tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void)
       | undefined;
 
     (globalThis as { chrome?: unknown }).chrome = {

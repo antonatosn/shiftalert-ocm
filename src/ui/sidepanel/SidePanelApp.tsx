@@ -287,6 +287,16 @@ export function SidePanelApp({
     initialState ?? null,
   );
   const [isInitialLoading, setIsInitialLoading] = useState<boolean>(initialState === undefined);
+  const [prevInitialState, setPrevInitialState] = useState<ExtensionRuntimeState | undefined>(
+    initialState,
+  );
+  if (initialState !== prevInitialState) {
+    setPrevInitialState(initialState);
+    if (initialState !== undefined) {
+      setRuntimeState(initialState);
+      setIsInitialLoading(false);
+    }
+  }
   const [loadError, setLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -320,12 +330,28 @@ export function SidePanelApp({
 
   useEffect(() => {
     if (initialState !== undefined) {
-      setRuntimeState(initialState);
-      setIsInitialLoading(false);
       return;
     }
-    void fetchState();
-  }, [initialState, fetchState]);
+    let cancelled = false;
+    void sendReq({ type: 'GET_STATE' }).then((response) => {
+      if (cancelled) {
+        return;
+      }
+      if (response.ok && response.type === 'GET_STATE') {
+        setRuntimeState(response.state);
+        setLoadError(null);
+        setIsInitialLoading(false);
+        return;
+      }
+      if (!response.ok) {
+        setLoadError(response.error);
+        setIsInitialLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialState, sendReq]);
 
   useEffect(() => {
     const unsubscribe = subscribeStateUpdates(() => {
@@ -367,26 +393,54 @@ export function SidePanelApp({
   }, []);
 
   useEffect(() => {
+    const chromeApi = getChromeApi();
+    let cancelled = false;
+
+    const queryActiveTabSafe = (): void => {
+      if (typeof chromeApi?.tabs?.query !== 'function') {
+        return;
+      }
+      void chromeApi.tabs
+        .query({ active: true, currentWindow: true })
+        .then((tabs) => {
+          const current = tabs[0];
+          if (!cancelled && current?.url !== undefined && current.url.length > 0) {
+            setActiveTab({
+              url: current.url,
+              ...(current.title !== undefined ? { title: current.title } : {}),
+            });
+          }
+        })
+        .catch(() => undefined);
+    };
+
     if (initialTabsPermission !== undefined) {
       if (initialTabsPermission && initialActiveTab === undefined) {
-        void queryCurrentActiveTab();
+        queryActiveTabSafe();
       }
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
-    const chromeApi = getChromeApi();
     if (typeof chromeApi?.permissions?.contains !== 'function') {
-      return;
+      return undefined;
     }
     void chromeApi.permissions
       .contains({ permissions: ['tabs'] })
       .then((granted) => {
+        if (cancelled) {
+          return;
+        }
         setHasTabsPermission(granted);
         if (granted) {
-          void queryCurrentActiveTab();
+          queryActiveTabSafe();
         }
       })
       .catch(() => undefined);
-  }, [initialTabsPermission, initialActiveTab, queryCurrentActiveTab]);
+    return () => {
+      cancelled = true;
+    };
+  }, [initialTabsPermission, initialActiveTab]);
 
   useEffect(() => {
     const chromeApi = getChromeApi();
@@ -399,7 +453,7 @@ export function SidePanelApp({
     };
     const onUpdated = (
       _tabId: number,
-      changeInfo: chrome.tabs.TabChangeInfo,
+      changeInfo: chrome.tabs.OnUpdatedInfo,
       tab: chrome.tabs.Tab,
     ): void => {
       if (tab.active && (changeInfo.url !== undefined || changeInfo.status === 'complete')) {

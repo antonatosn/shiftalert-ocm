@@ -153,7 +153,7 @@ function createSwAdapters(incident: Incident) {
           offscreenOpen
             ? [
                 {
-                  contextType: 'OFFSCREEN_DOCUMENT' as unknown as chrome.runtime.ContextType,
+                  contextType: 'OFFSCREEN_DOCUMENT',
                 } as chrome.runtime.ExtensionContext,
               ]
             : [],
@@ -480,6 +480,7 @@ describe('service-worker', () => {
     (listeners['onAlarm']?.[0] as ((a: chrome.alarms.Alarm) => void) | undefined)?.({
       name: 'other-alarm',
       scheduledTime: 0,
+      persistAcrossSessions: false,
     });
     (listeners['onClicked']?.[0] as ((id: string) => void) | undefined)?.(
       `ocm-incident:${VALID_UUID}`,
@@ -490,7 +491,7 @@ describe('service-worker', () => {
     );
     (listeners['onClosed']?.[0] as ((id: string) => void) | undefined)?.(WATCHDOG_NOTIFICATION_ID);
     (listeners['onPermissionLevelChanged']?.[0] as ((lvl: string) => void) | undefined)?.('denied');
-    (listeners['onStateChanged']?.[0] as ((s: chrome.idle.IdleState) => void) | undefined)?.(
+    (listeners['onStateChanged']?.[0] as ((s: `${chrome.idle.IdleState}`) => void) | undefined)?.(
       'idle',
     );
     (listeners['onCompleted']?.[0] as ((d: { requestId: string }) => void) | undefined)?.({

@@ -43,7 +43,7 @@ function makeIncident(overrides: Partial<Incident> = {}): Incident {
 
 function makeOffscreenContext(): chrome.runtime.ExtensionContext {
   return {
-    contextType: 'OFFSCREEN_DOCUMENT' as unknown as chrome.runtime.ContextType,
+    contextType: 'OFFSCREEN_DOCUMENT',
     documentUrl: 'chrome-extension://ext/src/offscreen/offscreen.html',
   } as chrome.runtime.ExtensionContext;
 }

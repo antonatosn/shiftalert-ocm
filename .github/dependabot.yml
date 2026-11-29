@@ -11,6 +11,10 @@ updates:
     labels:
       - 'dependencies'
       - 'security'
+    ignore:
+      # Wait for typescript-eslint (>=4.8.4 <6.1.0) to support TypeScript 7
+      - dependency-name: 'typescript'
+        versions: ['>= 7.0.0']
     groups:
       dev-dependencies:
         dependency-type: 'development'

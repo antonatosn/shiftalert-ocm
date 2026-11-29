@@ -110,10 +110,8 @@ export function AlertsTab({
   onChangeConfig,
   onNotificationHealthChange,
 }: AlertsTabProps) {
-  const [selectedGuideOs, setSelectedGuideOs] = useState<OsResolutionGuide['os']>(
-    () => getOsGuide(notificationHealth.platform).os,
-  );
-  const [userPickedGuideOs, setUserPickedGuideOs] = useState<boolean>(false);
+  const [pickedGuideOs, setPickedGuideOs] = useState<OsResolutionGuide['os'] | null>(null);
+  const selectedGuideOs = pickedGuideOs ?? getOsGuide(notificationHealth.platform).os;
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
   const [isRunningDeliveryTest, setIsRunningDeliveryTest] = useState<boolean>(false);
   const [awaitingDeliveryConfirm, setAwaitingDeliveryConfirm] = useState<boolean>(false);
@@ -124,12 +122,6 @@ export function AlertsTab({
 
   const sirenTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (!userPickedGuideOs) {
-      setSelectedGuideOs(getOsGuide(notificationHealth.platform).os);
-    }
-  }, [notificationHealth.platform, userPickedGuideOs]);
 
   useEffect(() => {
     let cancelled = false;
@@ -464,8 +456,7 @@ export function AlertsTab({
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
-                      setUserPickedGuideOs(true);
-                      setSelectedGuideOs(tab.os);
+                      setPickedGuideOs(tab.os);
                     }}
                     className="px-2.5 py-1 rounded-[3px] text-xs font-medium cursor-pointer transition-colors"
                     style={

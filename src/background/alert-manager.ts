@@ -602,7 +602,7 @@ export function createAlertManager(
       await openOrFocusAlertWindow();
     }
 
-    let sirenPlaying = false;
+    let sirenPlaying: boolean;
     if (config.onDuty && context.activeAlarmIncidentIds.length > 0) {
       if (highestEventSoundPriority !== null && config.volume > 0) {
         await playSiren(highestEventSoundPriority, config.volume, shouldLoopEventSound);

@@ -168,7 +168,7 @@ describe('offscreen audio controller', () => {
         capturedListener = fn;
       }),
       removeListener: removeListenerSpy,
-    } as unknown as chrome.runtime.ExtensionMessageEvent;
+    } as unknown as typeof chrome.runtime.onMessage;
 
     const unregister = registerOffscreenMessageListener(controller, fakeEvent);
     expect(capturedListener).toBeDefined();
@@ -198,7 +198,7 @@ describe('offscreen audio controller', () => {
         errListener = fn;
       }),
       removeListener: vi.fn(),
-    } as unknown as chrome.runtime.ExtensionMessageEvent;
+    } as unknown as typeof chrome.runtime.onMessage;
     registerOffscreenMessageListener(throwingController, errEvent);
     const sendErrResp = vi.fn();
     errListener?.({ type: 'PLAY_SIREN', priority: 1, volume: 0.8 }, {}, sendErrResp);
@@ -269,7 +269,7 @@ describe('offscreen audio controller', () => {
         captured = fn;
       }),
       removeListener: vi.fn(),
-    } as unknown as chrome.runtime.ExtensionMessageEvent;
+    } as unknown as typeof chrome.runtime.onMessage;
     registerOffscreenMessageListener(controller, fakeEvent);
     const sendResp = vi.fn();
     expect(captured?.({ type: 'SET_FAST_POLL', intervalMs: 5000 }, {}, sendResp)).toBe(true);

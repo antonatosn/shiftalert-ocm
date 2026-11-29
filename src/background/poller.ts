@@ -52,6 +52,8 @@ export interface SecretsPatch {
   readonly reverseProxyHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
+export type IdleStateValue = `${chrome.idle.IdleState}` | chrome.idle.IdleState;
+
 export interface PollerController {
   initialize(): Promise<void>;
   ensurePollAlarm(): Promise<void>;
@@ -59,7 +61,7 @@ export interface PollerController {
   pollNow(): Promise<ExtensionRuntimeState>;
   handleAlarm(alarmName: string): Promise<void>;
   handleFastPollTick(): Promise<void>;
-  handleIdleStateChanged(state: chrome.idle.IdleState): Promise<void>;
+  handleIdleStateChanged(state: IdleStateValue): Promise<void>;
   ackIncident(incidentId: string): Promise<ExtensionRuntimeState>;
   resolveIncident(incidentId: string): Promise<ExtensionRuntimeState>;
   snoozeIncident(
@@ -661,7 +663,7 @@ export function createPollerController(params: {
     }
   };
 
-  const handleIdleStateChanged = async (state: chrome.idle.IdleState): Promise<void> => {
+  const handleIdleStateChanged = async (state: IdleStateValue): Promise<void> => {
     if (state !== 'active') {
       return;
     }

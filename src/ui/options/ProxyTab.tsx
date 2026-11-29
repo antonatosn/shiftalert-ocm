@@ -93,9 +93,10 @@ export function ProxyTab({
   const [isTestingProxy, setIsTestingProxy] = useState<boolean>(false);
   const [proxyTestResult, setProxyTestResult] = useState<DiagnosticsResult | null>(null);
   const [proxyTestError, setProxyTestError] = useState<string | null>(null);
-  const [originPermissionState, setOriginPermissionState] = useState<
-    'unknown' | 'granted' | 'missing' | 'denied' | 'unavailable'
-  >('unknown');
+  const [originPermissionRecord, setOriginPermissionRecord] = useState<{
+    readonly origin: string;
+    readonly state: 'granted' | 'missing' | 'denied' | 'unavailable';
+  } | null>(null);
 
   const proxy = config.proxyConfig;
 
@@ -110,14 +111,22 @@ export function ProxyTab({
     return deriveOriginPattern(candidate);
   }, [proxy, config.apiBaseUrl]);
 
+  const setOriginPermissionState = (
+    state: 'unknown' | 'granted' | 'missing' | 'denied' | 'unavailable',
+  ): void => {
+    if (state === 'unknown' || reverseOriginPattern === null) {
+      setOriginPermissionRecord(null);
+      return;
+    }
+    setOriginPermissionRecord({ origin: reverseOriginPattern, state });
+  };
+
   useEffect(() => {
     if (proxy.mode !== 'reverse' || reverseOriginPattern === null) {
-      setOriginPermissionState('unknown');
       return;
     }
     const permissions = getChromePermissions();
     if (permissions === undefined || typeof permissions.contains !== 'function') {
-      setOriginPermissionState('unavailable');
       return;
     }
     let cancelled = false;
@@ -125,18 +134,33 @@ export function ProxyTab({
       .contains({ origins: [reverseOriginPattern] })
       .then((granted) => {
         if (!cancelled) {
-          setOriginPermissionState(granted ? 'granted' : 'missing');
+          setOriginPermissionRecord({
+            origin: reverseOriginPattern,
+            state: granted ? 'granted' : 'missing',
+          });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setOriginPermissionState('unavailable');
+          setOriginPermissionRecord({
+            origin: reverseOriginPattern,
+            state: 'unavailable',
+          });
         }
       });
     return () => {
       cancelled = true;
     };
   }, [proxy.mode, reverseOriginPattern]);
+
+  const originPermissionState: 'unknown' | 'granted' | 'missing' | 'denied' | 'unavailable' =
+    proxy.mode !== 'reverse' || reverseOriginPattern === null
+      ? 'unknown'
+      : originPermissionRecord?.origin === reverseOriginPattern
+        ? originPermissionRecord.state
+        : getChromePermissions()?.contains === undefined
+          ? 'unavailable'
+          : 'unknown';
 
   const pacPreview = useMemo(() => {
     if (proxy.mode !== 'scoped') {

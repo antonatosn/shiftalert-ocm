@@ -36,7 +36,7 @@ export interface ChromeProxyAdapter {
 export interface ChromeNotificationsAdapter {
   create(
     notificationId: string,
-    options: chrome.notifications.NotificationOptions<true>,
+    options: chrome.notifications.NotificationCreateOptions,
   ): Promise<string>;
   update(
     notificationId: string,

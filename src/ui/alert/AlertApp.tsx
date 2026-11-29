@@ -117,6 +117,16 @@ export function AlertApp({
     initialState ?? null,
   );
   const [isLoading, setIsLoading] = useState<boolean>(initialState === undefined);
+  const [prevInitialState, setPrevInitialState] = useState<ExtensionRuntimeState | undefined>(
+    initialState,
+  );
+  if (initialState !== prevInitialState) {
+    setPrevInitialState(initialState);
+    if (initialState !== undefined) {
+      setRuntimeState(initialState);
+      setIsLoading(false);
+    }
+  }
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [silencing, setSilencing] = useState<boolean>(false);
@@ -142,12 +152,28 @@ export function AlertApp({
 
   useEffect(() => {
     if (initialState !== undefined) {
-      setRuntimeState(initialState);
-      setIsLoading(false);
       return;
     }
-    void fetchState();
-  }, [initialState, fetchState]);
+    let cancelled = false;
+    void sendReq({ type: 'GET_STATE' }).then((response) => {
+      if (cancelled) {
+        return;
+      }
+      if (response.ok && response.type === 'GET_STATE') {
+        setRuntimeState(response.state);
+        setErrorMessage(null);
+        setIsLoading(false);
+        return;
+      }
+      if (!response.ok) {
+        setErrorMessage(response.error);
+        setIsLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialState, sendReq]);
 
   useEffect(() => {
     const unsubscribe = subscribeStateUpdates(() => {

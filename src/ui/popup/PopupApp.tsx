@@ -146,6 +146,16 @@ export function PopupApp({
     initialState ?? null,
   );
   const [isInitialLoading, setIsInitialLoading] = useState<boolean>(initialState === undefined);
+  const [prevInitialState, setPrevInitialState] = useState<ExtensionRuntimeState | undefined>(
+    initialState,
+  );
+  if (initialState !== prevInitialState) {
+    setPrevInitialState(initialState);
+    if (initialState !== undefined) {
+      setRuntimeState(initialState);
+      setIsInitialLoading(false);
+    }
+  }
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -173,12 +183,28 @@ export function PopupApp({
 
   useEffect(() => {
     if (initialState !== undefined) {
-      setRuntimeState(initialState);
-      setIsInitialLoading(false);
       return;
     }
-    void fetchState();
-  }, [initialState, fetchState]);
+    let cancelled = false;
+    void sendReq({ type: 'GET_STATE' }).then((response) => {
+      if (cancelled) {
+        return;
+      }
+      if (response.ok && response.type === 'GET_STATE') {
+        setRuntimeState(response.state);
+        setLoadError(null);
+        setIsInitialLoading(false);
+        return;
+      }
+      if (!response.ok) {
+        setLoadError(response.error);
+        setIsInitialLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialState, sendReq]);
 
   useEffect(() => {
     const unsubscribe = subscribeStateUpdates(() => {

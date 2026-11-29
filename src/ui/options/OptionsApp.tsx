@@ -158,38 +158,56 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
     }
   }, [draftConfig]);
 
-  const refreshState = useCallback(async (preserveDraft: boolean): Promise<void> => {
-    const res = await sendExtensionRequest({ type: 'GET_STATE' });
-    if (!res.ok) {
-      setLoadError(res.error);
-      setIsLoading(false);
-      return;
-    }
-    if (res.type === 'GET_STATE') {
-      setLoadError(null);
-      setRuntimeState(res.state);
-      setSavedConfig(res.state.config);
-      if (!preserveDraft || !hasUnsavedRef.current) {
-        setDraftConfig(res.state.config);
-        setDraftSecrets(
-          createEmptySecretsDraft(
-            res.state.config.proxyConfig.mode === 'reverse'
-              ? (res.state.config.proxyConfig.customHeaderNames ?? [])
-              : [],
-          ),
-        );
+  const applyFetchedState = useCallback(
+    (res: Awaited<ReturnType<typeof sendExtensionRequest>>, preserveDraft: boolean): void => {
+      if (!res.ok) {
+        setLoadError(res.error);
+        setIsLoading(false);
+        return;
       }
-      setIsLoading(false);
-    }
-  }, []);
+      if (res.type === 'GET_STATE') {
+        setLoadError(null);
+        setRuntimeState(res.state);
+        setSavedConfig(res.state.config);
+        if (!preserveDraft || !hasUnsavedRef.current) {
+          setDraftConfig(res.state.config);
+          setDraftSecrets(
+            createEmptySecretsDraft(
+              res.state.config.proxyConfig.mode === 'reverse'
+                ? (res.state.config.proxyConfig.customHeaderNames ?? [])
+                : [],
+            ),
+          );
+        }
+        setIsLoading(false);
+      }
+    },
+    [],
+  );
+
+  const refreshState = useCallback(
+    async (preserveDraft: boolean): Promise<void> => {
+      const res = await sendExtensionRequest({ type: 'GET_STATE' });
+      applyFetchedState(res, preserveDraft);
+    },
+    [applyFetchedState],
+  );
 
   useEffect(() => {
     if (initialState !== undefined) {
       applyThemePreference(initialState.config.theme);
       return;
     }
-    void refreshState(false);
-  }, [initialState, refreshState]);
+    let cancelled = false;
+    void sendExtensionRequest({ type: 'GET_STATE' }).then((res) => {
+      if (!cancelled) {
+        applyFetchedState(res, false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialState, applyFetchedState]);
 
   useEffect(() => {
     const unsubscribe = subscribeStateUpdates(() => {
@@ -216,7 +234,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
     if (typeof window !== 'undefined') {
       const targetHash = `#${tab}`;
       if (window.location.hash !== targetHash) {
-        window.location.hash = targetHash;
+        window.history.replaceState(null, '', targetHash);
       }
     }
   };

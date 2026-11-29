@@ -359,7 +359,7 @@ export function createOffscreenAudioController(
  */
 export function registerOffscreenMessageListener(
   controller: OffscreenAudioController,
-  runtimeOnMessage: chrome.runtime.ExtensionMessageEvent,
+  runtimeOnMessage: typeof chrome.runtime.onMessage,
 ): () => void {
   const listener = (
     message: unknown,

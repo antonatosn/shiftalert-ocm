@@ -82,6 +82,7 @@ function createPollerHarness(fetchFn: HttpClient['fetch'], initialNowMs = 1_764_
     alarmsMap.set(name, {
       name,
       scheduledTime: nowMs + (info.delayInMinutes ?? 1) * 60_000,
+      persistAcrossSessions: false,
       ...(info.periodInMinutes !== undefined ? { periodInMinutes: info.periodInMinutes } : {}),
     });
     return Promise.resolve();
@@ -111,7 +112,7 @@ function createPollerHarness(fetchFn: HttpClient['fetch'], initialNowMs = 1_764_
       offscreenOpen
         ? [
             {
-              contextType: 'OFFSCREEN_DOCUMENT' as unknown as chrome.runtime.ContextType,
+              contextType: 'OFFSCREEN_DOCUMENT',
             } as chrome.runtime.ExtensionContext,
           ]
         : [],

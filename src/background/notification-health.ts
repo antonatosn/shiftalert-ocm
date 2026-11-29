@@ -141,6 +141,7 @@ export function createNotificationHealthMonitor(
       await probeAndPersist({ desktopDeliveryStatus: 'blocked_suspected' });
       throw new Error(
         `Desktop delivery test notification failed: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
       );
     }
 
