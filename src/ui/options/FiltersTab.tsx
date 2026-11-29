@@ -117,7 +117,7 @@ const SAMPLE_PREVIEW_INCIDENTS: readonly SamplePreviewIncident[] = [
     state: 'inProgress',
     owner: 'nikos',
     team: 'devops',
-    summary: 'TLS certificate expiring in 48h for webhook-relay.corp.ibm.com',
+    summary: 'TLS certificate expiring in 48h for webhook-relay.example.com',
     eventSources: ['Cert-Manager'],
     serviceLabel: 'webhook-relay',
     resource: { name: 'webhook-relay', service: 'webhook-relay' },

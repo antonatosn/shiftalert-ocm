@@ -428,7 +428,7 @@ export function createAlertManager(
 
   const notifyWatchdogError = async (watchdog: WatchdogState): Promise<void> => {
     const isAuth = watchdog.status === 'auth_error';
-    const title = isAuth ? 'IBM On-Call Monitoring Auth Error' : 'IBM On-Call Monitoring Offline';
+    const title = isAuth ? 'ShiftAlert — Monitoring Auth Error' : 'ShiftAlert — Monitoring Offline';
     const message =
       watchdog.lastErrorMessage ??
       (isAuth
@@ -482,7 +482,7 @@ export function createAlertManager(
         adapters.action.setBadgeText({ text: '!' }),
         adapters.action.setBadgeBackgroundColor({ color: '#EA580C' }),
         adapters.action.setTitle({
-          title: `IBM On-Call Manager — ${watchdog.status === 'auth_error' ? 'Auth Error' : 'Monitoring Offline'}: ${watchdog.lastErrorMessage ?? 'Check diagnostics'}`,
+          title: `ShiftAlert — ${watchdog.status === 'auth_error' ? 'Auth Error' : 'Monitoring Offline'}: ${watchdog.lastErrorMessage ?? 'Check diagnostics'}`,
         }),
       ]);
       return;
@@ -493,8 +493,8 @@ export function createAlertManager(
     const shiftStatus = config.onDuty ? 'On-Call Active' : 'Off-Shift';
     const title =
       unackedCount > 0
-        ? `IBM On-Call Manager — ${shiftStatus} (${String(unackedCount)} unacknowledged)`
-        : `IBM On-Call Manager — ${shiftStatus}`;
+        ? `ShiftAlert — ${shiftStatus} (${String(unackedCount)} unacknowledged)`
+        : `ShiftAlert — ${shiftStatus}`;
 
     await Promise.all([
       adapters.action.setBadgeText({ text: badgeText }),

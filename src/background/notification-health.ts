@@ -131,7 +131,7 @@ export function createNotificationHealthMonitor(
       await adapters.notifications.create(notificationId, {
         type: 'basic',
         iconUrl: adapters.runtime.getURL('icons/icon-128.png'),
-        title: 'IBM On-Call Manager — Desktop Delivery Test',
+        title: 'ShiftAlert — Desktop Delivery Test',
         message:
           'Confirm you see this persistent notification banner. Return to Options -> Alerts & Audio to mark verified.',
         priority: 2,

@@ -521,7 +521,7 @@ export const ExtensionConfigSchema = z.object({
   apiBaseUrl: z.string().url().default('https://oncallmanager.ibm.com/api'),
   apiKeyName: z.string().default(''),
   incidentWebUrlTemplate: z.string().default('https://oncallmanager.ibm.com/incidents/{id}'),
-  pollIntervalSeconds: z.number().int().min(5).max(300).default(5),
+  pollIntervalSeconds: z.number().int().min(5).max(300).default(30),
   lookbackHours: z.number().int().min(1).max(720).default(168),
   shiftLabel: z.string().default('Primary until shift handoff'),
   onDuty: z.boolean().default(true),

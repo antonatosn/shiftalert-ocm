@@ -771,6 +771,12 @@ describe('Options Studio UI & Accessibility', () => {
     expect(
       await screen.findByRole('heading', { name: 'Connection, Auth & Shift Metadata' }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'ShiftAlert · Options Studio' }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('unofficial-disclaimer')).toHaveTextContent(
+      'Not affiliated with, endorsed by, or sponsored by IBM.',
+    );
 
     const pwInput = screen.getByLabelText('API Key Password');
     expect(pwInput).toHaveAttribute('type', 'password');
@@ -781,7 +787,10 @@ describe('Options Studio UI & Accessibility', () => {
 
     await user.click(screen.getByLabelText(/Session-Only Secrets/));
     const pollSelect = screen.getByLabelText('Poll Interval');
-    expect(pollSelect).toHaveValue('5');
+    expect(pollSelect).toHaveValue('30');
+    expect(screen.queryByTestId('fast-poll-note')).not.toBeInTheDocument();
+
+    await user.selectOptions(pollSelect, '5');
     expect(screen.getByTestId('fast-poll-note')).toHaveTextContent(
       'Fast poll (5s): offscreen timer + 30s MV3 alarm watchdog · session cache & 304 ETag · auto-backs off on 429.',
     );

@@ -57,7 +57,7 @@ async function sendMessageFromExtensionPage(
   return parsed;
 }
 
-test.describe.serial('IBM On-Call Manager MV3 Extension E2E', () => {
+test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () => {
   let context: BrowserContext;
   let ocmServer: MockOcmServer;
   let proxyServer: MockProxyServer;
@@ -130,19 +130,27 @@ test.describe.serial('IBM On-Call Manager MV3 Extension E2E', () => {
     await optionsPage.goto(`chrome-extension://${extensionId}/src/ui/options/options.html`);
 
     await expect(
-      optionsPage.getByRole('heading', { name: 'IBM On-Call Manager · Options Studio' }),
+      optionsPage.getByRole('heading', { name: 'ShiftAlert · Options Studio' }),
     ).toBeVisible();
+    await expect(optionsPage.getByTestId('unofficial-disclaimer')).toContainText(
+      'Not affiliated with, endorsed by, or sponsored by IBM.',
+    );
 
     // Lock Dark theme for deterministic dark-mode inspection & screenshots
     await optionsPage.getByRole('button', { name: 'Dark', exact: true }).click();
     await expect(optionsPage.locator('html')).toHaveAttribute('data-theme', 'dark');
 
-    // 1) Connection & Shift tab: verify default 5s fast-poll & configure mock OCM URL + Basic Auth
+    // 1) Connection & Shift tab: verify conservative 30s default & opt-in 5s fast-poll
     await optionsPage.getByRole('button', { name: /Connection & Shift/i }).click();
     const pollIntervalSelect = optionsPage.locator('#conn-poll-interval');
-    await expect(pollIntervalSelect).toHaveValue('5');
+    await expect(pollIntervalSelect).toHaveValue('30');
+    await expect(pollIntervalSelect.locator('option[value="30"]')).toHaveText(
+      '30s (Default · chrome.alarms minimum)',
+    );
     await expect(pollIntervalSelect.locator('option[value="5"]')).toHaveText('5s (Fast Poll)');
     const fastPollNote = optionsPage.getByTestId('fast-poll-note');
+    await expect(fastPollNote).not.toBeVisible();
+    await pollIntervalSelect.selectOption('5');
     await expect(fastPollNote).toBeVisible();
     await expect(fastPollNote).toContainText(
       'Fast poll (5s): offscreen timer + 30s MV3 alarm watchdog · session cache & 304 ETag · auto-backs off on 429.',

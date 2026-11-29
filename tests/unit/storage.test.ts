@@ -124,7 +124,7 @@ describe('StorageRepository', () => {
     localStore.set(ATTRIBUTES_CACHE_STORAGE_KEY, null);
     localStore.set(NOTIFICATION_HEALTH_STORAGE_KEY, { platform: 'dos' });
 
-    expect((await repo.getConfig()).pollIntervalSeconds).toBe(5);
+    expect((await repo.getConfig()).pollIntervalSeconds).toBe(30);
     expect((await repo.getWatchdogState()).status).toBe('healthy');
     expect(await repo.getIncidentsById()).toEqual({});
     expect(await repo.getPollLogs()).toEqual([]);
@@ -519,7 +519,7 @@ describe('chrome-adapters', () => {
     await adapters.action.setBadgeText({ text: '2' });
     await adapters.action.setBadgeBackgroundColor({ color: '#dc2626' });
     await adapters.action.setIcon({ path: { 16: 'icons/icon-16.png' } });
-    await adapters.action.setTitle({ title: 'IBM On-Call' });
+    await adapters.action.setTitle({ title: 'ShiftAlert' });
 
     await expect(adapters.offscreen.hasOffscreenDocument()).resolves.toBe(true);
     await adapters.offscreen.createDocument({

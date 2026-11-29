@@ -17,7 +17,7 @@ const POLL_INTERVAL_OPTIONS: readonly { readonly seconds: number; readonly label
   { seconds: 5, label: '5s (Fast Poll)' },
   { seconds: 10, label: '10s' },
   { seconds: 15, label: '15s' },
-  { seconds: 30, label: '30s (chrome.alarms minimum)' },
+  { seconds: 30, label: '30s (Default · chrome.alarms minimum)' },
   { seconds: 60, label: '60s (1m)' },
   { seconds: 120, label: '120s (2m)' },
   { seconds: 300, label: '300s (5m)' },

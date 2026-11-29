@@ -234,9 +234,9 @@ describe('alert-manager', () => {
   });
 
   it('creates persistent notifications with max 2 buttons, opens offscreen audio safely, focuses window, and stops cleanly', async () => {
-    const h = createAlertHarness();
+    const h = createAlertHarness({ pollIntervalSeconds: 5 });
     const mgr = createAlertManager(h.adapters, h.storage, () => 1_764_410_400_000);
-    const cfg = createDefaultConfig();
+    const cfg = { ...createDefaultConfig(), pollIntervalSeconds: 5 };
     const inc = makeIncident({ id: 'inc-p1', priority: 1 });
     const record: LocalIncidentRecord = {
       incident: inc,
@@ -289,13 +289,13 @@ describe('alert-manager', () => {
     expect(h.spies.createDocument).toHaveBeenCalledTimes(1);
     expect(h.spies.windowsUpdate).toHaveBeenCalledWith(55, { focused: true });
 
-    // With default 5s fast poll active, stopping siren stops audio without closing offscreen
+    // With 5s fast poll active, stopping siren stops audio without closing offscreen
     await mgr.stopSiren();
     expect(h.spies.sendMessage).toHaveBeenCalledWith({ type: 'STOP_SIREN' });
     expect(h.spies.closeDocument).not.toHaveBeenCalled();
 
-    // Switching fast poll off (e.g. >=30s or off-duty) when silent closes offscreen cleanly
-    const hSlow = createAlertHarness({ pollIntervalSeconds: 30 });
+    // With default 30s polling (fast poll off) when silent, stopping siren closes offscreen cleanly
+    const hSlow = createAlertHarness();
     const mgrSlow = createAlertManager(hSlow.adapters, hSlow.storage, () => 1_764_410_400_000);
     await mgrSlow.playSiren(1, 0.8, true);
     await mgrSlow.stopSiren();
@@ -378,7 +378,10 @@ describe('alert-manager', () => {
     await mgr.notifyWatchdogError(errorWatchdog);
     expect(h.spies.notifCreate).toHaveBeenCalledWith(
       WATCHDOG_NOTIFICATION_ID,
-      expect.objectContaining({ requireInteraction: true }),
+      expect.objectContaining({
+        title: 'ShiftAlert — Monitoring Auth Error',
+        requireInteraction: true,
+      }),
     );
   });
 

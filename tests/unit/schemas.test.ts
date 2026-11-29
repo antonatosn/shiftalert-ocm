@@ -281,7 +281,7 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
   it('builds valid defaults for config, secrets, watchdog, and notificationHealth', () => {
     const cfg = createDefaultConfig();
     expect(cfg.apiBaseUrl).toBe('https://oncallmanager.ibm.com/api');
-    expect(cfg.pollIntervalSeconds).toBe(5);
+    expect(cfg.pollIntervalSeconds).toBe(30);
     expect(cfg.lookbackHours).toBe(168);
     expect(cfg.proxyConfig.mode).toBe('system');
     expect(cfg.sessionOnlySecrets).toBe(false);

@@ -112,7 +112,7 @@ function createSampleRecords(): Record<string, LocalIncidentRecord> {
       incident: {
         id: 'inc-ack-1',
         displayId: 'INC-94811',
-        summary: 'TLS certificate expiring in 48h for webhook-relay.corp.ibm.com',
+        summary: 'TLS certificate expiring in 48h for webhook-relay.example.com',
         priority: 2,
         state: 'inProgress',
         owner: 'nikos',

@@ -1,8 +1,8 @@
 {
-  "name": "ibm-oncall-extension",
+  "name": "shiftalert-ocm-extension",
   "version": "1.0.0",
   "private": true,
-  "description": "Mission-critical Chrome Manifest V3 extension for IBM On-Call Manager incident monitoring, proxy routing, and triage",
+  "description": "Unofficial third-party Chrome Manifest V3 extension for IBM On-Call Manager incident monitoring, proxy routing, and triage",
   "type": "module",
   "scripts": {
     "dev": "vite build --watch",

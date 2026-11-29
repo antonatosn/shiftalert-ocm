@@ -414,9 +414,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
         style={{ background: 'var(--ext-surface)', borderColor: 'var(--ext-hairline-strong)' }}
       >
         <div className="flex items-center gap-3 min-w-0">
-          <h1 className="text-sm font-semibold tracking-tight">
-            IBM On-Call Manager · Options Studio
-          </h1>
+          <h1 className="text-sm font-semibold tracking-tight">ShiftAlert · Options Studio</h1>
           <span className="font-mono-ops text-xs" style={{ color: 'var(--ext-muted)' }}>
             {draftConfig.onDuty ? 'On-Call' : 'Off-Shift'} ·{' '}
             {formatWatchdogStatus(runtimeState.watchdog.status)}
@@ -570,6 +568,16 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
             </div>
             <div>Proxy: {draftConfig.proxyConfig.mode}</div>
           </div>
+
+          <p
+            data-testid="unofficial-disclaimer"
+            className="mt-4 pt-3 border-t text-[11px] leading-relaxed"
+            style={{ borderColor: 'var(--ext-hairline)', color: 'var(--ext-muted)' }}
+          >
+            Unofficial third-party extension for IBM On-Call Manager. Not affiliated with, endorsed
+            by, or sponsored by IBM. IBM and IBM On-Call Manager are trademarks of International
+            Business Machines Corporation.
+          </p>
         </aside>
 
         <main className="md:col-span-9 lg:col-span-9 xl:col-span-10 p-5 md:p-6 overflow-y-auto ext-scroll">

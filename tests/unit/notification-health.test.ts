@@ -135,6 +135,7 @@ describe('notification-health', () => {
     expect(h.spies.createNotif).toHaveBeenCalledWith(
       testOut.notificationId,
       expect.objectContaining({
+        title: 'ShiftAlert — Desktop Delivery Test',
         requireInteraction: true,
         priority: 2,
       }),
