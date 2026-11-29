@@ -126,21 +126,21 @@ export const ResourceSchema = z
     hostname: OptionalNullableStringSchema,
     ipAddress: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const TypeSchema = z
   .object({
     eventType: OptionalNullableStringSchema,
     statusOrThreshold: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const UrlAndDescriptionSchema = z
   .object({
     url: z.string(),
     description: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const RunbookRefSchema = z
   .object({
@@ -148,7 +148,7 @@ export const RunbookRefSchema = z
     url: OptionalNullableStringSchema,
     description: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const EventSchema = z
   .object({
@@ -186,7 +186,7 @@ export const EventSchema = z
     incidentUuid: OptionalNullableStringSchema,
     eventsURL: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const TimelineEntryTypeSchema = z.enum([
   'created',
@@ -224,7 +224,7 @@ export const TimelineEntrySchema = z
     oldState: OptionalNullableStringSchema,
     policyName: OptionalNullableStringSchema,
   })
-  .passthrough();
+  .loose();
 
 export const IncidentSchema = z
   .object({
@@ -269,7 +269,7 @@ export const IncidentSchema = z
       )
       .optional(),
   })
-  .passthrough();
+  .loose();
 
 const AttributeValueStringSchema = z.preprocess(
   (val) => (typeof val === 'number' || typeof val === 'boolean' ? String(val) : val),
@@ -287,11 +287,11 @@ const RawAttributeSpecSchema = z
     enumValues: z.array(AttributeValueStringSchema).optional(),
     description: z.string().optional(),
   })
-  .passthrough();
+  .loose();
 
 export const AttributeSpecSchema = RawAttributeSpecSchema.refine(
   (spec) => (spec.name ?? spec.attribute) !== undefined,
-  { message: 'AttributeSpec must include either "name" or "attribute"' },
+  { error: 'AttributeSpec must include either "name" or "attribute"' },
 ).transform((spec) => {
   const canonicalName = spec.name ?? spec.attribute ?? '';
   const values = spec.values ?? spec.enumValues;
@@ -306,7 +306,7 @@ export const AttributeSpecSchema = RawAttributeSpecSchema.refine(
 export const AttributeListResponseSchema = z
   .union([
     z.array(AttributeSpecSchema),
-    z.object({ attributes: z.array(AttributeSpecSchema) }).passthrough(),
+    z.object({ attributes: z.array(AttributeSpecSchema) }).loose(),
   ])
   .transform((val) => (Array.isArray(val) ? val : val.attributes));
 
@@ -316,7 +316,7 @@ export const ErrorDetailSchema = z
     field: z.string().optional(),
     message: z.string().optional(),
   })
-  .passthrough();
+  .loose();
 
 export const ErrorResponseSchema = z
   .object({
@@ -326,7 +326,7 @@ export const ErrorResponseSchema = z
     errors: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
     warnings: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
   })
-  .passthrough();
+  .loose();
 
 export const IncidentV2ResponseSchema = z
   .object({
@@ -337,7 +337,7 @@ export const IncidentV2ResponseSchema = z
     hasMore: z.boolean().optional(),
     nextPageToken: z.string().nullable().optional(),
   })
-  .passthrough();
+  .loose();
 
 export const IncidentV1ResponseSchema = z.union([
   z.array(IncidentSchema),
@@ -347,17 +347,17 @@ export const IncidentV1ResponseSchema = z.union([
       matchedIncidents: z.array(IncidentSchema).optional(),
       totalIncidents: z.number().optional(),
     })
-    .passthrough(),
+    .loose(),
 ]);
 
 export const EventsResponseSchema = z
-  .union([z.array(EventSchema), z.object({ events: z.array(EventSchema) }).passthrough()])
+  .union([z.array(EventSchema), z.object({ events: z.array(EventSchema) }).loose()])
   .transform((val) => (Array.isArray(val) ? val : val.events));
 
 export const TimelineResponseSchema = z
   .union([
     z.array(TimelineEntrySchema),
-    z.object({ timeline: z.array(TimelineEntrySchema) }).passthrough(),
+    z.object({ timeline: z.array(TimelineEntrySchema) }).loose(),
   ])
   .transform((val) => (Array.isArray(val) ? val : val.timeline));
 
@@ -381,11 +381,11 @@ export const ProxyConfigSchema = z.discriminatedUnion('mode', [
   }),
   z.object({
     mode: z.literal('pac_url'),
-    pacUrl: z.string().url(),
+    pacUrl: z.url(),
   }),
   z.object({
     mode: z.literal('reverse'),
-    customBaseUrl: z.string().url().optional(),
+    customBaseUrl: z.url().optional(),
     customHeaderNames: z.array(z.string()).optional(),
   }),
 ]);
@@ -518,7 +518,7 @@ export const PriorityAlertMatrixSchema = z.object({
 });
 
 export const ExtensionConfigSchema = z.object({
-  apiBaseUrl: z.string().url().default('https://oncallmanager.ibm.com/api'),
+  apiBaseUrl: z.url().default('https://oncallmanager.ibm.com/api'),
   apiKeyName: z.string().default(''),
   incidentWebUrlTemplate: z.string().default('https://oncallmanager.ibm.com/incidents/{id}'),
   pollIntervalSeconds: z.number().int().min(5).max(300).default(30),
@@ -579,6 +579,12 @@ export const ExtensionSecretsSchema = z.object({
   apiKeyPassword: z.string().default(''),
   proxyPassword: z.string().default(''),
   reverseProxyHeaders: z.record(z.string(), z.string()).default({}),
+});
+
+export const ExtensionSecretsPatchSchema = z.object({
+  apiKeyPassword: z.string().optional(),
+  proxyPassword: z.string().optional(),
+  reverseProxyHeaders: z.record(z.string(), z.string()).optional(),
 });
 
 export const TriageBucketSchema = z.enum(['triggered', 'acknowledged', 'resolved']);
@@ -708,7 +714,7 @@ export const ExtensionRuntimeStateSchema = z.object({
   }),
   incidentsById: z.record(z.string(), LocalIncidentRecordSchema),
   watchdog: WatchdogStateSchema,
-  notificationHealth: NotificationHealthSchema.default({}),
+  notificationHealth: NotificationHealthSchema.prefault({}),
   pollLogs: z.array(PollLogEntrySchema),
   cachedIncidentAttributes: z.array(AttributeSpecSchema),
   cachedEventAttributes: z.array(AttributeSpecSchema),
@@ -726,11 +732,11 @@ export const ExtensionRequestSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('SILENCE_ALARM'), incidentId: z.string().min(1).optional() }),
   z.object({ type: z.literal('UPDATE_CONFIG'), config: ExtensionConfigSchema }),
-  z.object({ type: z.literal('UPDATE_SECRETS'), secrets: ExtensionSecretsSchema.partial() }),
+  z.object({ type: z.literal('UPDATE_SECRETS'), secrets: ExtensionSecretsPatchSchema }),
   z.object({
     type: z.literal('TEST_CONNECTION'),
     configOverride: ExtensionConfigSchema.optional(),
-    secretsOverride: ExtensionSecretsSchema.partial().optional(),
+    secretsOverride: ExtensionSecretsPatchSchema.optional(),
   }),
   z.object({
     type: z.literal('TEST_PROXY'),

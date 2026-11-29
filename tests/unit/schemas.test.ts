@@ -457,6 +457,15 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
       type: 'SET_FAST_POLL',
       intervalMs: null,
     });
+    expect(
+      ExtensionRequestSchema.parse({
+        type: 'UPDATE_SECRETS',
+        secrets: { proxyPassword: 'proxy-only-secret' },
+      }),
+    ).toEqual({
+      type: 'UPDATE_SECRETS',
+      secrets: { proxyPassword: 'proxy-only-secret' },
+    });
 
     expect(
       ExtensionResponseSchema.parse({

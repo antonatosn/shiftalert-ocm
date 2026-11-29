@@ -78,7 +78,7 @@ export interface StorageRepository {
 async function readOptionalValidated<T>(
   area: ChromeStorageAreaAdapter,
   key: string,
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
 ): Promise<T | undefined> {
   const result = await area.get(key);
   const raw = result[key];
@@ -92,7 +92,7 @@ async function readOptionalValidated<T>(
 async function readValidated<T>(
   area: ChromeStorageAreaAdapter,
   key: string,
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
   fallback: () => T,
 ): Promise<T> {
   const parsed = await readOptionalValidated(area, key, schema);

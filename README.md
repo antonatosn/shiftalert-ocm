@@ -1,8 +1,33 @@
-# ShiftAlert for IBM On-Call Manager
+<p align="center">
+  <img src="./store-assets/store-icon-128x128.png" alt="ShiftAlert Logo" width="88" height="88" />
+</p>
+
+<h1 align="center">ShiftAlert for IBM On-Call Manager</h1>
+
+<p align="center">
+  <a href="https://github.com/antonatosn/shiftalert-ocm/actions/workflows/ci.yml"><img src="https://github.com/antonatosn/shiftalert-ocm/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/antonatosn/shiftalert-ocm/actions/workflows/codeql.yml"><img src="https://github.com/antonatosn/shiftalert-ocm/actions/workflows/codeql.yml/badge.svg" alt="CodeQL" /></a>
+  <a href="https://github.com/antonatosn/shiftalert-ocm/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/coverage-94%25-22C55E?logo=vitest&logoColor=white" alt="Test Coverage 94%" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/antonatosn/shiftalert-ocm?color=22C55E" alt="License: MIT" /></a>
+  <a href="./SECURITY.md"><img src="https://img.shields.io/badge/security-policy-2563EB?logo=github&logoColor=white" alt="Security Policy" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/antonatosn/shiftalert-ocm"><img src="https://img.shields.io/github/languages/top/antonatosn/shiftalert-ocm?color=3178C6&logo=typescript&logoColor=white" alt="Top Language: TypeScript" /></a>
+  <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3" />
+  <img src="https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white" alt="React 19" />
+  <img src="https://img.shields.io/badge/Tailwind%20CSS-4-06B6D4?logo=tailwindcss&logoColor=white" alt="Tailwind CSS 4" />
+  <img src="https://img.shields.io/badge/Zod-4-3E67B1?logo=zod&logoColor=white" alt="Zod 4" />
+  <a href="https://github.com/antonatosn/shiftalert-ocm/issues"><img src="https://img.shields.io/github/issues/antonatosn/shiftalert-ocm" alt="GitHub Issues" /></a>
+</p>
 
 An independent, unofficial **Chrome Manifest V3** extension for monitoring, filtering, and triaging on-call incidents from **IBM On-Call Manager** directly in Chrome.
 
 > **Disclaimer:** ShiftAlert is an independent, unofficial third-party extension. It is **not** affiliated with, endorsed by, or sponsored by International Business Machines Corporation (IBM). IBM and IBM On-Call Manager are trademarks of International Business Machines Corporation.
+
+<p align="center">
+  <img src="./store-assets/promo-marquee-1400x560.png" alt="ShiftAlert for IBM On-Call Manager Preview" width="100%" />
+</p>
 
 ---
 

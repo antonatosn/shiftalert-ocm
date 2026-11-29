@@ -1042,11 +1042,14 @@ function parseQueryTimestamp(raw: string | null, paramName: string): number | nu
 }
 
 function extractQueryMap(searchParams: URLSearchParams): Readonly<Record<string, string>> {
-  const result: Record<string, string> = {};
+  const entries = new Map<string, string>();
   for (const [key, value] of searchParams.entries()) {
-    result[key] = value;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    entries.set(key, value);
   }
-  return result;
+  return Object.fromEntries(entries);
 }
 
 function toMockPriority(value: unknown): MockPriority | undefined {
