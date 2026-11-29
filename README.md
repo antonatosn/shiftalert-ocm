@@ -91,6 +91,7 @@ Built with **TypeScript (strict mode)**, **React 19**, **Tailwind CSS v4**, **Zo
 ## License, Privacy & Trademark Notice
 
 - **License:** [MIT](./LICENSE)
+- **Security Policy:** [SECURITY.md](./SECURITY.md)
 - **Privacy Policy:** [PRIVACY.md](./PRIVACY.md)
 - **Store Submission Docs:** [CHROME_WEB_STORE.md](./CHROME_WEB_STORE.md)
 - **Issues & Support:** [github.com/antonatosn/shiftalert-ocm/issues](https://github.com/antonatosn/shiftalert-ocm/issues)
