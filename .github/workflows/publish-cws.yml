@@ -1,0 +1,312 @@
+name: 'Publish to Chrome Web Store'
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Submit uploaded package for Chrome Web Store review (false = upload draft only)'
+        type: boolean
+        required: false
+        default: false
+      publish_type:
+        description: 'Chrome Web Store publish mode when submitting for review'
+        type: choice
+        required: false
+        default: 'DEFAULT_PUBLISH'
+        options:
+          - 'DEFAULT_PUBLISH'
+          - 'STAGED_PUBLISH'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-cws-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify, Package & Publish to Chrome Web Store
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify version consistency
+        id: meta
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const manifest = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const version = typeof manifest.version === 'string' ? manifest.version.trim() : '';
+
+          if (!version) {
+            throw new Error('manifest.json is missing a valid "version" string.');
+          }
+          if (pkg.version !== version) {
+            throw new Error(`Version mismatch: manifest.json (${version}) !== package.json (${pkg.version}).`);
+          }
+
+          const ref = process.env.GITHUB_REF || '';
+          const refName = process.env.GITHUB_REF_NAME || '';
+          const isTagPush = ref.startsWith('refs/tags/v');
+          if (isTagPush) {
+            const tagVersion = refName.startsWith('v') ? refName.slice(1) : refName;
+            if (tagVersion !== version) {
+              throw new Error(`Git tag "${refName}" does not match manifest.json version "${version}".`);
+            }
+          }
+
+          const shouldPublish = isTagPush || process.env.INPUT_PUBLISH === 'true' ? 'true' : 'false';
+          const zipPath = `shiftalert-v${version}.zip`;
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `version=${version}\nzip_path=${zipPath}\nshould_publish=${shouldPublish}\n`,
+          );
+          console.log(`Prepared release metadata: version=${version}, zip_path=${zipPath}, should_publish=${shouldPublish}`);
+          EOF
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Unit & UI tests with coverage
+        run: npm run test:coverage
+
+      - name: Build production MV3 extension
+        run: npm run build
+
+      - name: Package dist/ into release ZIP
+        env:
+          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
+        run: |
+          if [ ! -f dist/manifest.json ]; then
+            echo "dist/manifest.json not found after build." >&2
+            exit 1
+          fi
+          rm -f "${ZIP_PATH}"
+          (cd dist && zip -r "../${ZIP_PATH}" .)
+          ls -lh "${ZIP_PATH}"
+
+      - name: Upload packaged zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shiftalert-v${{ steps.meta.outputs.version }}
+          path: ${{ steps.meta.outputs.zip_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Validate Chrome Web Store configuration
+        id: auth-check
+        env:
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID || vars.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID || vars.CWS_EXTENSION_ID }}
+          HAS_WIF: ${{ vars.CWS_WIF_PROVIDER != '' && vars.CWS_SERVICE_ACCOUNT != '' }}
+          HAS_SA_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON != '' }}
+          HAS_OAUTH: ${{ secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const publisherId = (process.env.CWS_PUBLISHER_ID || '').trim();
+          const extensionId = (process.env.CWS_EXTENSION_ID || '').trim();
+          if (!publisherId || !extensionId) {
+            throw new Error(
+              'Missing Chrome Web Store identifiers. Set both CWS_PUBLISHER_ID and CWS_EXTENSION_ID as repository secrets or variables in Settings -> Secrets and variables -> Actions.',
+            );
+          }
+
+          let authMode = '';
+          if (process.env.HAS_WIF === 'true') {
+            authMode = 'wif';
+          } else if (process.env.HAS_SA_JSON === 'true') {
+            authMode = 'sa_json';
+          } else if (process.env.HAS_OAUTH === 'true') {
+            authMode = 'oauth';
+          } else {
+            throw new Error(
+              'Missing Chrome Web Store credentials. Configure one auth option: (1) WIF variables CWS_WIF_PROVIDER + CWS_SERVICE_ACCOUNT, (2) secret CWS_SERVICE_ACCOUNT_JSON, or (3) OAuth2 secrets CWS_CLIENT_ID + CWS_CLIENT_SECRET + CWS_REFRESH_TOKEN.',
+            );
+          }
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `auth_mode=${authMode}\n`);
+          console.log(`Chrome Web Store configuration validated (auth_mode=${authMode}).`);
+          EOF
+
+      - name: Authenticate via Google Workload Identity Federation
+        if: steps.auth-check.outputs.auth_mode == 'wif'
+        id: auth-wif
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          token_format: 'access_token'
+          access_token_scopes: 'https://www.googleapis.com/auth/chromewebstore'
+
+      - name: Authenticate via Google Service Account JSON
+        if: steps.auth-check.outputs.auth_mode == 'sa_json'
+        id: auth-sa
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          token_format: 'access_token'
+          access_token_scopes: 'https://www.googleapis.com/auth/chromewebstore'
+
+      - name: Authenticate via OAuth2 Refresh Token
+        if: steps.auth-check.outputs.auth_mode == 'oauth'
+        id: auth-oauth
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const params = new URLSearchParams({
+            client_id: process.env.CWS_CLIENT_ID,
+            client_secret: process.env.CWS_CLIENT_SECRET,
+            refresh_token: process.env.CWS_REFRESH_TOKEN,
+            grant_type: 'refresh_token',
+          });
+
+          const response = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params.toString(),
+          });
+          const bodyText = await response.text();
+          if (!response.ok) {
+            throw new Error(`OAuth2 token exchange failed (${response.status}): ${bodyText}`);
+          }
+
+          const data = JSON.parse(bodyText);
+          const token = typeof data.access_token === 'string' ? data.access_token.trim() : '';
+          if (!token || /[\r\n]/.test(token)) {
+            throw new Error('OAuth2 token response did not contain a valid single-line access_token.');
+          }
+
+          console.log(`::add-mask::${token}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `access_token=${token}\n`);
+          console.log('Obtained OAuth2 access token for Chrome Web Store API v2.');
+          EOF
+
+      - name: Upload and optionally publish via Chrome Web Store API v2
+        env:
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID || vars.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID || vars.CWS_EXTENSION_ID }}
+          CWS_ACCESS_TOKEN: ${{ steps.auth-wif.outputs.access_token || steps.auth-sa.outputs.access_token || steps.auth-oauth.outputs.access_token }}
+          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
+          PUBLISH_TYPE: ${{ inputs.publish_type || 'DEFAULT_PUBLISH' }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const publisherId = encodeURIComponent((process.env.CWS_PUBLISHER_ID || '').trim());
+          const extensionId = encodeURIComponent((process.env.CWS_EXTENSION_ID || '').trim());
+          const token = (process.env.CWS_ACCESS_TOKEN || '').trim();
+          const zipPath = process.env.ZIP_PATH;
+          const shouldPublish = process.env.SHOULD_PUBLISH === 'true';
+          const publishType = process.env.PUBLISH_TYPE || 'DEFAULT_PUBLISH';
+
+          if (!publisherId || !extensionId || !token) {
+            throw new Error('Missing publisher ID, extension ID, or access token before upload.');
+          }
+
+          const zipBytes = fs.readFileSync(zipPath);
+          const uploadUrl = `https://chromewebstore.googleapis.com/upload/v2/publishers/${publisherId}/items/${extensionId}:upload`;
+          const uploadRes = await fetch(uploadUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/zip',
+            },
+            body: zipBytes,
+          });
+          const uploadText = await uploadRes.text();
+          if (!uploadRes.ok) {
+            throw new Error(`CWS API v2 upload failed (${uploadRes.status}): ${uploadText}`);
+          }
+
+          const uploadData = JSON.parse(uploadText);
+          let uploadState = uploadData.uploadState;
+          console.log(`Upload response: itemId=${uploadData.itemId || extensionId}, crxVersion=${uploadData.crxVersion || 'unknown'}, uploadState=${uploadState}`);
+
+          if (uploadState === 'IN_PROGRESS') {
+            const statusUrl = `https://chromewebstore.googleapis.com/v2/publishers/${publisherId}/items/${extensionId}:fetchStatus`;
+            const maxAttempts = 20;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              await new Promise((resolve) => setTimeout(resolve, 5000));
+              const statusRes = await fetch(statusUrl, {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              const statusText = await statusRes.text();
+              if (!statusRes.ok) {
+                throw new Error(`CWS fetchStatus failed (${statusRes.status}): ${statusText}`);
+              }
+              const statusData = JSON.parse(statusText);
+              uploadState = statusData.lastAsyncUploadState;
+              console.log(`Async upload poll ${attempt}/${maxAttempts}: lastAsyncUploadState=${uploadState}`);
+              if (uploadState === 'SUCCEEDED') {
+                break;
+              }
+              if (uploadState === 'FAILED') {
+                throw new Error(`CWS async upload processing failed: ${statusText}`);
+              }
+            }
+          }
+
+          if (uploadState !== 'SUCCEEDED') {
+            throw new Error(`CWS upload did not succeed (final state: ${String(uploadState)}).`);
+          }
+
+          if (!shouldPublish) {
+            console.log('Draft package uploaded successfully (publish disabled).');
+            process.exit(0);
+          }
+
+          const publishUrl = `https://chromewebstore.googleapis.com/v2/publishers/${publisherId}/items/${extensionId}:publish`;
+          const publishRes = await fetch(publishUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ publishType }),
+          });
+          const publishText = await publishRes.text();
+          if (!publishRes.ok) {
+            throw new Error(`CWS API v2 publish failed (${publishRes.status}): ${publishText}`);
+          }
+
+          const publishData = JSON.parse(publishText);
+          console.log(
+            `Publish submitted successfully: itemId=${publishData.itemId || extensionId}, state=${publishData.state || 'unknown'}, publishType=${publishType}`,
+          );
+          EOF

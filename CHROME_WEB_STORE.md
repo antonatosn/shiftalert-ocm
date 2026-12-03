@@ -24,10 +24,10 @@ All files below have been verified for exact Chrome Web Store dimensions and col
 
 ## 1. Package Tab
 
-- **Upload file:** `shiftalert-v1.0.0.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
+- **Upload file:** `shiftalert-v1.0.1.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
 - **Manifest Name:** `ShiftAlert for IBM On-Call Manager`
 - **Short Name:** `ShiftAlert`
-- **Version:** `1.0.0`
+- **Version:** `1.0.1`
 
 ### Rebuild & Repackage Command
 
@@ -41,7 +41,7 @@ pwsh -NoProfile -Command '
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $distRoot = (Resolve-Path "dist").Path
-$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.0.zip"
+$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.1.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
@@ -52,6 +52,25 @@ try {
 } finally { $zip.Dispose() }
 '
 ```
+
+### Automated Publishing via GitHub Actions (`.github/workflows/publish-cws.yml`)
+
+Use [`.github/workflows/publish-cws.yml`](./.github/workflows/publish-cws.yml) to run the quality gate (`typecheck`, `lint`, `format:check`, `test:coverage`, `build`), zip `dist/` with `manifest.json` at root, and upload/submit via the **Chrome Web Store API v2** (`https://chromewebstore.googleapis.com`).
+
+- **Required GitHub Secrets / Variables** (**Settings → Secrets and variables → Actions**):
+  - `CWS_PUBLISHER_ID` — Chrome Web Store Publisher ID
+  - `CWS_EXTENSION_ID` — 32-character Chrome Web Store Extension / Item ID
+  - **One** auth option (`https://www.googleapis.com/auth/chromewebstore` scope):
+    - **Service Account (WIF):** Variables `CWS_WIF_PROVIDER` + `CWS_SERVICE_ACCOUNT`
+    - **Service Account JSON:** Secret `CWS_SERVICE_ACCOUNT_JSON`
+    - **OAuth2 Refresh Token:** Secrets `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, and `CWS_REFRESH_TOKEN`
+- **How to trigger:**
+  - **Manual:** **Actions → Publish to Chrome Web Store → Run workflow** (`publish: false` for draft upload only, or `publish: true` with `DEFAULT_PUBLISH` / `STAGED_PUBLISH`).
+  - **Release tag:** Push a tag matching `manifest.json` (auto-uploads and submits for review):
+
+    ```bash
+    git tag v1.0.1 && git push origin v1.0.1
+    ```
 
 ---
 
@@ -217,10 +236,10 @@ ShiftAlert connects to a user's own IBM On-Call Manager API endpoint configured 
   - Or choose **Unlisted** if you prefer link-only distribution.
 - **Pricing:** `Free`
 - **Geographic Distribution:** `All regions`
-- **Version 1.0.0 Release Notes (optional):**
+- **Version 1.0.1 Release Notes (optional):**
 
 ```text
-Initial public release of ShiftAlert for IBM On-Call Manager (v1.0.0):
+ShiftAlert for IBM On-Call Manager (v1.0.1):
 - Manifest V3 durable polling (30s default, optional 5s fast poll) with ETag / 304 caching and health watchdog
 - Zero static host permissions: dynamic Grant Host Access for user-configured API origins plus linked Web UI URL templates
 - 7 distinct synthesized Web Audio sirens + chimes with per-sound Play/Stop previews, Critical Alert pop-up windows, and OS DND readiness checker
@@ -237,7 +256,7 @@ Initial public release of ShiftAlert for IBM On-Call Manager (v1.0.0):
 
 - [ ] Pay the one-time $5 Chrome Web Store developer registration fee (if new developer account).
 - [ ] Push `PRIVACY.md` to a public HTTPS URL and verify it loads without login.
-- [ ] Upload `shiftalert-v1.0.0.zip` under **Package**.
+- [ ] Upload `shiftalert-v1.0.1.zip` under **Package**.
 - [ ] Upload `store-assets/store-icon-128x128.png`, `store-assets/screenshot-1..5`, `store-assets/promo-small-440x280.png`, and `store-assets/promo-marquee-1400x560.png` under **Store listing**.
 - [ ] Paste the Description, Single Purpose, Permission Justifications, Data Disclosures, Privacy Policy URL, and Reviewer Testing Instructions.
 - [ ] Submit for review.
