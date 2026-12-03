@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { deriveIncidentWebUrlTemplate, inferUserFromApiKey } from '../../shared/schemas.js';
+import {
+  deriveIncidentWebUrlTemplate,
+  inferUserFromApiKey,
+  isAllowedApiUrl,
+  toChromeOriginPattern,
+} from '../../shared/schemas.js';
 import type {
   CachedGroups,
   CachedUsers,
@@ -39,18 +44,6 @@ const LOOKBACK_WINDOW_OPTIONS: readonly { readonly hours: number; readonly label
   { hours: 336, label: '336h (14 days)' },
   { hours: 720, label: '720h (30 days, max)' },
 ];
-
-function deriveOriginPattern(value: string): string | null {
-  try {
-    const parsed = new URL(value.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return `${parsed.origin}/*`;
-  } catch {
-    return null;
-  }
-}
 
 function getChromePermissions(): typeof chrome.permissions | undefined {
   const maybeChrome = (globalThis as { readonly chrome?: Partial<typeof chrome> }).chrome;
@@ -98,11 +91,11 @@ export function ConnectionTab({
   };
 
   const apiUrlBlank = config.apiBaseUrl.trim().length === 0;
+  const apiUrlValid = !apiUrlBlank && isAllowedApiUrl(config.apiBaseUrl);
   const apiOriginPattern = useMemo(
-    () => deriveOriginPattern(config.apiBaseUrl),
+    () => toChromeOriginPattern(config.apiBaseUrl),
     [config.apiBaseUrl],
   );
-  const apiUrlValid = apiOriginPattern !== null;
 
   useEffect(() => {
     if (apiOriginPattern === null) {
@@ -320,6 +313,8 @@ export function ConnectionTab({
             id="conn-api-base-url"
             type="url"
             value={config.apiBaseUrl}
+            aria-invalid={!apiUrlBlank && !apiUrlValid}
+            aria-describedby={!apiUrlBlank && !apiUrlValid ? 'conn-api-url-error' : undefined}
             onChange={(e) => {
               const apiBaseUrl = e.target.value;
               const linked = isWebUrlLinkedRef.current;
@@ -346,8 +341,13 @@ export function ConnectionTab({
             </p>
           ) : (
             !apiUrlValid && (
-              <p className="text-xs font-mono-ops" style={{ color: 'var(--ext-urgent)' }}>
-                Enter a valid http:// or https:// API base URL.
+              <p
+                id="conn-api-url-error"
+                data-testid="conn-api-url-error"
+                className="text-xs font-mono-ops"
+                style={{ color: 'var(--ext-urgent)' }}
+              >
+                Enter an https:// API Base URL (http:// is allowed only for localhost / 127.0.0.1).
               </p>
             )
           )}

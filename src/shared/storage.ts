@@ -22,6 +22,7 @@ import type {
   CachedAttributes,
   CachedGroups,
   CachedUsers,
+  DeepReadonly,
   ExtensionConfig,
   ExtensionRuntimeState,
   ExtensionSecrets,
@@ -52,7 +53,10 @@ export interface StorageRepository {
   getConfig(): Promise<ExtensionConfig>;
   saveConfig(config: ExtensionConfig): Promise<void>;
   getSecrets(sessionOnlyOverride?: boolean): Promise<ExtensionSecrets>;
-  saveSecrets(secrets: ExtensionSecrets, sessionOnlyOverride?: boolean): Promise<void>;
+  saveSecrets(
+    secrets: DeepReadonly<z.input<typeof ExtensionSecretsSchema>>,
+    sessionOnlyOverride?: boolean,
+  ): Promise<void>;
   updateSecrets(
     patch: Partial<ExtensionSecrets>,
     sessionOnlyOverride?: boolean,
@@ -160,7 +164,7 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
     readValidated(area, SECRETS_STORAGE_KEY, ExtensionSecretsSchema, createDefaultSecrets);
 
   const writeSecretsToTarget = async (
-    secrets: ExtensionSecrets,
+    secrets: DeepReadonly<z.input<typeof ExtensionSecretsSchema>>,
     sessionOnly: boolean,
   ): Promise<void> => {
     const validated = ExtensionSecretsSchema.parse(secrets);
@@ -185,7 +189,7 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
   };
 
   const saveSecrets = async (
-    secrets: ExtensionSecrets,
+    secrets: DeepReadonly<z.input<typeof ExtensionSecretsSchema>>,
     sessionOnlyOverride?: boolean,
   ): Promise<void> => {
     const sessionOnly = sessionOnlyOverride ?? (await getConfig()).sessionOnlySecrets;
@@ -202,6 +206,8 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
       apiKeyPassword: patch.apiKeyPassword ?? current.apiKeyPassword,
       proxyPassword: patch.proxyPassword ?? current.proxyPassword,
       reverseProxyHeaders: patch.reverseProxyHeaders ?? current.reverseProxyHeaders,
+      apiOrigin: patch.apiOrigin ?? current.apiOrigin,
+      proxyTarget: patch.proxyTarget ?? current.proxyTarget,
     });
     await writeSecretsToTarget(merged, sessionOnly);
     return merged;

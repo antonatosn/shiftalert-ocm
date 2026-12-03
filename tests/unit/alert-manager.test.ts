@@ -553,4 +553,31 @@ describe('alert-manager', () => {
     await mgr.playSiren(1, 0.9, true, 'none');
     expect(h.spies.sendMessage.mock.calls.length).toBe(countBeforeNone);
   });
+
+  it('safely formats notification context when incident.team collides with Object.prototype keys', async () => {
+    const h = createAlertHarness();
+    const mgr = createAlertManager(h.adapters, h.storage, () => 1_764_410_400_000);
+    const inc = makeIncident({ id: 'inc-proto-team', team: 'constructor', priority: 2 });
+    await mgr.dispatchAlerts([{ reason: 'new_incident', incident: inc, priority: 2 }], {
+      config: { ...createDefaultConfig(), teamAliases: { 'team-a': 'Payments' } },
+      incidentsById: {
+        'inc-proto-team': {
+          incident: inc,
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastAlertedAt: '2026-11-29T10:00:00.000Z',
+          notes: [],
+        },
+      },
+      watchdog: createDefaultWatchdogState(),
+      activeAlarmIncidentIds: ['inc-proto-team'],
+      highestActivePriority: 2,
+    });
+
+    const callOptions = h.spies.notifCreate.mock.calls[0]?.[1];
+    expect(callOptions?.message).toContain('· constructor ·');
+    expect(callOptions?.message).not.toContain('native code');
+  });
 });

@@ -3,6 +3,7 @@ import {
   applyImportedConfig,
   type ConfigImportMode,
   type ConfigImportParseSuccess,
+  describeImportNetworkDiff,
   parseImportedConfigJson,
   serializeConfigExport,
 } from '../../shared/config-transfer.js';
@@ -81,10 +82,16 @@ export function DiagnosticsTab({
   const [parsedImport, setParsedImport] = useState<ConfigImportParseSuccess | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importMode, setImportMode] = useState<ConfigImportMode>('replace');
+  const [includeNetworkAndProxy, setIncludeNetworkAndProxy] = useState<boolean>(false);
   const [configTransferStatus, setConfigTransferStatus] = useState<{
     readonly ok: boolean;
     readonly message: string;
   } | null>(null);
+
+  const networkDiff = useMemo(
+    () => (parsedImport !== null ? describeImportNetworkDiff(config, parsedImport.config) : null),
+    [config, parsedImport],
+  );
 
   const redactedExportText = useMemo(() => {
     const records = Object.values(runtimeState.incidentsById);
@@ -111,6 +118,8 @@ export function DiagnosticsTab({
               ? '[CONFIGURED]'
               : '',
         reverseProxyHeaders: { ...draftSecrets.reverseProxyHeaders },
+        apiOrigin: '',
+        proxyTarget: '',
       },
       watchdog: runtimeState.watchdog,
       notificationHealth: runtimeState.notificationHealth,
@@ -195,6 +204,7 @@ export function DiagnosticsTab({
 
   const processImportedText = (rawText: string, clearWhenEmpty: boolean): void => {
     setConfigTransferStatus(null);
+    setIncludeNetworkAndProxy(false);
     if (clearWhenEmpty && rawText.length === 0) {
       setParsedImport(null);
       setImportError(null);
@@ -222,6 +232,7 @@ export function DiagnosticsTab({
       processImportedText(content, false);
     } catch (err: unknown) {
       setParsedImport(null);
+      setIncludeNetworkAndProxy(false);
       setImportError(err instanceof Error ? err.message : 'Failed to read configuration file.');
     } finally {
       input.value = '';
@@ -234,19 +245,27 @@ export function DiagnosticsTab({
     setImportRawText('');
     setShowPasteImport(false);
     setImportMode('replace');
+    setIncludeNetworkAndProxy(false);
   };
 
   const handleApplyImportedConfig = (): void => {
     if (parsedImport === null) {
       return;
     }
-    const nextConfig = applyImportedConfig(config, parsedImport.config, importMode);
+    const applyNetworkAndProxy = importMode === 'replace' && includeNetworkAndProxy;
+    const appliedDiff = describeImportNetworkDiff(config, parsedImport.config);
+    const networkTargetChanged =
+      applyNetworkAndProxy && (appliedDiff.apiBaseUrlChanged || appliedDiff.proxyConfigChanged);
+    const nextConfig = applyImportedConfig(config, parsedImport.config, importMode, {
+      includeNetworkAndProxy: applyNetworkAndProxy,
+    });
     onImportConfig(nextConfig);
     resetPendingImport();
     setConfigTransferStatus({
       ok: true,
-      message:
-        'Imported configuration applied to draft (local credentials untouched). Click Save Changes to persist.',
+      message: networkTargetChanged
+        ? 'Imported configuration applied to draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.'
+        : 'Imported configuration applied to draft (network & local credentials untouched). Click Save Changes to persist.',
     });
   };
 
@@ -499,6 +518,89 @@ export function DiagnosticsTab({
                   </label>
                 </div>
               </fieldset>
+
+              {importMode === 'replace' &&
+                networkDiff !== null &&
+                networkDiff.hasNetworkChanges && (
+                  <div
+                    data-testid="import-network-diff"
+                    className="p-2.5 rounded-[4px] border space-y-2"
+                    style={{
+                      background: 'var(--ext-surface)',
+                      borderColor: includeNetworkAndProxy
+                        ? 'var(--ext-urgent)'
+                        : 'var(--ext-hairline-strong)',
+                    }}
+                  >
+                    <div className="text-xs font-semibold">
+                      Network &amp; Proxy Changes Detected
+                    </div>
+                    <ul
+                      className="space-y-1 text-xs font-mono-ops"
+                      style={{ color: 'var(--ext-fg-2)' }}
+                    >
+                      {networkDiff.apiBaseUrlChanged && (
+                        <li>
+                          API Base URL:{' '}
+                          {networkDiff.currentApiBaseUrl.length > 0
+                            ? networkDiff.currentApiBaseUrl
+                            : '(blank)'}{' '}
+                          →{' '}
+                          {networkDiff.importedApiBaseUrl.length > 0
+                            ? networkDiff.importedApiBaseUrl
+                            : '(blank)'}
+                        </li>
+                      )}
+                      {networkDiff.incidentWebUrlChanged && (
+                        <li>
+                          Incident Web URL:{' '}
+                          {networkDiff.currentIncidentWebUrlTemplate.length > 0
+                            ? networkDiff.currentIncidentWebUrlTemplate
+                            : '(blank)'}{' '}
+                          →{' '}
+                          {networkDiff.importedIncidentWebUrlTemplate.length > 0
+                            ? networkDiff.importedIncidentWebUrlTemplate
+                            : '(blank)'}
+                        </li>
+                      )}
+                      {networkDiff.proxyConfigChanged && (
+                        <li>
+                          Proxy: {networkDiff.currentProxySummary} →{' '}
+                          {networkDiff.importedProxySummary}
+                        </li>
+                      )}
+                    </ul>
+
+                    <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="import-include-network-proxy"
+                        checked={includeNetworkAndProxy}
+                        onChange={(e) => {
+                          setIncludeNetworkAndProxy(e.target.checked);
+                        }}
+                      />
+                      <span>Also apply imported API URL &amp; Proxy settings</span>
+                    </label>
+
+                    {includeNetworkAndProxy ? (
+                      <p
+                        data-testid="import-network-warning"
+                        role="alert"
+                        className="text-xs font-medium"
+                        style={{ color: 'var(--ext-urgent)' }}
+                      >
+                        Warning: Applying a different API host or proxy will clear stored passwords
+                        on Save. Only enable this for configs from a trusted source.
+                      </p>
+                    ) : (
+                      <p className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                        Current API Base URL, Incident Web URL, and Proxy settings will remain
+                        untouched.
+                      </p>
+                    )}
+                  </div>
+                )}
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button

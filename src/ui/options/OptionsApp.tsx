@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { describeImportNetworkDiff } from '../../shared/config-transfer.js';
 import { ExtensionConfigSchema } from '../../shared/schemas.js';
 import type {
   CachedGroups,
@@ -535,14 +536,15 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
         </div>
       </header>
 
-      {saveFeedback !== null && !saveFeedback.ok && hasUnsavedChanges && (
+      {saveFeedback !== null && hasUnsavedChanges && (
         <div
-          role="alert"
+          role={saveFeedback.ok ? 'status' : 'alert'}
+          data-testid="draft-feedback-banner"
           className="px-5 py-2 border-b text-xs font-mono-ops"
           style={{
-            background: 'var(--ext-urgent-wash)',
+            background: saveFeedback.ok ? 'var(--ext-surface)' : 'var(--ext-urgent-wash)',
             borderColor: 'var(--ext-hairline-strong)',
-            color: 'var(--ext-urgent)',
+            color: saveFeedback.ok ? 'var(--ext-ok)' : 'var(--ext-urgent)',
           }}
         >
           {saveFeedback.message}
@@ -673,10 +675,13 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
               runtimeState={runtimeState}
               onStateUpdated={handleRuntimeStateReplaced}
               onImportConfig={(nextConfig) => {
+                const diff = describeImportNetworkDiff(draftConfig, nextConfig);
+                const targetChanged = diff.apiBaseUrlChanged || diff.proxyConfigChanged;
                 setSaveFeedback({
                   ok: true,
-                  message:
-                    'Imported configuration loaded into draft (local credentials untouched). Click Save Changes to persist.',
+                  message: targetChanged
+                    ? 'Imported configuration loaded into draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.'
+                    : 'Imported configuration loaded into draft (network & local credentials untouched). Click Save Changes to persist.',
                 });
                 setDraftConfig(nextConfig);
               }}

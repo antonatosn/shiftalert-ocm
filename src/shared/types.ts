@@ -109,8 +109,13 @@ export type AlertProfile = z.infer<typeof AlertProfileSchema>;
 export type { PlayableAlertProfile, SoundProfileMetadata };
 export {
   defaultSoundProfileForPriority,
+  isAllowedApiUrl,
+  isLoopbackHostname,
   isLoopingSoundProfile,
+  normalizeApiOrigin,
+  normalizeProxyTarget,
   SOUND_PROFILE_CATALOG,
+  toChromeOriginPattern,
 } from './schemas.js';
 export type AlertRuleAction = DeepReadonly<z.infer<typeof AlertRuleActionSchema>>;
 export type AlertRule = DeepReadonly<z.infer<typeof AlertRuleSchema>>;

@@ -2641,4 +2641,252 @@ describe('Options Studio UI & Accessibility', () => {
 
     expect(await axe(container)).toHaveNoViolations();
   }, 15000);
+
+  it('displays import network/proxy diff, leaves network untouched by default, warns & clears apiKeyName when opted in, and checks vitest-axe', async () => {
+    window.location.hash = '#diagnostics';
+    const user = userEvent.setup();
+    const { container } = render(<OptionsApp />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Configuration Backup (Import / Export)' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Paste JSON' }));
+    const pasteArea = screen.getByTestId('import-config-textarea');
+
+    const differentNetworkPayload = JSON.stringify({
+      schemaVersion: 1,
+      app: 'shiftalert-ocm',
+      exportedAt: '2026-12-03T18:00:00.000Z',
+      credentialsExcluded: true,
+      config: {
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm-new.example.com/api',
+        incidentWebUrlTemplate: 'https://ocm-new.example.com/incidents/{id}',
+        pollIntervalSeconds: 60,
+        proxyConfig: {
+          mode: 'scoped',
+          scheme: 'HTTPS',
+          host: 'swg.internal',
+          port: 8443,
+        },
+      },
+    });
+
+    fireEvent.change(pasteArea, { target: { value: differentNetworkPayload } });
+
+    const diffBlock = screen.getByTestId('import-network-diff');
+    expect(diffBlock).toHaveTextContent('Network & Proxy Changes Detected');
+    expect(diffBlock).toHaveTextContent(
+      'API Base URL: https://ocm.example.com/api → https://ocm-new.example.com/api',
+    );
+    expect(diffBlock).toHaveTextContent(
+      'Incident Web URL: https://ocm.example.com/incidents/{id} → https://ocm-new.example.com/incidents/{id}',
+    );
+    expect(diffBlock).toHaveTextContent(
+      'Proxy: System Default → Scoped PAC (HTTPS swg.internal:8443)',
+    );
+    expect(diffBlock).toHaveTextContent(
+      'Current API Base URL, Incident Web URL, and Proxy settings will remain untouched.',
+    );
+
+    const optInCheckbox = screen.getByTestId('import-include-network-proxy');
+    expect(optInCheckbox).not.toBeChecked();
+    expect(screen.queryByTestId('import-network-warning')).not.toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+
+    // Switching to merge mode hides network diff block, switching back keeps opt-in unchecked
+    await user.click(screen.getByRole('radio', { name: 'Merge Alert Rules & Team Aliases only' }));
+    expect(screen.queryByTestId('import-network-diff')).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole('radio', { name: 'Replace settings (keep local credentials)' }),
+    );
+    expect(screen.getByTestId('import-include-network-proxy')).not.toBeChecked();
+
+    // Apply without opt-in -> preserves API URL, Incident Web URL, Proxy mode, and apiKeyName
+    await user.click(screen.getByTestId('apply-import-config'));
+    expect(screen.getByTestId('config-transfer-status')).toHaveTextContent(
+      'Imported configuration applied to draft (network & local credentials untouched). Click Save Changes to persist.',
+    );
+    expect(screen.getByTestId('draft-feedback-banner')).toHaveTextContent(
+      'Imported configuration loaded into draft (network & local credentials untouched). Click Save Changes to persist.',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Connection & Shift' }));
+    expect(screen.getByLabelText('API Base URL')).toHaveValue('https://ocm.example.com/api');
+    expect(screen.getByLabelText('API Key Name')).toHaveValue('sre-watcher-prod');
+    expect(screen.getByLabelText('Poll Interval')).toHaveValue('60');
+
+    // Return to Diagnostics, paste payload again -> opt-in resets to unchecked, then opt in
+    await user.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    await user.click(screen.getByRole('button', { name: 'Paste JSON' }));
+    fireEvent.change(screen.getByTestId('import-config-textarea'), {
+      target: { value: differentNetworkPayload },
+    });
+
+    const resetCheckbox = screen.getByTestId('import-include-network-proxy');
+    expect(resetCheckbox).not.toBeChecked();
+
+    await user.click(resetCheckbox);
+    expect(resetCheckbox).toBeChecked();
+    expect(screen.getByTestId('import-network-warning')).toHaveTextContent(
+      'Warning: Applying a different API host or proxy will clear stored passwords on Save. Only enable this for configs from a trusted source.',
+    );
+    expect(await axe(container)).toHaveNoViolations();
+
+    // Pasting new JSON resets opt-in back to false before applying
+    const secondPayload = JSON.stringify({
+      schemaVersion: 1,
+      app: 'shiftalert-ocm',
+      config: {
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm-third.example.com/api',
+        incidentWebUrlTemplate: 'https://ocm-third.example.com/incidents/{id}',
+        proxyConfig: {
+          mode: 'scoped',
+          scheme: 'HTTPS',
+          host: 'swg.internal',
+          port: 8443,
+        },
+      },
+    });
+    fireEvent.change(screen.getByTestId('import-config-textarea'), {
+      target: { value: secondPayload },
+    });
+    expect(screen.getByTestId('import-include-network-proxy')).not.toBeChecked();
+    expect(screen.queryByTestId('import-network-warning')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('import-include-network-proxy'));
+    await user.click(screen.getByTestId('apply-import-config'));
+
+    expect(screen.getByTestId('config-transfer-status')).toHaveTextContent(
+      'Imported configuration applied to draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.',
+    );
+    expect(screen.getByTestId('draft-feedback-banner')).toHaveTextContent(
+      'Imported configuration loaded into draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.',
+    );
+    expect(await axe(container)).toHaveNoViolations();
+
+    // Verify new API URL, Web URL, Proxy mode applied and apiKeyName cleared on origin change
+    await user.click(screen.getByRole('button', { name: 'Connection & Shift' }));
+    expect(screen.getByLabelText('API Base URL')).toHaveValue('https://ocm-third.example.com/api');
+    expect(screen.getByLabelText(/Incident Web UI URL Template/)).toHaveValue(
+      'https://ocm-third.example.com/incidents/{id}',
+    );
+    expect(screen.getByLabelText('API Key Name')).toHaveValue('');
+
+    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
+    expect(screen.getByRole('radio', { name: /Scoped PAC/ })).toBeChecked();
+  }, 20000);
+
+  it('enforces strict https:// or loopback http:// URLs, portless canonical host patterns, and safe https:// PAC URL validation across ConnectionTab & ProxyTab', async () => {
+    window.location.hash = '#connection';
+    const base = createSampleState();
+    harness.setState(
+      createSampleState({
+        config: {
+          ...base.config,
+          apiBaseUrl: '',
+          incidentWebUrlTemplate: '',
+        },
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { container } = render(<OptionsApp />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Connection, Auth & Shift Metadata' }),
+    ).toBeInTheDocument();
+
+    const apiInput = screen.getByLabelText('API Base URL');
+
+    // 1) Reject cleartext non-loopback http://
+    fireEvent.change(apiInput, { target: { value: 'http://remote.example.com/api' } });
+    expect(screen.getByTestId('conn-api-url-error')).toHaveTextContent(
+      'Enter an https:// API Base URL (http:// is allowed only for localhost / 127.0.0.1).',
+    );
+    expect(screen.queryByTestId('conn-host-permission-status')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Test Connection & Sync Attributes' }),
+    ).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Validation error/);
+    expect(await axe(container)).toHaveNoViolations();
+
+    // 2) Allow loopback http://127.0.0.1:8080/api and request canonical portless pattern
+    fireEvent.change(apiInput, { target: { value: 'http://127.0.0.1:8080/api' } });
+    expect(screen.queryByTestId('conn-api-url-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Test Connection & Sync Attributes' })).toBeEnabled();
+    expect(await screen.findByTestId('conn-host-permission-status')).toHaveTextContent(
+      'Host access required for http://127.0.0.1/*',
+    );
+
+    await user.click(screen.getByTestId('conn-grant-host-permission'));
+    await waitFor(() => {
+      expect(harness.permissionsRequest).toHaveBeenCalledWith({
+        origins: ['http://127.0.0.1/*'],
+      });
+    });
+
+    // 3) Allow https://ocm.example.com:8443/api and strip port for canonical Chrome origin pattern
+    fireEvent.change(apiInput, { target: { value: 'https://ocm.example.com:8443/api' } });
+    expect(screen.queryByTestId('conn-api-url-error')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('conn-host-permission-status')).toHaveTextContent(
+      'Host access required for https://ocm.example.com/*',
+    );
+
+    await user.click(screen.getByTestId('conn-grant-host-permission'));
+    await waitFor(() => {
+      expect(harness.permissionsRequest).toHaveBeenCalledWith({
+        origins: ['https://ocm.example.com/*'],
+      });
+    });
+
+    // 4) ProxyTab PAC URL rejects data:/http: schemes and states honest browser-wide fail-open copy
+    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
+    await user.click(screen.getByRole('radio', { name: /PAC URL/ }));
+
+    expect(screen.getByTestId('pac-url-helper')).toHaveTextContent(
+      'Browser-wide PAC URL (https:// only): Chrome applies PAC URLs to all browser traffic (fail-open: mandatory=false).',
+    );
+    const pacUrlInput = screen.getByLabelText('Corporate PAC File URL');
+
+    fireEvent.change(pacUrlInput, {
+      target: { value: 'data:text/plain,function FindProxyForURL(){return "DIRECT";}' },
+    });
+    expect(screen.getByTestId('pac-url-error')).toHaveTextContent(
+      'PAC URL must use https:// (data:, http:, and file: URLs are blocked).',
+    );
+
+    fireEvent.change(pacUrlInput, { target: { value: 'http://pac.example.com/proxy.pac' } });
+    expect(screen.getByTestId('pac-url-error')).toHaveTextContent(
+      'PAC URL must use https:// (data:, http:, and file: URLs are blocked).',
+    );
+    expect(await axe(container)).toHaveNoViolations();
+
+    fireEvent.change(pacUrlInput, { target: { value: 'https://pac.example.com/proxy.pac' } });
+    expect(screen.queryByTestId('pac-url-error')).not.toBeInTheDocument();
+
+    // 5) ProxyTab Reverse Proxy rejects cleartext non-loopback http:// and requests canonical portless origin
+    await user.click(screen.getByRole('radio', { name: /Reverse Proxy/ }));
+    const relayInput = screen.getByLabelText('Reverse Proxy / Gateway API Base URL');
+    fireEvent.change(relayInput, { target: { value: 'http://relay.example.com/api' } });
+    expect(screen.getByTestId('reverse-url-error')).toHaveTextContent(
+      'Reverse proxy URL must use https:// (http:// allowed only for localhost / 127.0.0.1).',
+    );
+    expect(screen.getByRole('button', { name: 'Request Host Permission' })).toBeDisabled();
+
+    fireEvent.change(relayInput, { target: { value: 'https://relay.example.com:9443/api' } });
+    expect(screen.queryByTestId('reverse-url-error')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Request Host Permission' }));
+    await waitFor(() => {
+      expect(harness.permissionsRequest).toHaveBeenCalledWith({
+        origins: ['https://relay.example.com/*'],
+      });
+    });
+
+    expect(await axe(container)).toHaveNoViolations();
+  }, 20000);
 });

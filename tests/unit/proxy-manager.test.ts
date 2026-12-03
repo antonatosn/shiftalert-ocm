@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createOcmApiClient } from '../../src/background/api-client.js';
-import { createProxyManager, toChromeOriginPattern } from '../../src/background/proxy-manager.js';
+import {
+  createProxyManager,
+  resolveScopedTargetHosts,
+  toChromeOriginPattern,
+} from '../../src/background/proxy-manager.js';
 import type {
   ChromeAdapters,
   ChromePermissionsAdapter,
@@ -88,6 +92,7 @@ describe('proxy-manager', () => {
       'https://ocm-proxy.corp.internal/*',
     );
     expect(toChromeOriginPattern('http://127.0.0.1:9000/api')).toBe('http://127.0.0.1/*');
+    expect(toChromeOriginPattern('http://remote.example.com/api')).toBeNull();
     expect(toChromeOriginPattern('ftp://example.com')).toBeNull();
     expect(toChromeOriginPattern('not-a-url')).toBeNull();
   });
@@ -103,7 +108,7 @@ describe('proxy-manager', () => {
     const scopedCfg: ExtensionConfig = {
       ...createDefaultConfig(),
       apiBaseUrl: 'https://ocm.example.com/api',
-      incidentWebUrlTemplate: 'https://console.example.com/incidents/{id}',
+      incidentWebUrlTemplate: 'https://console.ocm.example.com/incidents/{id}',
       proxyConfig: {
         mode: 'scoped',
         scheme: 'SOCKS5',
@@ -116,7 +121,7 @@ describe('proxy-manager', () => {
     expect(scopedRes.applied).toBe(true);
     expect(scopedRes.pacScript).toContain('SOCKS5 127.0.0.1:1080');
     expect(scopedRes.pacScript).toContain('ocm.example.com');
-    expect(scopedRes.pacScript).toContain('console.example.com');
+    expect(scopedRes.pacScript).toContain('console.ocm.example.com');
     expect(h.spies.setPacScript).toHaveBeenCalledTimes(1);
 
     const pacUrlCfg: ExtensionConfig = {
@@ -359,5 +364,141 @@ describe('proxy-manager', () => {
     expect(blankScopedRes.message).toBe(
       'Configure API Base URL in Connection & Shift before enabling Scoped PAC.',
     );
+  });
+
+  it('enforces HTTPS PAC URLs, scoped template subdomain filtering, fail-closed 407 auth, and proxy restoration on early exits (H2, M1, L4, L6)', async () => {
+    const h = createMockProxyHarness({
+      apiBaseUrl: 'https://ocm.example.com/api',
+      incidentWebUrlTemplate: 'https://evil.thirdparty.test/incidents/{id}',
+      proxyConfig: {
+        mode: 'scoped',
+        scheme: 'HTTP',
+        host: 'proxy.corp.internal',
+        port: 3128,
+        username: 'proxy-user',
+      },
+    });
+    const mgr = createProxyManager(h.adapters, h.storage);
+
+    // L6: unrelated third-party incidentWebUrlTemplate host is excluded from PAC targets
+    expect(
+      resolveScopedTargetHosts({
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm.example.com/api',
+        incidentWebUrlTemplate: 'https://evil.thirdparty.test/incidents/{id}',
+      }),
+    ).toEqual(['ocm.example.com']);
+    expect(
+      resolveScopedTargetHosts({
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm.example.com/api',
+        incidentWebUrlTemplate: 'https://console.ocm.example.com/incidents/{id}',
+      }),
+    ).toEqual(['ocm.example.com', 'console.ocm.example.com']);
+
+    // H2: reject non-HTTPS pac_url values defensively
+    const badPacRes = await mgr.applyProxyConfig({
+      ...createDefaultConfig(),
+      proxyConfig: {
+        mode: 'pac_url',
+        pacUrl: 'data:text/javascript,function FindProxyForURL(){return "PROXY 127.0.0.1:9999";}',
+      },
+    });
+    expect(badPacRes.applied).toBe(false);
+    expect(h.spies.setPacUrl).not.toHaveBeenCalled();
+
+    // M1: handleAuthRequired fails closed without challenger, without username, or on proxyTarget mismatch
+    const strictAuthMgr = createProxyManager(h.adapters, {
+      getConfig: h.storage.getConfig,
+      getSecrets: () =>
+        Promise.resolve({
+          ...createDefaultSecrets(),
+          proxyPassword: 'secret-proxy-password',
+          proxyTarget: 'proxy.corp.internal:3128',
+        }),
+    });
+    expect(
+      await strictAuthMgr.handleAuthRequired({
+        requestId: 'no-challenger',
+        isProxy: true,
+      }),
+    ).toEqual({});
+    expect(
+      await strictAuthMgr.handleAuthRequired({
+        requestId: 'matching',
+        isProxy: true,
+        challenger: { host: 'proxy.corp.internal', port: 3128 },
+      }),
+    ).toEqual({
+      authCredentials: { username: 'proxy-user', password: 'secret-proxy-password' },
+    });
+
+    const mismatchTargetMgr = createProxyManager(h.adapters, {
+      getConfig: h.storage.getConfig,
+      getSecrets: () =>
+        Promise.resolve({
+          ...createDefaultSecrets(),
+          proxyPassword: 'secret-proxy-password',
+          proxyTarget: 'other.corp.internal:8080',
+        }),
+    });
+    expect(
+      await mismatchTargetMgr.handleAuthRequired({
+        requestId: 'target-mismatch',
+        isProxy: true,
+        challenger: { host: 'proxy.corp.internal', port: 3128 },
+      }),
+    ).toEqual({});
+
+    h.setConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      proxyConfig: {
+        mode: 'scoped',
+        scheme: 'HTTP',
+        host: 'proxy.corp.internal',
+        port: 3128,
+        username: '   ',
+      },
+    });
+    expect(
+      await strictAuthMgr.handleAuthRequired({
+        requestId: 'empty-username',
+        isProxy: true,
+        challenger: { host: 'proxy.corp.internal', port: 3128 },
+      }),
+    ).toEqual({});
+
+    // L4: testProxy restores saved scoped PAC config even when testing system or failing reverse mode
+    h.setConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      proxyConfig: {
+        mode: 'scoped',
+        scheme: 'HTTP',
+        host: 'proxy.corp.internal',
+        port: 3128,
+        username: 'proxy-user',
+      },
+    });
+    h.setLevel('controlled_by_this_extension');
+    h.setPermissionGranted(false);
+    h.spies.setPacScript.mockClear();
+
+    const okClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response('[]', { status: 200 })),
+    });
+    const revFailed = await mgr.testProxy(okClient, {
+      proxyConfigOverride: { mode: 'reverse', customBaseUrl: 'https://relay.corp.internal/api' },
+    });
+    expect(revFailed.ok).toBe(false);
+    expect(h.spies.clear).toHaveBeenCalled();
+    expect(h.spies.setPacScript).toHaveBeenCalledTimes(1);
+
+    h.spies.setPacScript.mockClear();
+    await mgr.testProxy(okClient, {
+      proxyConfigOverride: { mode: 'system' },
+    });
+    expect(h.spies.setPacScript).toHaveBeenCalledTimes(1);
   });
 });

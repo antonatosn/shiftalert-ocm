@@ -955,4 +955,112 @@ describe('service-worker', () => {
     expect(onComp.fns).toHaveLength(0);
     expect(onErrOcc.fns).toHaveLength(0);
   });
+
+  it('rejects runtime messages from foreign senders (I1) and enforces host permission before API requests (H1)', async () => {
+    const noFetch = vi.fn<HttpClient['fetch']>(() => {
+      throw new Error('fetch must not run without host permission');
+    });
+    const { adapters: baseAdapters } = createSwAdapters(makeIncident());
+    const adapters: ChromeAdapters = {
+      ...baseAdapters,
+      permissions: {
+        ...baseAdapters.permissions,
+        contains: vi.fn<ChromePermissionsAdapter['contains']>(() => Promise.resolve(false)),
+      },
+      http: { fetch: noFetch },
+    };
+
+    const app = createServiceWorkerApp({ adapters, now: () => 1_764_410_400_000 });
+    await app.storage.saveConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+    });
+    await app.storage.saveSecrets({
+      apiKeyPassword: 'secret-password',
+      proxyPassword: '',
+      reverseProxyHeaders: {},
+    });
+
+    const diagRes = await app.handleRequest({ type: 'TEST_CONNECTION' });
+    expect(diagRes).toMatchObject({ ok: true, type: 'TEST_CONNECTION' });
+    if (diagRes.ok && diagRes.type === 'TEST_CONNECTION') {
+      expect(diagRes.diagnostics.ok).toBe(false);
+      expect(diagRes.diagnostics.errorCategory).toBe('auth');
+      expect(diagRes.diagnostics.message).toContain('Host permission is not granted');
+    }
+    expect(noFetch).not.toHaveBeenCalled();
+
+    const makeEvent = () => ({
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      hasListener: vi.fn(() => false),
+    });
+    let capturedMsgListener:
+      | ((
+          message: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res: unknown) => void,
+        ) => boolean)
+      | undefined;
+
+    const mockChrome = {
+      runtime: {
+        id: 'self-extension-id',
+        onInstalled: makeEvent(),
+        onStartup: makeEvent(),
+        onMessage: {
+          addListener: vi.fn(
+            (
+              fn: (
+                message: unknown,
+                sender: chrome.runtime.MessageSender,
+                sendResponse: (res: unknown) => void,
+              ) => boolean,
+            ) => {
+              capturedMsgListener = fn;
+            },
+          ),
+        },
+      },
+      alarms: { onAlarm: makeEvent() },
+      notifications: {
+        onClicked: makeEvent(),
+        onButtonClicked: makeEvent(),
+        onClosed: makeEvent(),
+        onPermissionLevelChanged: makeEvent(),
+      },
+      idle: { onStateChanged: makeEvent() },
+      permissions: { getAll: vi.fn(() => Promise.resolve({ origins: [] })) },
+      webRequest: {
+        onAuthRequired: makeEvent(),
+        onCompleted: makeEvent(),
+        onErrorOccurred: makeEvent(),
+      },
+    } as unknown as typeof chrome;
+
+    registerServiceWorkerListeners(mockChrome, app);
+
+    const foreignSendResponse = vi.fn();
+    const foreignAccepted = capturedMsgListener?.(
+      { type: 'GET_STATE' },
+      { id: 'other-evil-extension' },
+      foreignSendResponse,
+    );
+    expect(foreignAccepted).toBe(false);
+    expect(foreignSendResponse).not.toHaveBeenCalled();
+
+    const selfSendResponse = vi.fn();
+    const selfAccepted = capturedMsgListener?.(
+      { type: 'GET_STATE' },
+      { id: 'self-extension-id' },
+      selfSendResponse,
+    );
+    expect(selfAccepted).toBe(true);
+    await vi.waitFor(() => {
+      expect(selfSendResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ ok: true, type: 'GET_STATE' }),
+      );
+    });
+  });
 });

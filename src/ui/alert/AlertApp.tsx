@@ -11,6 +11,7 @@ import {
   buildIncidentWebUrl,
   formatDurationSeconds,
   formatEscalationLabel,
+  getOwnRecordValue,
   openExtensionOptionsPage,
   openExternalUrl,
   sanitizeExternalUrl,
@@ -437,7 +438,8 @@ export function AlertApp({
         ) : (
           <ul className="m-0 p-0 list-none">
             {criticalItems.map((item) => {
-              const events = eventsByIncidentId[item.id] ?? item.record.cachedEvents ?? [];
+              const events =
+                getOwnRecordValue(eventsByIncidentId, item.id) ?? item.record.cachedEvents ?? [];
               const topEvent = events[0];
               const runbooks = getCriticalRunbooks(item.record, events);
               const elapsedSec = computeElapsedSeconds(item.record, nowMs);

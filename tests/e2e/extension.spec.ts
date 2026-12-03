@@ -630,6 +630,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
   test('parses live IBM-style string fields (timeToAcknowledge: "-", timeToResolve: "12345") without schema failure', async () => {
     test.setTimeout(30_000);
     const wireQuirkIncidentId = 'd9f12e40-771b-11ef-9c21-0242ac120099';
+    const stubAuthHeaders: string[] = [];
     const corsHeaders: Readonly<Record<string, string>> = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, OPTIONS',
@@ -645,6 +646,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
 
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (parsedUrl.pathname === '/api/incidentquery/v2') {
+        stubAuthHeaders.push(req.headers.authorization ?? '');
         res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -740,10 +742,23 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
       expect(parsedRecord?.incident.eventSources).toEqual([]);
 
       await expect(popupPage.getByText('INC-99003')).toBeVisible();
+
+      expect(stubAuthHeaders.length).toBeGreaterThan(0);
+      for (const authHeader of stubAuthHeaders) {
+        expect(authHeader).not.toContain(DEFAULT_MOCK_OCM_PASSWORD);
+        if (authHeader.startsWith('Basic ')) {
+          const decoded = Buffer.from(authHeader.slice('Basic '.length), 'base64').toString('utf8');
+          expect(decoded).not.toContain(DEFAULT_MOCK_OCM_PASSWORD);
+        }
+      }
     } finally {
       await sendMessageFromExtensionPage(popupPage, {
         type: 'UPDATE_CONFIG',
         config: originalConfig,
+      });
+      await sendMessageFromExtensionPage(popupPage, {
+        type: 'UPDATE_SECRETS',
+        secrets: { apiKeyPassword: DEFAULT_MOCK_OCM_PASSWORD },
       });
       await popupPage.close();
       await new Promise<void>((resolve, reject) => {
@@ -1175,6 +1190,100 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
       expect(replacedStateRes.state?.config.alertRules.map((r) => r.id)).toEqual([
         'imported-replace-rule',
       ]);
+
+      // 5) H1/H2 Import safety: attacker network/proxy diff requires explicit opt-in & clears credentials on origin change
+      const networkOverrideJson = serializeConfigExport({
+        ...originalConfig,
+        apiBaseUrl: 'https://attacker.example/api',
+        incidentWebUrlTemplate: 'https://attacker.example/incidents/{id}',
+        proxyConfig: {
+          mode: 'pac_url',
+          pacUrl: 'https://attacker.example/evil.pac',
+        },
+        alertRules: [
+          {
+            id: 'imported-replace-rule',
+            name: 'Imported Replace Rule',
+            enabled: true,
+            rootGroup: {
+              kind: 'group',
+              combinator: 'ALL',
+              items: [{ kind: 'condition', field: 'priority', operator: '<=', value: '1' }],
+            },
+            action: {
+              type: 'alert',
+              profile: 'p1_siren',
+              focusWindow: true,
+              notify: true,
+              sound: true,
+            },
+          },
+        ],
+      });
+
+      await diagPage.getByRole('button', { name: 'Paste JSON' }).click();
+      await diagPage.getByTestId('import-config-textarea').fill(networkOverrideJson);
+      await diagPage
+        .getByRole('radio', { name: 'Replace settings (keep local credentials)' })
+        .check();
+
+      const networkDiff = diagPage.getByTestId('import-network-diff');
+      await expect(networkDiff).toBeVisible();
+      await expect(networkDiff).toContainText('API Base URL:');
+      await expect(networkDiff).toContainText('https://attacker.example/api');
+      await expect(networkDiff).toContainText('PAC URL (https://attacker.example/evil.pac)');
+
+      const includeNetworkToggle = diagPage.getByTestId('import-include-network-proxy');
+      await expect(includeNetworkToggle).not.toBeChecked();
+
+      // Apply WITHOUT checking includeNetworkAndProxy -> current network, proxy & apiKeyName stay intact in draft
+      await diagPage.getByTestId('apply-import-config').click();
+      await expect(diagPage.getByTestId('config-transfer-status')).toContainText(
+        'network & local credentials untouched',
+      );
+
+      await diagPage.getByRole('button', { name: /Connection & Shift/i }).click();
+      await expect(diagPage.locator('#conn-api-base-url')).toHaveValue(originalConfig.apiBaseUrl);
+      await expect(diagPage.locator('#conn-api-key-name')).toHaveValue(DEFAULT_MOCK_OCM_USERNAME);
+      await diagPage.getByRole('button', { name: /Proxy Manager/i }).click();
+      await expect(diagPage.getByRole('radio', { name: /System Default/i })).toBeChecked();
+      await expect(diagPage.getByRole('radio', { name: /PAC URL/i })).not.toBeChecked();
+
+      // Re-paste and explicitly opt in -> shows warning, clears apiKeyName & shows re-enter credentials banner, then Discard without saving
+      await diagPage.getByRole('button', { name: /Diagnostics/i }).click();
+      await diagPage.getByRole('button', { name: 'Paste JSON' }).click();
+      await diagPage.getByTestId('import-config-textarea').fill(networkOverrideJson);
+      await diagPage
+        .getByRole('radio', { name: 'Replace settings (keep local credentials)' })
+        .check();
+      await diagPage.getByTestId('import-include-network-proxy').check();
+      await expect(diagPage.getByTestId('import-network-warning')).toBeVisible();
+
+      await diagPage.getByTestId('apply-import-config').click();
+      const draftBanner = diagPage.getByTestId('draft-feedback-banner');
+      await expect(draftBanner).toBeVisible();
+      await expect(draftBanner).toContainText('re-enter credentials after saving');
+
+      await diagPage.getByRole('button', { name: /Proxy Manager/i }).click();
+      await expect(diagPage.getByRole('radio', { name: /PAC URL/i })).toBeChecked();
+      await expect(diagPage.locator('#proxy-pac-url')).toHaveValue(
+        'https://attacker.example/evil.pac',
+      );
+
+      await diagPage.getByRole('button', { name: /Connection & Shift/i }).click();
+      await expect(diagPage.locator('#conn-api-base-url')).toHaveValue(
+        'https://attacker.example/api',
+      );
+      await expect(diagPage.locator('#conn-api-key-name')).toHaveValue('');
+
+      await diagPage.getByRole('button', { name: 'Discard' }).click();
+      await expect(diagPage.locator('#conn-api-base-url')).toHaveValue(originalConfig.apiBaseUrl);
+      await expect(diagPage.locator('#conn-api-key-name')).toHaveValue(DEFAULT_MOCK_OCM_USERNAME);
+
+      const untouchedAfterDiscard = await sendMessageFromExtensionPage(diagPage, {
+        type: 'GET_STATE',
+      });
+      expect(untouchedAfterDiscard.state?.config.apiBaseUrl).toBe(originalConfig.apiBaseUrl);
     } finally {
       if (downloadedFilePath !== null && fs.existsSync(downloadedFilePath)) {
         fs.rmSync(downloadedFilePath, { force: true });
@@ -1666,6 +1775,112 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
         config: originalConfig,
       });
       await alertsPage.close();
+    }
+  });
+
+  test('enforces v1.0.2 security hardening (manifest 1.0.2, M2 HTTPS API URL, H2 HTTPS PAC URL, M3 constructor team safety)', async () => {
+    test.setTimeout(30_000);
+    const pageErrorsBefore = pageErrors.length;
+    const swErrorsBefore = serviceWorkerErrors.length;
+
+    const manifestPath = path.resolve(process.cwd(), 'dist', 'manifest.json');
+    const manifestJson = z
+      .object({ version: z.string() })
+      .parse(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+    expect(manifestJson.version).toBe('1.0.2');
+
+    const optionsPage = await context.newPage();
+    optionsPage.on('pageerror', (err) => {
+      pageErrors.push(`v102-security-options: ${err.message}`);
+    });
+    await optionsPage.setViewportSize({ width: 1280, height: 860 });
+    await optionsPage.goto(
+      `chrome-extension://${extensionId}/src/ui/options/options.html#connection`,
+    );
+
+    const popupPage = await context.newPage();
+    popupPage.on('pageerror', (err) => {
+      pageErrors.push(`v102-security-popup: ${err.message}`);
+    });
+    await popupPage.setViewportSize({ width: 380, height: 520 });
+    await popupPage.goto(`chrome-extension://${extensionId}/src/ui/popup/popup.html`);
+
+    const initialStateRes = await sendMessageFromExtensionPage(optionsPage, { type: 'GET_STATE' });
+    const originalConfig = initialStateRes.state?.config;
+    if (originalConfig === undefined) {
+      throw new Error('Expected initial runtime config for v1.0.2 security E2E test');
+    }
+
+    try {
+      // M2: Reject cleartext remote HTTP API Base URL
+      const apiUrlInput = optionsPage.locator('#conn-api-base-url');
+      await apiUrlInput.fill('http://remote-ocm.example.com/api');
+      await expect(apiUrlInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(optionsPage.getByTestId('conn-api-url-error')).toBeVisible();
+      await optionsPage.getByRole('button', { name: 'Discard' }).click();
+
+      // H2: Reject data:/http: PAC URLs and surface browser-wide / mandatory=false helper
+      await optionsPage.getByRole('button', { name: /Proxy Manager/i }).click();
+      await optionsPage.getByRole('radio', { name: /PAC URL/i }).click();
+
+      const pacUrlHelper = optionsPage.getByTestId('pac-url-helper');
+      await expect(pacUrlHelper).toBeVisible();
+      await expect(pacUrlHelper).toContainText(/browser-wide/i);
+      await expect(pacUrlHelper).toContainText('mandatory=false');
+
+      const pacUrlInput = optionsPage.locator('#proxy-pac-url');
+      await pacUrlInput.fill('data:application/x-ns-proxy-autoconfig;base64,Zm9v');
+      await expect(pacUrlInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(optionsPage.getByTestId('pac-url-error')).toBeVisible();
+
+      await pacUrlInput.fill('http://insecure.example.com/proxy.pac');
+      await expect(pacUrlInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(optionsPage.getByTestId('pac-url-error')).toBeVisible();
+      await optionsPage.getByRole('button', { name: 'Discard' }).click();
+
+      // M3: Incident with team: 'constructor' renders cleanly without prototype pollution or ErrorBoundary
+      const nowIso = new Date().toISOString();
+      const protoIncident = ocmServer.injectIncident({
+        displayId: 'INC-99099',
+        summary: 'Checkout prototype guard incident with constructor team name',
+        priority: 2,
+        state: 'unassigned',
+        team: 'constructor',
+        owner: '-',
+        eventSources: ['Prometheus'],
+        createdTime: nowIso,
+        lastChanged: nowIso,
+        events: [
+          {
+            summary: 'checkout_constructor_team_guard_check',
+            severity: 80,
+            eventState: 'open',
+            resource: { name: 'checkout-proto-01', application: 'checkout' },
+            firstOccurrence: nowIso,
+            lastOccurrence: nowIso,
+          },
+        ],
+      });
+
+      const pollRes = await sendMessageFromExtensionPage(popupPage, { type: 'POLL_NOW' });
+      expect(pollRes.state?.incidentsById[protoIncident.id]?.triageBucket).toBe('triggered');
+
+      const triggeredList = popupPage.locator('ul[aria-label="Triggered incidents"]');
+      const protoRow = triggeredList.locator(`li[data-inc-id="${protoIncident.id}"]`);
+      await expect(protoRow).toBeVisible();
+      await expect(protoRow).toContainText('INC-99099');
+      await expect(protoRow).toContainText('constructor');
+      await expect(popupPage.getByTestId('app-error-boundary')).toHaveCount(0);
+
+      expect(pageErrors.slice(pageErrorsBefore)).toEqual([]);
+      expect(serviceWorkerErrors.slice(swErrorsBefore)).toEqual([]);
+    } finally {
+      await sendMessageFromExtensionPage(optionsPage, {
+        type: 'UPDATE_CONFIG',
+        config: originalConfig,
+      });
+      await popupPage.close();
+      await optionsPage.close();
     }
   });
 });

@@ -4,6 +4,7 @@ import {
   generateScopedPacScript,
   PacValidationError,
 } from '../../shared/pac-generator.js';
+import { HttpsPacUrlSchema, isAllowedApiUrl, toChromeOriginPattern } from '../../shared/schemas.js';
 import type {
   DiagnosticsResult,
   ExtensionConfig,
@@ -37,18 +38,6 @@ const PROXY_MODES: readonly {
 ];
 
 const PROXY_SCHEMES: readonly ProxyScheme[] = ['SOCKS5', 'SOCKS4', 'HTTP', 'HTTPS'];
-
-function deriveOriginPattern(rawUrl: string): string | null {
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return `${parsed.origin}/*`;
-  } catch {
-    return null;
-  }
-}
 
 function getChromePermissions(): typeof chrome.permissions | undefined {
   const maybeChrome = (globalThis as { readonly chrome?: Partial<typeof chrome> }).chrome;
@@ -108,8 +97,28 @@ export function ProxyTab({
       proxy.customBaseUrl !== undefined && proxy.customBaseUrl.trim().length > 0
         ? proxy.customBaseUrl
         : config.apiBaseUrl;
-    return deriveOriginPattern(candidate);
+    return toChromeOriginPattern(candidate);
   }, [proxy, config.apiBaseUrl]);
+
+  const pacUrlError = useMemo(() => {
+    if (proxy.mode !== 'pac_url') {
+      return null;
+    }
+    return HttpsPacUrlSchema.safeParse(proxy.pacUrl).success
+      ? null
+      : 'PAC URL must use https:// (data:, http:, and file: URLs are blocked).';
+  }, [proxy]);
+
+  const reverseUrlInvalid = useMemo(() => {
+    if (
+      proxy.mode !== 'reverse' ||
+      proxy.customBaseUrl === undefined ||
+      proxy.customBaseUrl.trim().length === 0
+    ) {
+      return false;
+    }
+    return !isAllowedApiUrl(proxy.customBaseUrl);
+  }, [proxy]);
 
   const setOriginPermissionState = (
     state: 'unknown' | 'granted' | 'missing' | 'denied' | 'unavailable',
@@ -673,6 +682,8 @@ export function ProxyTab({
             id="proxy-pac-url"
             type="url"
             value={proxy.pacUrl}
+            aria-invalid={pacUrlError !== null}
+            aria-describedby={pacUrlError !== null ? 'pac-url-error' : 'pac-url-helper'}
             placeholder="https://pac.corp.internal/proxy.pac"
             onChange={(e) => {
               const pacUrl = e.target.value;
@@ -685,12 +696,29 @@ export function ProxyTab({
             className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
             style={{
               background: 'var(--ext-input)',
-              borderColor: 'var(--ext-hairline-strong)',
+              borderColor:
+                pacUrlError !== null ? 'var(--ext-urgent)' : 'var(--ext-hairline-strong)',
               color: 'var(--ext-fg)',
             }}
           />
-          <p className="text-xs" style={{ color: 'var(--ext-muted)' }}>
-            Chrome downloads and evaluates this PAC script when connecting to IBM OCM.
+          {pacUrlError !== null && (
+            <p
+              id="pac-url-error"
+              data-testid="pac-url-error"
+              className="text-xs font-mono-ops"
+              style={{ color: 'var(--ext-urgent)' }}
+            >
+              {pacUrlError}
+            </p>
+          )}
+          <p
+            id="pac-url-helper"
+            data-testid="pac-url-helper"
+            className="text-xs"
+            style={{ color: 'var(--ext-muted)' }}
+          >
+            Browser-wide PAC URL (https:// only): Chrome applies PAC URLs to all browser traffic
+            (fail-open: mandatory=false).
           </p>
         </div>
       )}
@@ -705,6 +733,8 @@ export function ProxyTab({
               id="reverse-base-url"
               type="url"
               value={proxy.customBaseUrl ?? ''}
+              aria-invalid={reverseUrlInvalid}
+              aria-describedby={reverseUrlInvalid ? 'reverse-url-error' : undefined}
               placeholder="https://ocm-relay.corp.internal/api"
               onChange={(e) => {
                 const raw = e.target.value;
@@ -725,10 +755,21 @@ export function ProxyTab({
               className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
               style={{
                 background: 'var(--ext-input)',
-                borderColor: 'var(--ext-hairline-strong)',
+                borderColor: reverseUrlInvalid ? 'var(--ext-urgent)' : 'var(--ext-hairline-strong)',
                 color: 'var(--ext-fg)',
               }}
             />
+            {reverseUrlInvalid && (
+              <p
+                id="reverse-url-error"
+                data-testid="reverse-url-error"
+                className="text-xs font-mono-ops"
+                style={{ color: 'var(--ext-urgent)' }}
+              >
+                Reverse proxy URL must use https:// (http:// allowed only for localhost /
+                127.0.0.1).
+              </p>
+            )}
           </div>
 
           {/* Dynamic Host Permission Request Prompt */}
@@ -739,7 +780,8 @@ export function ProxyTab({
             <div className="space-y-0.5 min-w-0">
               <div className="font-medium">Dynamic Host Permission</div>
               <div className="font-mono-ops truncate" style={{ color: 'var(--ext-muted)' }}>
-                {reverseOriginPattern ?? 'Enter a valid http/https relay URL above'}
+                {reverseOriginPattern ??
+                  'Enter a valid https:// (or localhost http://) relay URL above'}
                 {originPermissionState === 'granted' && ' · Granted'}
                 {originPermissionState === 'missing' && ' · Permission required'}
                 {originPermissionState === 'denied' && ' · Permission denied'}

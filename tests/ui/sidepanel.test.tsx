@@ -17,7 +17,12 @@ import type {
   LocalIncidentRecord,
   TimelineEntry,
 } from '../../src/shared/types.js';
-import { SidePanelApp } from '../../src/ui/sidepanel/SidePanelApp.js';
+import { toSearchableIncidents } from '../../src/ui/components/IncidentRow.js';
+import {
+  buildIncidentMarkdownReport,
+  escapeMarkdownInline,
+  SidePanelApp,
+} from '../../src/ui/sidepanel/SidePanelApp.js';
 
 function createRuntimeState(
   incidentsById: Record<string, LocalIncidentRecord>,
@@ -698,5 +703,133 @@ describe('SidePanelApp', () => {
 
     await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
     expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
+  });
+
+  it('handles prototype team names safely in SidePanelApp and escapes Markdown injection in reports', async () => {
+    const now = Date.now();
+    const incidents: Record<string, LocalIncidentRecord> = {
+      'inc-md': {
+        incident: {
+          id: 'inc-md',
+          displayId: 'INC-#99[1]\n# FakeHeading',
+          summary: '# Forged Heading\r\n[Phish](https://evil.example)\t| col |',
+          description:
+            '![tracker](https://evil.example/px.gif)\n> Quoted injection `code` *b* _u_ ~s~ \\ <tag>',
+          priority: 1,
+          state: 'assignedToTeam',
+          owner: 'john.doe_1',
+          team: 'constructor',
+          createdTime: new Date(now - 60_000).toISOString(),
+          eventSources: ['Prometheus'],
+          resource: { displayName: 'svc![px](https://evil.example)' },
+        },
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: new Date(now - 60_000).toISOString(),
+        lastAlertedAt: null,
+        notes: [
+          {
+            id: 'n-1',
+            createdAt: '2026-12-03T12:00:00.000Z',
+            text: '# NoteHeading\n![note-img](https://evil.example/n.gif)',
+          },
+        ],
+      },
+    };
+
+    const items = toSearchableIncidents(incidents, { 'team-a': 'Alpha' });
+    const targetItem = items[0];
+    expect(targetItem).toBeDefined();
+    if (targetItem === undefined) {
+      return;
+    }
+
+    expect(escapeMarkdownInline('  a\r\n\t# Heading [x](https://y)  ')).toBe(
+      'a \\# Heading \\[x\\]\\(https://y\\)',
+    );
+    expect(
+      escapeMarkdownInline('![img](https://evil.example/p.gif) | <a> ~b~ `c` *d* _e_ >q \\s'),
+    ).toBe(
+      '\\!\\[img\\]\\(https://evil.example/p.gif\\) \\| \\<a\\> \\~b\\~ \\`c\\` \\*d\\* \\_e\\_ \\>q \\\\s',
+    );
+
+    const maliciousEvents: readonly Event[] = [
+      {
+        id: 'ev-mal',
+        summary: '![ev](https://evil.example/e.png)\n# Forged Event',
+        severity: 100,
+        flapping: true,
+        resource: { displayName: 'db[prod]' },
+      },
+    ];
+    const maliciousTimeline: readonly TimelineEntry[] = [
+      {
+        id: 'tl-mal-1',
+        type: 'comment',
+        timestamp: '2026-12-03T12:01:00.000Z',
+        commentBy: 'jane[doe]',
+        comment: '[Click here](https://evil.example)\n> injected',
+      },
+      {
+        id: 'tl-mal-2',
+        type: 'ownerchange',
+        timestamp: '2026-12-03T12:02:00.000Z',
+        team: 'toString',
+        owner: 'john*doe',
+      },
+    ];
+
+    const md = buildIncidentMarkdownReport(targetItem, maliciousEvents, maliciousTimeline, {});
+    expect(
+      md.startsWith(
+        '## INC-\\#99\\[1\\] \\# FakeHeading (P1) — svc\\!\\[px\\]\\(https://evil.example\\)',
+      ),
+    ).toBe(true);
+    expect(md).toContain(
+      '- **Summary:** \\# Forged Heading \\[Phish\\]\\(https://evil.example\\) \\| col \\|',
+    );
+    expect(md).toContain(
+      '- **Description:** \\!\\[tracker\\]\\(https://evil.example/px.gif\\) \\> Quoted injection \\`code\\` \\*b\\* \\_u\\_ \\~s\\~ \\\\ \\<tag\\>',
+    );
+    expect(md).toContain('- **Team / Owner:** constructor / @john.doe\\_1');
+    expect(md).toContain(
+      '- [sev 100] db\\[prod\\]: \\!\\[ev\\]\\(https://evil.example/e.png\\) \\# Forged Event [FLAPPING]',
+    );
+    expect(md).toContain('@jane\\[doe\\]: \\[Click here\\]\\(https://evil.example\\) \\> injected');
+    expect(md).toContain('Assigned to toString / @john\\*doe');
+    expect(md).toContain('\\# NoteHeading \\!\\[note-img\\]\\(https://evil.example/n.gif\\)');
+    // Verify no unescaped Markdown headings, images, or links were injected inside untrusted sections
+    expect(md).not.toMatch(/^\s*# FakeHeading/m);
+    expect(md).not.toMatch(/^\s*# Forged Heading/m);
+    expect(md).not.toContain('![tracker]');
+    expect(md).not.toContain('[Phish](');
+
+    const state = createRuntimeState(incidents);
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: maliciousEvents,
+          timeline: maliciousTimeline,
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state });
+    });
+
+    const { container } = render(
+      <SidePanelApp
+        initialState={state}
+        requestHandler={reqHandler}
+        initialTabsPermission={false}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Assigned to toString / @john*doe')).toBeInTheDocument();
+    });
+    expect(await axe(container)).toHaveNoViolations();
   });
 });

@@ -430,4 +430,62 @@ describe('diff-engine', () => {
     expect(areIncidentsMapsEqual(withEvents.nextIncidentsById, modifiedCopy)).toBe(false);
     expect(areIncidentsMapsEqual(withEvents.nextIncidentsById, {})).toBe(false);
   });
+
+  it('ignores prototype-polluting incident IDs and reads/writes maps via safe Map/Object.hasOwn lookups (L8)', () => {
+    const t0 = Date.parse('2026-11-29T12:00:00.000Z');
+    const cfg: ExtensionConfig = {
+      ...createDefaultConfig(),
+      alertRules: [],
+    };
+    const safeInc = makeIncident({ id: 'inc-safe', priority: 2 });
+    const protoInc = makeIncident({ id: '__proto__', priority: 1 });
+    const ctorInc = makeIncident({ id: 'constructor', priority: 1 });
+    const prototypeInc = makeIncident({ id: 'prototype', priority: 1 });
+
+    const previousWithDangerousKeys: Record<string, LocalIncidentRecord> = Object.create(
+      null,
+    ) as Record<string, LocalIncidentRecord>;
+    Object.defineProperty(previousWithDangerousKeys, '__proto__', {
+      value: {
+        incident: protoInc,
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: '2026-11-29T10:00:00.000Z',
+        lastAlertedAt: '2026-11-29T10:00:00.000Z',
+        notes: [],
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    const eventsWithProtoKey: Record<string, readonly { summary: string; severity: number }[]> = {
+      'inc-safe': [{ summary: 'Safe event', severity: 90 }],
+    };
+    Object.defineProperty(eventsWithProtoKey, '__proto__', {
+      value: [{ summary: 'Poisoned event', severity: 100 }],
+      enumerable: true,
+      configurable: true,
+    });
+
+    const res = evaluateIncidentDiff({
+      incomingIncidents: [protoInc, ctorInc, prototypeInc, safeInc],
+      previousIncidentsById: previousWithDangerousKeys,
+      eventsByIncidentId: eventsWithProtoKey,
+      config: cfg,
+      now: t0,
+    });
+
+    expect(Object.keys(res.nextIncidentsById)).toEqual(['inc-safe']);
+    expect(res.activeAlarmIncidentIds).toEqual(['inc-safe']);
+    expect(res.alertEvents).toHaveLength(1);
+    expect(res.alertEvents[0]?.incident.id).toBe('inc-safe');
+    expect(res.nextIncidentsById['inc-safe']?.cachedEvents).toEqual([
+      { summary: 'Safe event', severity: 90 },
+    ]);
+    expect(({} as Record<string, unknown>)['triageBucket']).toBeUndefined();
+    expect(countUnacknowledgedIncidents(res.nextIncidentsById)).toBe(1);
+    expect(countUnacknowledgedIncidents(previousWithDangerousKeys)).toBe(0);
+    expect(areIncidentsMapsEqual(res.nextIncidentsById, res.nextIncidentsById)).toBe(true);
+  });
 });

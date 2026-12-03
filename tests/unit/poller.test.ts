@@ -1507,4 +1507,106 @@ describe('poller', () => {
     });
     expect((await h.storage.getCachedUsers()).status).toBe('idle');
   });
+
+  it('binds secrets to API origin & proxy target, clears secrets on endpoint changes, and isolates testConnection overrides (H1, M1)', async () => {
+    const fetchMock = vi.fn<HttpClient['fetch']>((_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers['Authorization']?.includes('Basic ') === true) {
+        return Promise.resolve(
+          new Response(JSON.stringify([{ name: 'priority', type: 'number' }]), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+    const h = createPollerHarness(fetchMock);
+
+    const scopedCfg = {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+      proxyConfig: {
+        mode: 'scoped' as const,
+        scheme: 'HTTP' as const,
+        host: 'proxy-a.internal',
+        port: 3128,
+        username: 'proxy-user',
+      },
+    };
+    await h.storage.saveConfig(scopedCfg);
+
+    // 1. updateSecrets automatically binds apiOrigin & proxyTarget
+    await h.poller.updateSecrets({
+      apiKeyPassword: 'saved-api-password',
+      proxyPassword: 'saved-proxy-password',
+      reverseProxyHeaders: { 'X-Relay-Secret': 'relay-secret' },
+    });
+    const boundSecrets = await h.storage.getSecrets();
+    expect(boundSecrets.apiOrigin).toBe('https://ocm.example.com');
+    expect(boundSecrets.proxyTarget).toBe('proxy-a.internal:3128');
+
+    // 2. testConnection override targeting another API origin NEVER sends stored API password or reverseProxyHeaders
+    fetchMock.mockClear();
+    const isolatedDiag = await h.poller.testConnection({
+      ...scopedCfg,
+      apiBaseUrl: 'https://evil-override.example/api',
+    });
+    expect(isolatedDiag.ok).toBe(true);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of fetchMock.mock.calls) {
+      const callHeaders = (call[1]?.headers ?? {}) as Record<string, string>;
+      expect(callHeaders['Authorization']).toBe(`Basic ${btoa('john.doe@example.com:')}`);
+      expect(callHeaders['X-Relay-Secret']).toBeUndefined();
+    }
+
+    // 3. Explicit secretsOverride with different origin binds only the override secret for that probe without mutating storage
+    fetchMock.mockClear();
+    await h.poller.testConnection(
+      { ...scopedCfg, apiBaseUrl: 'https://other-ocm.example/api' },
+      { apiKeyPassword: 'probe-only-password' },
+    );
+    const probeHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(probeHeaders['Authorization']).toBe(
+      `Basic ${btoa('john.doe@example.com:probe-only-password')}`,
+    );
+    expect((await h.storage.getSecrets()).apiKeyPassword).toBe('saved-api-password');
+
+    // 4. Changing API origin clears API secrets + apiOrigin while leaving proxy secrets intact
+    await h.poller.updateConfig({
+      ...scopedCfg,
+      apiBaseUrl: 'https://ocm-eu.example.com/api',
+    });
+    const afterApiChange = await h.storage.getSecrets();
+    expect(afterApiChange.apiKeyPassword).toBe('');
+    expect(afterApiChange.reverseProxyHeaders).toEqual({});
+    expect(afterApiChange.apiOrigin).toBe('');
+    expect(afterApiChange.proxyPassword).toBe('saved-proxy-password');
+    expect(afterApiChange.proxyTarget).toBe('proxy-a.internal:3128');
+
+    // 5. Changing proxy target clears proxyPassword + proxyTarget
+    await h.poller.updateConfig({
+      ...scopedCfg,
+      apiBaseUrl: 'https://ocm-eu.example.com/api',
+      proxyConfig: {
+        mode: 'scoped',
+        scheme: 'HTTP',
+        host: 'proxy-b.internal',
+        port: 8080,
+        username: 'proxy-user',
+      },
+    });
+    const afterProxyChange = await h.storage.getSecrets();
+    expect(afterProxyChange.proxyPassword).toBe('');
+    expect(afterProxyChange.proxyTarget).toBe('');
+
+    // 6. Clearing secrets via updateSecrets resets bindings cleanly
+    await h.poller.updateSecrets({
+      apiKeyPassword: 'new-api-password',
+      proxyPassword: 'new-proxy-password',
+    });
+    expect((await h.storage.getSecrets()).apiOrigin).toBe('https://ocm-eu.example.com');
+    expect((await h.storage.getSecrets()).proxyTarget).toBe('proxy-b.internal:8080');
+    await h.poller.updateSecrets({ apiKeyPassword: '', proxyPassword: '' });
+    expect((await h.storage.getSecrets()).apiOrigin).toBe('');
+    expect((await h.storage.getSecrets()).proxyTarget).toBe('');
+  });
 });

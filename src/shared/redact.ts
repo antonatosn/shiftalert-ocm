@@ -13,20 +13,19 @@ const SENSITIVE_KEY_PATTERNS: readonly RegExp[] = [
   /passwd/i,
   /secret/i,
   /private[-_]?key/i,
-  /^authorization$/i,
-  /^proxy[-_]?authorization$/i,
-  /^x[-_]?api[-_]?key$/i,
-  /^x[-_]?auth[-_]?token$/i,
-  /^(access|refresh|id|auth|bearer)[-_]?token$/i,
-  /^cookie$/i,
-  /^set[-_]?cookie$/i,
+  /api[-_]?key/i,
+  /token/i,
+  /authorization/i,
+  /cookie/i,
+  /credential/i,
+  /[-_]key$/i,
 ];
 
 const HEADER_MAP_KEY_NAMES = new Set<string>(['reverseproxyheaders', 'headers', 'customheaders']);
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key.trim();
-  if (normalized === 'apiKeyName' || normalized === 'sessionOnlySecrets') {
+  if (normalized === 'sessionOnlySecrets') {
     return false;
   }
   return SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(normalized));
@@ -47,7 +46,7 @@ export function redactString(input: string, extraSecrets: readonly string[] = []
     .replace(/(https?:\/\/[^/\s:@]+):([^/\s@]+)@/gi, `$1:${REDACTED_VALUE}@`);
 
   for (const secret of extraSecrets) {
-    if (secret.length >= 3) {
+    if (secret.length >= 2) {
       output = output.replace(new RegExp(escapeRegExp(secret), 'g'), REDACTED_VALUE);
     }
   }
@@ -159,6 +158,9 @@ export function buildRedactedDiagnosticsExport(
   now = new Date(),
 ): RedactedDiagnosticsExport {
   const extraSecrets: string[] = [];
+  if (input.config.apiKeyName.trim().length > 0) {
+    extraSecrets.push(input.config.apiKeyName.trim());
+  }
   if (input.secrets !== undefined) {
     if (input.secrets.apiKeyPassword.length > 0) {
       extraSecrets.push(input.secrets.apiKeyPassword);

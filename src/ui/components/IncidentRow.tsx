@@ -76,14 +76,26 @@ export function deriveServiceSlug(record: LocalIncidentRecord): string {
 }
 
 /**
+ * Safely reads an own-property from a plain object dictionary, returning `undefined`
+ * for inherited `Object.prototype` keys such as `'constructor'`, `'toString'`, or `'__proto__'`.
+ */
+export function getOwnRecordValue<T>(
+  record: Readonly<Record<string, T>>,
+  key: string,
+): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/**
  * Resolves a human-friendly team alias when configured, falling back to raw team or Default.
  */
 export function resolveTeamDisplay(
   team: string,
   teamAliases: Readonly<Record<string, string>>,
 ): string {
-  const alias = teamAliases[team]?.trim();
-  if (alias !== undefined && alias.length > 0) {
+  const rawAlias = getOwnRecordValue(teamAliases, team);
+  const alias = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+  if (alias.length > 0) {
     return alias;
   }
   const trimmed = team.trim();

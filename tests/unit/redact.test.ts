@@ -28,6 +28,13 @@ describe('Secret redaction utilities', () => {
   it('recursively redacts sensitive keys and header maps while keeping non-secret fields intact', () => {
     const payload = {
       apiKeyName: 'sre-oncall-watcher',
+      apikey: 'inline-apikey',
+      'x-api-key': 'header-api-key',
+      authToken: 'tok-123',
+      sessionCookie: 'sid=xyz',
+      proxyCredential: 'cred-1',
+      signing_key: 'sig-123',
+      private_key: 'pem-body',
       apiKeyPassword: 'super-secret-password',
       proxyPassword: '',
       reverseProxyHeaders: {
@@ -44,7 +51,14 @@ describe('Secret redaction utilities', () => {
     };
 
     const redacted = redactObject(payload, ['super-secret-password']) as Record<string, unknown>;
-    expect(redacted['apiKeyName']).toBe('sre-oncall-watcher');
+    expect(redacted['apiKeyName']).toBe(REDACTED_VALUE);
+    expect(redacted['apikey']).toBe(REDACTED_VALUE);
+    expect(redacted['x-api-key']).toBe(REDACTED_VALUE);
+    expect(redacted['authToken']).toBe(REDACTED_VALUE);
+    expect(redacted['sessionCookie']).toBe(REDACTED_VALUE);
+    expect(redacted['proxyCredential']).toBe(REDACTED_VALUE);
+    expect(redacted['signing_key']).toBe(REDACTED_VALUE);
+    expect(redacted['private_key']).toBe(REDACTED_VALUE);
     expect(redacted['apiKeyPassword']).toBe(REDACTED_VALUE);
     expect(redacted['proxyPassword']).toBe('');
     expect(redacted['reverseProxyHeaders']).toEqual({
@@ -75,6 +89,8 @@ describe('Secret redaction utilities', () => {
       apiKeyPassword: 'prod-api-secret-xyz',
       proxyPassword: 'corp-proxy-secret-abc',
       reverseProxyHeaders: { 'X-Internal-Auth': 'gw-secret-999' },
+      apiOrigin: 'https://ocm.example.com',
+      proxyTarget: '',
     };
 
     const report = buildRedactedDiagnosticsExport(
@@ -98,7 +114,7 @@ describe('Secret redaction utilities', () => {
             incidentCount: 0,
             ok: false,
             errorCategory: 'auth',
-            errorMessage: 'Rejected secret prod-api-secret-xyz',
+            errorMessage: 'Rejected secret prod-api-secret-xyz for oncall-reader-prod',
           },
         ],
         incidentCounts: { total: 3, triggered: 2, acknowledged: 1, resolved: 0 },
@@ -110,7 +126,8 @@ describe('Secret redaction utilities', () => {
     expect(serialized).not.toContain('prod-api-secret-xyz');
     expect(serialized).not.toContain('corp-proxy-secret-abc');
     expect(serialized).not.toContain('gw-secret-999');
-    expect(serialized).toContain('oncall-reader-prod');
+    expect(serialized).not.toContain('oncall-reader-prod');
+    expect((report.config as Record<string, unknown>)['apiKeyName']).toBe(REDACTED_VALUE);
     expect(report.exportedAt).toBe('2026-11-29T16:45:00.000Z');
     expect(report.secretsSummary).toEqual({
       apiKeyPasswordConfigured: true,
@@ -119,7 +136,7 @@ describe('Secret redaction utilities', () => {
     });
   });
 
-  it('handles non-plain objects, null/object sensitive values, and minimal diagnostics export', () => {
+  it('handles non-plain objects, null/object sensitive values, 2-char secrets, and minimal diagnostics export', () => {
     const timestamp = new Date('2026-11-29T16:45:00.000Z');
     const redacted = redactObject(
       {
@@ -127,16 +144,20 @@ describe('Secret redaction utilities', () => {
         password: null,
         token: undefined,
         secret: { raw: 123 },
-        short: 'ab',
+        shortTwo: 'ab',
+        shortOne: 'x',
+        'short-key': 'k',
       },
-      ['ab'],
+      ['ab', 'x'],
     ) as Record<string, unknown>;
 
     expect(redacted['when']).toBe(timestamp);
     expect(redacted['password']).toBeNull();
     expect(redacted['token']).toBeUndefined();
     expect(redacted['secret']).toBe(REDACTED_VALUE);
-    expect(redacted['short']).toBe('ab');
+    expect(redacted['shortTwo']).toBe(REDACTED_VALUE);
+    expect(redacted['shortOne']).toBe('x');
+    expect(redacted['short-key']).toBe(REDACTED_VALUE);
 
     const minimalExport = buildRedactedDiagnosticsExport({
       config: createDefaultConfig(),

@@ -21,27 +21,31 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish-cws-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Verify, Package & Publish to Chrome Web Store
+  verify-and-build:
+    name: Verify & Package MV3 Release
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      zip_path: ${{ steps.meta.outputs.zip_path }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Setup Node.js (cold build, no cache)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-          cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
@@ -113,12 +117,45 @@ jobs:
           ls -lh "${ZIP_PATH}"
 
       - name: Upload packaged zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shiftalert-v${{ steps.meta.outputs.version }}
           path: ${{ steps.meta.outputs.zip_path }}
           retention-days: 30
           if-no-files-found: error
+
+  publish:
+    name: Publish to Chrome Web Store
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cws-production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Enforce release branch/tag guard
+        env:
+          SHOULD_PUBLISH: ${{ needs.verify-and-build.outputs.should_publish }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          node --input-type=module <<'EOF'
+          const shouldPublish = process.env.SHOULD_PUBLISH === 'true';
+          const ref = process.env.TARGET_REF || '';
+          const isAllowedPublishRef = ref === 'refs/heads/main' || ref.startsWith('refs/tags/v');
+          if (shouldPublish && !isAllowedPublishRef) {
+            throw new Error(
+              `Refusing Chrome Web Store publish submission from ref "${ref}". Publishing is allowed only from main or release tags (refs/tags/v*).`,
+            );
+          }
+          console.log(`Release ref check passed (ref=${ref}, shouldPublish=${shouldPublish}).`);
+          EOF
+
+      - name: Download packaged zip artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shiftalert-v${{ needs.verify-and-build.outputs.version }}
 
       - name: Validate Chrome Web Store configuration
         id: auth-check
@@ -160,7 +197,7 @@ jobs:
       - name: Authenticate via Google Workload Identity Federation
         if: steps.auth-check.outputs.auth_mode == 'wif'
         id: auth-wif
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
           service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
@@ -291,8 +328,8 @@ jobs:
           CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID || vars.CWS_PUBLISHER_ID }}
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID || vars.CWS_EXTENSION_ID }}
           CWS_ACCESS_TOKEN: ${{ steps.auth-wif.outputs.access_token || steps.auth-sa.outputs.access_token || steps.auth-oauth.outputs.access_token }}
-          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
-          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
+          ZIP_PATH: ${{ needs.verify-and-build.outputs.zip_path }}
+          SHOULD_PUBLISH: ${{ needs.verify-and-build.outputs.should_publish }}
           PUBLISH_TYPE: ${{ inputs.publish_type || 'DEFAULT_PUBLISH' }}
         run: |
           node --input-type=module <<'EOF'

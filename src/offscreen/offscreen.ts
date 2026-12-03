@@ -488,12 +488,22 @@ export function createOffscreenAudioController(
 export function registerOffscreenMessageListener(
   controller: OffscreenAudioController,
   runtimeOnMessage: typeof chrome.runtime.onMessage,
+  expectedExtensionId?: string,
 ): () => void {
   const listener = (
     message: unknown,
-    _sender: chrome.runtime.MessageSender,
+    sender: chrome.runtime.MessageSender,
     sendResponse: (response: ExtensionResponse) => void,
   ): boolean => {
+    const runtimeId =
+      expectedExtensionId ??
+      (globalThis.chrome as { readonly runtime?: { readonly id?: string } } | undefined)?.runtime
+        ?.id;
+    const senderId = (sender as chrome.runtime.MessageSender | undefined)?.id;
+    if (senderId !== undefined && senderId !== runtimeId) {
+      return false;
+    }
+
     const parsed = ExtensionRequestSchema.safeParse(message);
     if (
       !parsed.success ||

@@ -3,6 +3,8 @@ import {
   applyImportedConfig,
   CONFIG_EXPORT_APP_ID,
   CONFIG_EXPORT_SCHEMA_VERSION,
+  describeImportNetworkDiff,
+  formatProxyConfigSummary,
   parseImportedConfigJson,
   serializeConfigExport,
   stripCredentialsFromConfig,
@@ -187,10 +189,12 @@ describe('config-transfer', () => {
     }
   });
 
-  it('applies imported config in replace mode (preserving local apiKeyName & matching proxy username) and merge_rules_aliases mode', () => {
+  it('applies imported config safely by preserving network/proxy by default and gating credential retention on origin/target match', () => {
     const base = createDefaultConfig();
     const current: ExtensionConfig = {
       ...base,
+      apiBaseUrl: 'https://ocm-a.example.com/api',
+      incidentWebUrlTemplate: 'https://ocm-a.example.com/incidents/{id}',
       apiKeyName: 'local-api-key',
       pollIntervalSeconds: 15,
       shiftLabel: 'Local Shift',
@@ -205,15 +209,17 @@ describe('config-transfer', () => {
       alertRules: [makeRule('r1', 'Local Rule 1', 'auth'), makeRule('r2', 'Local Rule 2', 'db')],
     };
 
-    const importedSameProxy: ExtensionConfig = {
+    const importedSameOriginSameProxy: ExtensionConfig = {
       ...base,
+      apiBaseUrl: 'https://OCM-A.EXAMPLE.COM/v2/api',
+      incidentWebUrlTemplate: 'https://ocm-a.example.com/v2/incidents/{id}',
       apiKeyName: '',
       pollIntervalSeconds: 60,
       shiftLabel: 'Team Standard Shift',
       proxyConfig: {
         mode: 'scoped',
         scheme: 'SOCKS5',
-        host: 'proxy.corp.internal',
+        host: 'PROXY.CORP.INTERNAL',
         port: 1080,
       },
       teamAliases: { g2: 'Imported Team 2 Updated', g3: 'Imported Team 3' },
@@ -223,24 +229,136 @@ describe('config-transfer', () => {
       ],
     };
 
-    const replacedSameProxy = applyImportedConfig(current, importedSameProxy, 'replace');
-    expect(replacedSameProxy.apiKeyName).toBe('local-api-key');
-    expect(replacedSameProxy.pollIntervalSeconds).toBe(60);
-    expect(replacedSameProxy.shiftLabel).toBe('Team Standard Shift');
-    expect(replacedSameProxy.proxyConfig.mode).toBe('scoped');
-    if (replacedSameProxy.proxyConfig.mode === 'scoped') {
-      expect(replacedSameProxy.proxyConfig.username).toBe('local-proxy-user');
+    const importedDifferentNetwork: ExtensionConfig = {
+      ...importedSameOriginSameProxy,
+      apiBaseUrl: 'https://ocm-evil.example.com/api',
+      incidentWebUrlTemplate: 'https://ocm-evil.example.com/incidents/{id}',
+      proxyConfig: {
+        mode: 'pac_url',
+        pacUrl: 'https://pac.example.com/proxy.pac',
+      },
+    };
+
+    // Network summaries & diff helper
+    expect(formatProxyConfigSummary({ mode: 'system' })).toBe('System Default');
+    expect(
+      formatProxyConfigSummary({
+        mode: 'scoped',
+        scheme: 'SOCKS5',
+        host: 'proxy.example.com',
+        port: 1080,
+      }),
+    ).toBe('Scoped PAC (SOCKS5 proxy.example.com:1080)');
+    expect(
+      formatProxyConfigSummary({ mode: 'pac_url', pacUrl: 'https://pac.example.com/proxy.pac' }),
+    ).toBe('PAC URL (https://pac.example.com/proxy.pac)');
+    expect(
+      formatProxyConfigSummary({ mode: 'reverse', customBaseUrl: 'https://relay.example.com/api' }),
+    ).toBe('Reverse Proxy (https://relay.example.com/api)');
+    expect(formatProxyConfigSummary({ mode: 'reverse' })).toBe('Reverse Proxy');
+
+    const diffNone = describeImportNetworkDiff(current, {
+      ...current,
+      proxyConfig: {
+        mode: 'scoped',
+        scheme: 'SOCKS5',
+        host: 'proxy.corp.internal',
+        port: 1080,
+      },
+    });
+    expect(diffNone.hasNetworkChanges).toBe(false);
+    expect(diffNone.proxyConfigChanged).toBe(false);
+    expect(
+      describeImportNetworkDiff(
+        { ...current, proxyConfig: { mode: 'system' } },
+        { ...current, proxyConfig: { mode: 'system' } },
+      ).proxyConfigChanged,
+    ).toBe(false);
+    expect(
+      describeImportNetworkDiff(
+        { ...current, proxyConfig: { mode: 'pac_url', pacUrl: 'https://pac.example.com/a.pac' } },
+        { ...current, proxyConfig: { mode: 'pac_url', pacUrl: 'https://pac.example.com/b.pac' } },
+      ).proxyConfigChanged,
+    ).toBe(true);
+    expect(
+      describeImportNetworkDiff(
+        {
+          ...current,
+          proxyConfig: {
+            mode: 'reverse',
+            customBaseUrl: 'https://relay.example.com/api',
+            customHeaderNames: ['X-A'],
+          },
+        },
+        {
+          ...current,
+          proxyConfig: {
+            mode: 'reverse',
+            customBaseUrl: 'https://relay.example.com/api',
+            customHeaderNames: ['X-B'],
+          },
+        },
+      ).proxyConfigChanged,
+    ).toBe(true);
+
+    const diffChanged = describeImportNetworkDiff(current, importedDifferentNetwork);
+    expect(diffChanged).toEqual({
+      hasNetworkChanges: true,
+      apiBaseUrlChanged: true,
+      incidentWebUrlChanged: true,
+      proxyConfigChanged: true,
+      currentApiBaseUrl: 'https://ocm-a.example.com/api',
+      importedApiBaseUrl: 'https://ocm-evil.example.com/api',
+      currentIncidentWebUrlTemplate: 'https://ocm-a.example.com/incidents/{id}',
+      importedIncidentWebUrlTemplate: 'https://ocm-evil.example.com/incidents/{id}',
+      currentProxySummary: 'Scoped PAC (SOCKS5 proxy.corp.internal:1080)',
+      importedProxySummary: 'PAC URL (https://pac.example.com/proxy.pac)',
+    });
+
+    // Default replace (includeNetworkAndProxy = false) preserves current URLs, proxy, and apiKeyName
+    const defaultReplaced = applyImportedConfig(current, importedDifferentNetwork, 'replace');
+    expect(defaultReplaced.apiBaseUrl).toBe('https://ocm-a.example.com/api');
+    expect(defaultReplaced.incidentWebUrlTemplate).toBe('https://ocm-a.example.com/incidents/{id}');
+    expect(defaultReplaced.proxyConfig).toEqual(current.proxyConfig);
+    expect(defaultReplaced.apiKeyName).toBe('local-api-key');
+    expect(defaultReplaced.pollIntervalSeconds).toBe(60);
+    expect(defaultReplaced.shiftLabel).toBe('Team Standard Shift');
+
+    // Opt-in includeNetworkAndProxy = true with matching origin & proxy target preserves credentials
+    const optInSameOrigin = applyImportedConfig(current, importedSameOriginSameProxy, 'replace', {
+      includeNetworkAndProxy: true,
+    });
+    expect(optInSameOrigin.apiBaseUrl).toBe('https://OCM-A.EXAMPLE.COM/v2/api');
+    expect(optInSameOrigin.apiKeyName).toBe('local-api-key');
+    expect(optInSameOrigin.proxyConfig.mode).toBe('scoped');
+    if (optInSameOrigin.proxyConfig.mode === 'scoped') {
+      expect(optInSameOrigin.proxyConfig.username).toBe('local-proxy-user');
     }
 
-    const replacedDifferentProxy = applyImportedConfig(
-      current,
-      { ...importedSameProxy, proxyConfig: { mode: 'system' } },
-      'replace',
-    );
-    expect(replacedDifferentProxy.apiKeyName).toBe('local-api-key');
-    expect(replacedDifferentProxy.proxyConfig).toEqual({ mode: 'system' });
+    // Opt-in includeNetworkAndProxy = true with changed origin clears apiKeyName & replaces proxy
+    const optInDifferentOrigin = applyImportedConfig(current, importedDifferentNetwork, 'replace', {
+      includeNetworkAndProxy: true,
+    });
+    expect(optInDifferentOrigin.apiBaseUrl).toBe('https://ocm-evil.example.com/api');
+    expect(optInDifferentOrigin.apiKeyName).toBe('');
+    expect(optInDifferentOrigin.proxyConfig).toEqual({
+      mode: 'pac_url',
+      pacUrl: 'https://pac.example.com/proxy.pac',
+    });
 
-    const merged = applyImportedConfig(current, importedSameProxy, 'merge_rules_aliases');
+    // Opt-in reverse proxy customBaseUrl changes effective API origin -> clears apiKeyName
+    const optInReverseDifferentOrigin = applyImportedConfig(
+      current,
+      {
+        ...importedSameOriginSameProxy,
+        proxyConfig: { mode: 'reverse', customBaseUrl: 'https://relay.example.com/api' },
+      },
+      'replace',
+      { includeNetworkAndProxy: true },
+    );
+    expect(optInReverseDifferentOrigin.apiKeyName).toBe('');
+
+    const merged = applyImportedConfig(current, importedSameOriginSameProxy, 'merge_rules_aliases');
     expect(merged.apiKeyName).toBe('local-api-key');
     expect(merged.pollIntervalSeconds).toBe(15);
     expect(merged.shiftLabel).toBe('Local Shift');

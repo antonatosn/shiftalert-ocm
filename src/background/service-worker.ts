@@ -53,7 +53,13 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
   const nowFn = deps.now ?? ((): number => Date.now());
   const adapters = deps.adapters ?? createDefaultChromeAdapters();
   const storage = deps.storage ?? createStorageRepository(adapters.storage);
-  const apiClient = deps.apiClient ?? createOcmApiClient(adapters.http, { now: nowFn });
+  const apiClient =
+    deps.apiClient ??
+    createOcmApiClient(adapters.http, {
+      now: nowFn,
+      hasHostPermission: (originPattern) =>
+        adapters.permissions.contains({ origins: [originPattern] }),
+    });
   const proxyManager = deps.proxyManager ?? createProxyManager(adapters, storage, nowFn);
   const alertManager = deps.alertManager ?? createAlertManager(adapters, storage, nowFn);
   const notificationHealthMonitor =
@@ -507,7 +513,12 @@ export function registerServiceWorkerListeners(
 
   void syncWebRequestListeners();
 
-  chromeApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    const senderId = (sender as chrome.runtime.MessageSender | undefined)?.id;
+    if (senderId !== undefined && senderId !== chromeApi.runtime.id) {
+      return false;
+    }
+
     const precheck = ExtensionRequestSchema.safeParse(message);
     // Let offscreen.ts handle PLAY_SIREN / STOP_SIREN / SET_FAST_POLL exclusively when sent to runtime.
     if (

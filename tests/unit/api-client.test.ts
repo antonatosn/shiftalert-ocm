@@ -3,6 +3,7 @@ import {
   buildRequestHeaders,
   createOcmApiClient,
   encodeBasicAuthHeader,
+  MAX_RESPONSE_BYTES,
   MAX_V2_PAGES,
   type OcmApiError,
   resolveEffectiveApiBaseUrl,
@@ -776,5 +777,95 @@ describe('api-client', () => {
     expect(diag.diagnostics.errorCategory).toBe('unknown');
     expect(diag.diagnostics.message).toContain('API Base URL is not configured');
     expect(noFetch).not.toHaveBeenCalled();
+  });
+
+  it('enforces HTTPS/loopback URL policy, credential origin binding, host permissions, redirect:error, and 5 MiB cap (H1, M2, L1, L3)', async () => {
+    const noFetch = vi.fn<HttpClient['fetch']>(() => {
+      throw new Error('fetch must not run on blocked preflight checks');
+    });
+    const blockedClient = createOcmApiClient(
+      { fetch: noFetch },
+      { hasHostPermission: () => Promise.resolve(false) },
+    );
+
+    // M2: reject cleartext non-loopback HTTP & non-HTTP schemes
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'http://remote.example.com/api' }),
+        makeSecrets(),
+      ),
+    ).rejects.toMatchObject({ category: 'network', httpStatus: null });
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'ftp://ocm.example.com/api' }),
+        makeSecrets(),
+      ),
+    ).rejects.toMatchObject({ category: 'network', httpStatus: null });
+
+    // H1: reject origin-bound secrets when apiOrigin differs from request origin
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
+        makeSecrets({ apiOrigin: 'https://other.example.com' }),
+      ),
+    ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
+
+    // H1: reject non-loopback host when host permission is missing
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
+        makeSecrets({ apiOrigin: 'https://ocm.example.com' }),
+      ),
+    ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
+    expect(noFetch).not.toHaveBeenCalled();
+
+    // M2 + H1: allow loopback http://127.0.0.1 with redirect: 'error'
+    const loopbackFetch = vi.fn<HttpClient['fetch']>(() =>
+      Promise.resolve(jsonResponse({ incidents: [], hasMore: false })),
+    );
+    const loopbackClient = createOcmApiClient(
+      { fetch: loopbackFetch },
+      { hasHostPermission: () => Promise.resolve(false) },
+    );
+    await loopbackClient.queryIncidents(
+      makeConfig({ apiBaseUrl: 'http://127.0.0.1:8080/api' }),
+      makeSecrets({ apiOrigin: 'http://127.0.0.1:8080' }),
+    );
+    expect(loopbackFetch.mock.calls[0]?.[1]?.redirect).toBe('error');
+
+    // L1: redirect error classification
+    const redirectClient = createOcmApiClient({
+      fetch: () => Promise.reject(new TypeError('Failed to fetch: unexpected redirect')),
+    });
+    await expect(redirectClient.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
+      category: 'network',
+      httpStatus: null,
+      message:
+        'Request blocked: server attempted an HTTP redirect (credentials are never forwarded across redirects).',
+    });
+
+    // L3: Content-Length > MAX_RESPONSE_BYTES and body UTF-8 length > MAX_RESPONSE_BYTES
+    const headerTooBigClient = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(
+          new Response('{}', {
+            status: 200,
+            headers: { 'Content-Length': String(MAX_RESPONSE_BYTES + 1) },
+          }),
+        ),
+    });
+    await expect(
+      headerTooBigClient.fetchIncidentAttributes(makeConfig(), makeSecrets()),
+    ).rejects.toMatchObject({ category: 'schema' });
+
+    const oversizedBody = 'x'.repeat(MAX_RESPONSE_BYTES + 1);
+    const bodyTooBigClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response(oversizedBody, { status: 200 })),
+    });
+    await expect(
+      bodyTooBigClient.updateIncident(makeConfig(), makeSecrets(), VALID_UUID, {
+        state: 'inProgress',
+      }),
+    ).rejects.toMatchObject({ category: 'schema' });
   });
 });

@@ -111,82 +111,155 @@ export const OptionalCoercedBooleanSchema = z
   }, z.boolean().optional())
   .optional();
 
-export const ResourceSchema = z
-  .object({
-    name: OptionalNullableStringSchema,
-    displayName: OptionalNullableStringSchema,
-    type: OptionalNullableStringSchema,
-    application: OptionalNullableStringSchema,
-    cluster: OptionalNullableStringSchema,
-    component: OptionalNullableStringSchema,
-    environment: OptionalNullableStringSchema,
-    location: OptionalNullableStringSchema,
-    service: OptionalNullableStringSchema,
-    sourceId: OptionalNullableStringSchema,
-    hostname: OptionalNullableStringSchema,
-    ipAddress: OptionalNullableStringSchema,
-  })
-  .loose();
+const DANGEROUS_RECORD_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
 
-export const TypeSchema = z
-  .object({
-    eventType: OptionalNullableStringSchema,
-    statusOrThreshold: OptionalNullableStringSchema,
-  })
-  .loose();
+/**
+ * Returns `true` for loopback hostnames where local HTTP test harnesses may run.
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '[::1]';
+}
 
-export const UrlAndDescriptionSchema = z
-  .object({
-    url: z.string(),
-    description: OptionalNullableStringSchema,
-  })
-  .loose();
+/**
+ * Returns `true` when `raw` parses as an `https:` URL on any host, or an `http:` URL
+ * strictly targeting a loopback host (`localhost`, `127.0.0.1`, `[::1]`).
+ */
+export function isAllowedApiUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return true;
+    }
+    if (parsed.protocol === 'http:') {
+      return isLoopbackHostname(parsed.hostname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
-export const RunbookRefSchema = z
-  .object({
-    name: OptionalNullableStringSchema,
-    url: OptionalNullableStringSchema,
-    description: OptionalNullableStringSchema,
-  })
-  .loose();
+export const SecureApiUrlSchema = z.string().trim().refine(isAllowedApiUrl, {
+  error: 'Must use https:// (or http://localhost / http://127.0.0.1 for local testing).',
+});
 
-export const EventSchema = z
-  .object({
-    id: OptionalNullableStringSchema,
-    instanceUuid: OptionalNullableStringSchema,
-    deduplicationKey: OptionalNullableStringSchema,
-    summary: nullableStringWithDefault(''),
-    severity: CoercedSeveritySchema,
-    eventState: OptionalNullableStringSchema,
-    flapping: OptionalCoercedBooleanSchema,
-    acknowledged: OptionalCoercedBooleanSchema,
-    resource: z
-      .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
-      .optional(),
-    sender: z
-      .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
-      .optional(),
-    type: z.preprocess((val) => (val === null ? undefined : val), TypeSchema.optional()).optional(),
-    runbook: z
-      .preprocess(
-        (val) => (val === null ? undefined : val),
-        z.union([z.string(), z.array(RunbookRefSchema)]).optional(),
-      )
-      .optional(),
-    urls: z
-      .preprocess(
-        (val) => (val === null ? undefined : val),
-        z.array(UrlAndDescriptionSchema).optional(),
-      )
-      .optional(),
-    firstOccurrence: OptionalNullableStringSchema,
-    lastOccurrence: OptionalNullableStringSchema,
-    occurrenceCount: OptionalCoercedNumberSchema,
-    priority: OptionalCoercedNumberSchema,
-    incidentUuid: OptionalNullableStringSchema,
-    eventsURL: OptionalNullableStringSchema,
+export const OptionalSecureApiUrlSchema = z
+  .string()
+  .trim()
+  .refine((val) => val.length === 0 || isAllowedApiUrl(val), {
+    error: 'Must use https:// (or http://localhost / http://127.0.0.1 for local testing).',
   })
-  .loose();
+  .default('');
+
+export const HttpsPacUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => {
+      try {
+        return new URL(val).protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { error: 'PAC URL must use https://.' },
+  );
+
+/**
+ * Normalizes an allowed API URL to its `origin`, returning `null` if blank, malformed, or disallowed.
+ */
+export function normalizeApiOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!isAllowedApiUrl(trimmed)) {
+    return null;
+  }
+  return new URL(trimmed).origin;
+}
+
+/**
+ * Converts an allowed API URL into a Chrome MV3 host match pattern (`scheme://hostname/*`, without port),
+ * returning `null` if blank, malformed, or using a disallowed scheme/origin.
+ */
+export function toChromeOriginPattern(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!isAllowedApiUrl(trimmed)) {
+    return null;
+  }
+  const parsed = new URL(trimmed);
+  return `${parsed.protocol}//${parsed.hostname}/*`;
+}
+
+export const ResourceSchema = z.object({
+  name: OptionalNullableStringSchema,
+  displayName: OptionalNullableStringSchema,
+  type: OptionalNullableStringSchema,
+  application: OptionalNullableStringSchema,
+  cluster: OptionalNullableStringSchema,
+  component: OptionalNullableStringSchema,
+  environment: OptionalNullableStringSchema,
+  location: OptionalNullableStringSchema,
+  service: OptionalNullableStringSchema,
+  sourceId: OptionalNullableStringSchema,
+  hostname: OptionalNullableStringSchema,
+  ipAddress: OptionalNullableStringSchema,
+});
+
+export const TypeSchema = z.object({
+  eventType: OptionalNullableStringSchema,
+  statusOrThreshold: OptionalNullableStringSchema,
+});
+
+export const UrlAndDescriptionSchema = z.object({
+  url: z.string(),
+  description: OptionalNullableStringSchema,
+});
+
+export const RunbookRefSchema = z.object({
+  name: OptionalNullableStringSchema,
+  url: OptionalNullableStringSchema,
+  description: OptionalNullableStringSchema,
+});
+
+export const EventSchema = z.object({
+  id: OptionalNullableStringSchema,
+  instanceUuid: OptionalNullableStringSchema,
+  deduplicationKey: OptionalNullableStringSchema,
+  summary: nullableStringWithDefault(''),
+  severity: CoercedSeveritySchema,
+  eventState: OptionalNullableStringSchema,
+  flapping: OptionalCoercedBooleanSchema,
+  acknowledged: OptionalCoercedBooleanSchema,
+  resource: z
+    .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
+    .optional(),
+  sender: z
+    .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
+    .optional(),
+  type: z.preprocess((val) => (val === null ? undefined : val), TypeSchema.optional()).optional(),
+  runbook: z
+    .preprocess(
+      (val) => (val === null ? undefined : val),
+      z.union([z.string(), z.array(RunbookRefSchema)]).optional(),
+    )
+    .optional(),
+  urls: z
+    .preprocess(
+      (val) => (val === null ? undefined : val),
+      z.array(UrlAndDescriptionSchema).optional(),
+    )
+    .optional(),
+  firstOccurrence: OptionalNullableStringSchema,
+  lastOccurrence: OptionalNullableStringSchema,
+  occurrenceCount: OptionalCoercedNumberSchema,
+  priority: OptionalCoercedNumberSchema,
+  incidentUuid: OptionalNullableStringSchema,
+  eventsURL: OptionalNullableStringSchema,
+});
 
 export const TimelineEntryTypeSchema = z.enum([
   'created',
@@ -206,70 +279,77 @@ const CoercedTimelineEntryTypeSchema = z.preprocess((val) => {
   return 'instance';
 }, TimelineEntryTypeSchema);
 
-export const TimelineEntrySchema = z
-  .object({
-    id: OptionalNullableStringSchema,
-    timelineUuid: OptionalNullableStringSchema,
-    type: CoercedTimelineEntryTypeSchema,
-    timestamp: OptionalNullableStringSchema,
-    createdTime: OptionalNullableStringSchema,
-    eventid: OptionalNullableStringSchema,
-    eventId: OptionalNullableStringSchema,
-    description: OptionalNullableStringSchema,
-    comment: OptionalNullableStringSchema,
-    commentBy: OptionalNullableStringSchema,
-    team: OptionalNullableStringSchema,
-    owner: OptionalNullableStringSchema,
-    newState: OptionalNullableStringSchema,
-    oldState: OptionalNullableStringSchema,
-    policyName: OptionalNullableStringSchema,
-  })
-  .loose();
+export const TimelineEntrySchema = z.object({
+  id: OptionalNullableStringSchema,
+  timelineUuid: OptionalNullableStringSchema,
+  type: CoercedTimelineEntryTypeSchema,
+  timestamp: OptionalNullableStringSchema,
+  createdTime: OptionalNullableStringSchema,
+  eventid: OptionalNullableStringSchema,
+  eventId: OptionalNullableStringSchema,
+  description: OptionalNullableStringSchema,
+  comment: OptionalNullableStringSchema,
+  commentBy: OptionalNullableStringSchema,
+  team: OptionalNullableStringSchema,
+  owner: OptionalNullableStringSchema,
+  newState: OptionalNullableStringSchema,
+  oldState: OptionalNullableStringSchema,
+  policyName: OptionalNullableStringSchema,
+});
 
-export const IncidentSchema = z
-  .object({
-    id: z.string().min(1),
-    displayId: nullableStringWithDefault(''),
-    summary: nullableStringWithDefault(''),
-    description: OptionalNullableStringSchema,
-    priority: PrioritySchema,
-    state: IncidentStateSchema,
-    owner: nullableStringWithDefault('-'),
-    team: nullableStringWithDefault('-'),
-    closedOwner: OptionalNullableStringSchema,
-    closedTeam: OptionalNullableStringSchema,
-    createdTime: nullableStringWithDefault(''),
-    lastChanged: OptionalNullableStringSchema,
-    lastStateChange: OptionalNullableStringSchema,
-    firstInProgressTime: OptionalNullableStringSchema,
-    timeToAcknowledge: OptionalCoercedNumberSchema,
-    resolvedTime: OptionalNullableStringSchema,
-    timeToResolve: OptionalCoercedNumberSchema,
-    lastResolvedTime: OptionalNullableStringSchema,
-    escalationTime: OptionalNullableStringSchema,
-    eventSources: z
-      .preprocess(
-        (val) =>
-          Array.isArray(val) ? val.filter((item): item is string => typeof item === 'string') : [],
-        z.array(z.string()),
-      )
-      .default([]),
-    totalEvents: OptionalCoercedNumberSchema,
-    incidentURL: OptionalNullableStringSchema,
-    eventsURL: OptionalNullableStringSchema,
-    timelineURL: OptionalNullableStringSchema,
-    assignedBy: OptionalNullableStringSchema,
-    resource: z
-      .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
-      .optional(),
-    urls: z
-      .preprocess(
-        (val) => (val === null ? undefined : val),
-        z.array(UrlAndDescriptionSchema).optional(),
-      )
-      .optional(),
-  })
-  .loose();
+export const IncidentSchema = z.object({
+  id: z
+    .string()
+    .min(1)
+    .refine(
+      (id) => {
+        const normalized = id.trim();
+        return (
+          normalized !== '__proto__' && normalized !== 'constructor' && normalized !== 'prototype'
+        );
+      },
+      { error: 'Invalid incident ID.' },
+    ),
+  displayId: nullableStringWithDefault(''),
+  summary: nullableStringWithDefault(''),
+  description: OptionalNullableStringSchema,
+  priority: PrioritySchema,
+  state: IncidentStateSchema,
+  owner: nullableStringWithDefault('-'),
+  team: nullableStringWithDefault('-'),
+  closedOwner: OptionalNullableStringSchema,
+  closedTeam: OptionalNullableStringSchema,
+  createdTime: nullableStringWithDefault(''),
+  lastChanged: OptionalNullableStringSchema,
+  lastStateChange: OptionalNullableStringSchema,
+  firstInProgressTime: OptionalNullableStringSchema,
+  timeToAcknowledge: OptionalCoercedNumberSchema,
+  resolvedTime: OptionalNullableStringSchema,
+  timeToResolve: OptionalCoercedNumberSchema,
+  lastResolvedTime: OptionalNullableStringSchema,
+  escalationTime: OptionalNullableStringSchema,
+  eventSources: z
+    .preprocess(
+      (val) =>
+        Array.isArray(val) ? val.filter((item): item is string => typeof item === 'string') : [],
+      z.array(z.string()),
+    )
+    .default([]),
+  totalEvents: OptionalCoercedNumberSchema,
+  incidentURL: OptionalNullableStringSchema,
+  eventsURL: OptionalNullableStringSchema,
+  timelineURL: OptionalNullableStringSchema,
+  assignedBy: OptionalNullableStringSchema,
+  resource: z
+    .preprocess((val) => (val === null ? undefined : val), ResourceSchema.optional())
+    .optional(),
+  urls: z
+    .preprocess(
+      (val) => (val === null ? undefined : val),
+      z.array(UrlAndDescriptionSchema).optional(),
+    )
+    .optional(),
+});
 
 const AttributeValueStringSchema = z.preprocess(
   (val) => (typeof val === 'number' || typeof val === 'boolean' ? String(val) : val),
@@ -381,14 +461,45 @@ export const ProxyConfigSchema = z.discriminatedUnion('mode', [
   }),
   z.object({
     mode: z.literal('pac_url'),
-    pacUrl: z.url(),
+    pacUrl: HttpsPacUrlSchema,
   }),
   z.object({
     mode: z.literal('reverse'),
-    customBaseUrl: z.url().optional(),
+    customBaseUrl: SecureApiUrlSchema.optional(),
     customHeaderNames: z.array(z.string()).optional(),
   }),
 ]);
+
+/**
+ * Normalizes a scoped proxy target to lowercase `host:port`, or returns `null` for non-scoped modes.
+ */
+export function normalizeProxyTarget(
+  proxyConfig:
+    | { readonly mode: 'system' }
+    | {
+        readonly mode: 'scoped';
+        readonly scheme?: z.infer<typeof ProxySchemeSchema> | undefined;
+        readonly host: string;
+        readonly port: number;
+        readonly username?: string | undefined;
+        readonly bypassList?: readonly string[] | undefined;
+      }
+    | { readonly mode: 'pac_url'; readonly pacUrl?: string | undefined }
+    | {
+        readonly mode: 'reverse';
+        readonly customBaseUrl?: string | undefined;
+        readonly customHeaderNames?: readonly string[] | undefined;
+      },
+): string | null {
+  if (proxyConfig.mode !== 'scoped') {
+    return null;
+  }
+  const host = proxyConfig.host.trim().toLowerCase();
+  if (host.length === 0) {
+    return null;
+  }
+  return `${host}:${String(proxyConfig.port)}`;
+}
 
 export const EventCombinerSchema = z.enum(['and', 'or']);
 
@@ -777,25 +888,8 @@ export function buildIncidentUpdatePayload(
   };
 }
 
-export const OptionalHttpUrlSchema = z
-  .string()
-  .trim()
-  .refine(
-    (val) => {
-      if (val.length === 0) return true;
-      try {
-        const u = new URL(val);
-        return u.protocol === 'http:' || u.protocol === 'https:';
-      } catch {
-        return false;
-      }
-    },
-    { error: 'Must be a valid http:// or https:// URL.' },
-  )
-  .default('');
-
 export const ExtensionConfigSchema = z.object({
-  apiBaseUrl: OptionalHttpUrlSchema,
+  apiBaseUrl: OptionalSecureApiUrlSchema,
   apiKeyName: z.string().default(''),
   currentUserId: z.string().default(''),
   incidentWebUrlTemplate: z.string().default(''),
@@ -858,12 +952,16 @@ export const ExtensionSecretsSchema = z.object({
   apiKeyPassword: z.string().default(''),
   proxyPassword: z.string().default(''),
   reverseProxyHeaders: z.record(z.string(), z.string()).default({}),
+  apiOrigin: z.string().default(''),
+  proxyTarget: z.string().default(''),
 });
 
 export const ExtensionSecretsPatchSchema = z.object({
   apiKeyPassword: z.string().optional(),
   proxyPassword: z.string().optional(),
   reverseProxyHeaders: z.record(z.string(), z.string()).optional(),
+  apiOrigin: z.string().optional(),
+  proxyTarget: z.string().optional(),
 });
 
 export const TriageBucketSchema = z.enum(['triggered', 'acknowledged', 'resolved']);
@@ -1003,15 +1101,13 @@ const OptionalNormalizedUsersSchema = z
   }, z.array(z.string()).optional())
   .optional();
 
-export const OcmGroupSchema = z
-  .object({
-    id: OptionalNullableStringSchema,
-    name: z.string().min(1),
-    label: OptionalNullableStringSchema,
-    notifyUnassignedShifts: OptionalCoercedBooleanSchema,
-    users: OptionalNormalizedUsersSchema,
-  })
-  .loose();
+export const OcmGroupSchema = z.object({
+  id: OptionalNullableStringSchema,
+  name: z.string().min(1),
+  label: OptionalNullableStringSchema,
+  notifyUnassignedShifts: OptionalCoercedBooleanSchema,
+  users: OptionalNormalizedUsersSchema,
+});
 
 export const GroupsListResponseSchema = z
   .union([z.array(OcmGroupSchema), z.object({ groups: z.array(OcmGroupSchema) }).loose()])
@@ -1035,7 +1131,8 @@ export function createDefaultCachedGroups(): z.infer<typeof CachedGroupsSchema> 
 
 /**
  * Derives an effective team alias map from synced IBM OCM groups (`id` and `name` mapped
- * to `label?.trim() || name`), allowing explicit `manualAliases` to override synced defaults.
+ * to `label?.trim() || name`), allowing explicit `manualAliases` to override synced defaults
+ * while rejecting prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
  */
 export function buildEffectiveTeamAliases(
   cachedGroups: readonly {
@@ -1050,38 +1147,48 @@ export function buildEffectiveTeamAliases(
     const trimmedLabel = group.label?.trim();
     const display =
       trimmedLabel !== undefined && trimmedLabel.length > 0 ? trimmedLabel : group.name;
-    effective[group.name] = display;
-    if (group.id !== undefined && group.id.trim().length > 0) {
+    if (!DANGEROUS_RECORD_KEYS.has(group.name)) {
+      effective[group.name] = display;
+    }
+    if (
+      group.id !== undefined &&
+      group.id.trim().length > 0 &&
+      !DANGEROUS_RECORD_KEYS.has(group.id)
+    ) {
       effective[group.id] = display;
     }
   }
-  for (const [key, alias] of Object.entries(manualAliases)) {
-    effective[key] = alias;
+  for (const key of Object.keys(manualAliases)) {
+    if (DANGEROUS_RECORD_KEYS.has(key) || !Object.hasOwn(manualAliases, key)) {
+      continue;
+    }
+    const alias = manualAliases[key];
+    if (alias !== undefined) {
+      effective[key] = alias;
+    }
   }
   return effective;
 }
 
-export const OcmUserSummarySchema = z
-  .object({
-    id: z.string().min(1),
-    fullName: nullableStringWithDefault(''),
-    emailAddress: nullableStringWithDefault(''),
-    altEmailAddress: OptionalNullableStringSchema,
-    groups: z
-      .preprocess(
-        (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
-        z.array(z.string()),
-      )
-      .default([]),
-    roles: z
-      .preprocess(
-        (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
-        z.array(z.string()),
-      )
-      .default([]),
-    deletionRequested: OptionalCoercedBooleanSchema,
-  })
-  .loose();
+export const OcmUserSummarySchema = z.object({
+  id: z.string().min(1),
+  fullName: nullableStringWithDefault(''),
+  emailAddress: nullableStringWithDefault(''),
+  altEmailAddress: OptionalNullableStringSchema,
+  groups: z
+    .preprocess(
+      (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
+      z.array(z.string()),
+    )
+    .default([]),
+  roles: z
+    .preprocess(
+      (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
+      z.array(z.string()),
+    )
+    .default([]),
+  deletionRequested: OptionalCoercedBooleanSchema,
+});
 
 export const UsersListResponseSchema = z
   .union([

@@ -23,6 +23,7 @@ import {
   formatEscalationLabel,
   formatProxyModeTag,
   getChromeApi,
+  getOwnRecordValue,
   openExtensionOptionsPage,
   openExternalUrl,
   sanitizeExternalUrl,
@@ -146,7 +147,8 @@ function matchActiveTabContext(
   let bestItem: SearchableIncidentRecord | null = null;
 
   for (const item of items) {
-    const events = detailsById[item.id]?.events ?? item.record.cachedEvents ?? [];
+    const events =
+      getOwnRecordValue(detailsById, item.id)?.events ?? item.record.cachedEvents ?? [];
     const haystack = [
       item.service,
       item.summary,
@@ -179,7 +181,10 @@ function matchActiveTabContext(
     return { hostname, matchedService: null, matchedIncidentId: null, runbooks: [] };
   }
 
-  const runbooks = extractRunbooksFromRecord(bestItem.record, detailsById[bestItem.id]?.events);
+  const runbooks = extractRunbooksFromRecord(
+    bestItem.record,
+    getOwnRecordValue(detailsById, bestItem.id)?.events,
+  );
 
   return {
     hostname,
@@ -200,69 +205,107 @@ function formatUtcShort(isoString: string | undefined): string {
   return new Date(ms).toISOString().slice(11, 19);
 }
 
+/**
+ * Collapses newlines/tabs into single spaces and escapes inline Markdown metacharacters
+ * so untrusted server strings cannot forge headings, phishing links, images, or tables.
+ */
+export function escapeMarkdownInline(raw: string): string {
+  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  return collapsed.replace(/[\\`*_[()#>!|<~\]]/g, (ch) => `\\${ch}`);
+}
+
 function formatTimelineEntryText(
   entry: TimelineEntry,
   teamAliases: Readonly<Record<string, string>>,
+  formatValue: (raw: string) => string = (raw) => raw,
 ): string {
   switch (entry.type) {
     case 'comment': {
-      const author = entry.commentBy !== undefined ? `@${entry.commentBy}: ` : '';
-      return `${author}${entry.comment ?? entry.description ?? 'Comment added'}`;
+      const author = entry.commentBy !== undefined ? `@${formatValue(entry.commentBy)}: ` : '';
+      return `${author}${formatValue(entry.comment ?? entry.description ?? 'Comment added')}`;
     }
     case 'ownerchange': {
+      const rawAlias =
+        entry.team !== undefined && entry.team.length > 0
+          ? getOwnRecordValue(teamAliases, entry.team)
+          : undefined;
+      const trimmedAlias = typeof rawAlias === 'string' ? rawAlias.trim() : '';
       const resolvedTeam =
         entry.team !== undefined && entry.team.length > 0
-          ? (teamAliases[entry.team] ?? entry.team)
+          ? trimmedAlias.length > 0
+            ? trimmedAlias
+            : entry.team
           : undefined;
-      const targetParts = [
-        resolvedTeam,
-        entry.owner !== undefined ? `@${entry.owner}` : undefined,
-      ].filter((part): part is string => part !== undefined && part.length > 0 && part !== '-');
+      const cleanTeam =
+        resolvedTeam !== undefined && resolvedTeam.trim().length > 0 && resolvedTeam.trim() !== '-'
+          ? formatValue(resolvedTeam)
+          : undefined;
+      const cleanOwner =
+        entry.owner !== undefined && entry.owner.trim().length > 0 && entry.owner.trim() !== '-'
+          ? `@${formatValue(entry.owner)}`
+          : undefined;
+      const targetParts = [cleanTeam, cleanOwner].filter(
+        (part): part is string => part !== undefined,
+      );
       const target = targetParts.length > 0 ? targetParts.join(' / ') : 'queue';
-      return entry.description ?? `Assigned to ${target}`;
+      return entry.description !== undefined
+        ? formatValue(entry.description)
+        : `Assigned to ${target}`;
     }
     case 'statechange': {
       const transition =
-        entry.newState !== undefined ? `State -> ${entry.newState}` : 'State updated';
-      return entry.description ?? transition;
+        entry.newState !== undefined ? `State -> ${formatValue(entry.newState)}` : 'State updated';
+      return entry.description !== undefined ? formatValue(entry.description) : transition;
     }
     case 'created':
     case 'instance': {
-      const policy = entry.policyName !== undefined ? `[${entry.policyName}] ` : '';
-      return `${policy}${entry.description ?? entry.type}`;
+      const policy = entry.policyName !== undefined ? `[${formatValue(entry.policyName)}] ` : '';
+      return `${policy}${formatValue(entry.description ?? entry.type)}`;
     }
   }
 }
 
-function buildMarkdownReport(
+/**
+ * Formats an incident, its correlated events, timeline, and local notes as escaped Markdown.
+ */
+export function buildIncidentMarkdownReport(
   item: SearchableIncidentRecord,
   events: readonly Event[],
   timeline: readonly TimelineEntry[],
   teamAliases: Readonly<Record<string, string>>,
 ): string {
+  const esc = escapeMarkdownInline;
+  const ownerDisplay = item.owner.trim() === '-' ? 'Unassigned' : `@${esc(item.owner)}`;
   const lines: string[] = [
-    `## ${item.displayLabel} (P${String(item.priority)}) — ${item.service}`,
-    `- **Summary:** ${item.summary}`,
-    `- **State:** ${item.record.triageBucket} (${item.state})`,
-    `- **Team / Owner:** ${item.teamAlias} / ${item.owner === '-' ? 'Unassigned' : `@${item.owner}`}`,
+    `## ${esc(item.displayLabel)} (P${String(item.priority)}) — ${esc(item.service)}`,
+    `- **Summary:** ${esc(item.summary)}`,
   ];
+
+  const rawDescription = item.record.incident.description;
+  if (rawDescription !== undefined && rawDescription.trim().length > 0) {
+    lines.push(`- **Description:** ${esc(rawDescription)}`);
+  }
+
+  lines.push(
+    `- **State:** ${esc(item.record.triageBucket)} (${esc(item.state)})`,
+    `- **Team / Owner:** ${esc(item.teamAlias)} / ${ownerDisplay}`,
+  );
 
   if (events.length > 0) {
     lines.push('', '### Correlated Events');
     for (const ev of events) {
-      const res = ev.resource?.displayName ?? ev.resource?.name ?? '';
+      const rawRes = ev.resource?.displayName ?? ev.resource?.name ?? '';
+      const res = rawRes.length > 0 ? `${esc(rawRes)}: ` : '';
       const flap = ev.flapping === true ? ' [FLAPPING]' : '';
-      lines.push(
-        `- [sev ${String(ev.severity)}] ${res.length > 0 ? `${res}: ` : ''}${ev.summary}${flap}`,
-      );
+      lines.push(`- [sev ${String(ev.severity)}] ${res}${esc(ev.summary)}${flap}`);
     }
   }
 
   if (timeline.length > 0) {
     lines.push('', '### Escalation Timeline');
     for (const entry of timeline) {
-      const ts = formatUtcShort(entry.timestamp ?? entry.createdTime);
-      lines.push(`- \`${ts}\` ${formatTimelineEntryText(entry, teamAliases)}`);
+      const ts = esc(formatUtcShort(entry.timestamp ?? entry.createdTime));
+      lines.push(`- \`${ts}\` ${formatTimelineEntryText(entry, teamAliases, esc)}`);
     }
   }
 
@@ -271,7 +314,7 @@ function buildMarkdownReport(
     lines.push('- No notes recorded.');
   } else {
     for (const note of item.record.notes) {
-      lines.push(`- \`${formatUtcShort(note.createdAt)}\` ${note.text}`);
+      lines.push(`- \`${esc(formatUtcShort(note.createdAt))}\` ${esc(note.text)}`);
     }
   }
 
@@ -573,7 +616,7 @@ export function SidePanelApp({
       return;
     }
     const cachedAlready =
-      detailsById[selectedItem.id] !== undefined ||
+      getOwnRecordValue(detailsById, selectedItem.id) !== undefined ||
       (selectedItem.record.cachedEvents !== undefined &&
         selectedItem.record.cachedTimeline !== undefined);
     if (!cachedAlready && !fetchedIdsRef.current.has(selectedItem.id)) {
@@ -585,14 +628,22 @@ export function SidePanelApp({
     if (selectedItem === null) {
       return [];
     }
-    return detailsById[selectedItem.id]?.events ?? selectedItem.record.cachedEvents ?? [];
+    return (
+      getOwnRecordValue(detailsById, selectedItem.id)?.events ??
+      selectedItem.record.cachedEvents ??
+      []
+    );
   }, [selectedItem, detailsById]);
 
   const selectedTimeline: readonly TimelineEntry[] = useMemo(() => {
     if (selectedItem === null) {
       return [];
     }
-    return detailsById[selectedItem.id]?.timeline ?? selectedItem.record.cachedTimeline ?? [];
+    return (
+      getOwnRecordValue(detailsById, selectedItem.id)?.timeline ??
+      selectedItem.record.cachedTimeline ??
+      []
+    );
   }, [selectedItem, detailsById]);
 
   const selectedRunbooks = useMemo(() => {
@@ -676,7 +727,7 @@ export function SidePanelApp({
         if (prev === null) {
           return null;
         }
-        const existing = prev.incidentsById[selectedItem.id];
+        const existing = getOwnRecordValue(prev.incidentsById, selectedItem.id);
         if (existing === undefined) {
           return prev;
         }
@@ -698,7 +749,7 @@ export function SidePanelApp({
     if (selectedItem === null) {
       return;
     }
-    const markdown = buildMarkdownReport(
+    const markdown = buildIncidentMarkdownReport(
       selectedItem,
       selectedEvents,
       selectedTimeline,

@@ -4,6 +4,8 @@ import { redactString } from '../shared/redact.js';
 import {
   buildEffectiveTeamAliases,
   buildIncidentUpdatePayload,
+  normalizeApiOrigin,
+  normalizeProxyTarget,
   resolveCurrentUserId,
 } from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
@@ -330,16 +332,47 @@ export function createPollerController(params: {
     const storedConfig = await storage.getConfig();
     const storedSecrets = await storage.getSecrets(storedConfig.sessionOnlySecrets);
     const effectiveConfig = configOverride ?? storedConfig;
-    const effectiveSecrets: ExtensionSecrets =
-      secretsOverride !== undefined
-        ? {
-            apiKeyPassword: secretsOverride.apiKeyPassword ?? storedSecrets.apiKeyPassword,
-            proxyPassword: secretsOverride.proxyPassword ?? storedSecrets.proxyPassword,
-            reverseProxyHeaders:
-              secretsOverride.reverseProxyHeaders ?? storedSecrets.reverseProxyHeaders,
-          }
-        : storedSecrets;
-    return { config: effectiveConfig, secrets: effectiveSecrets };
+
+    const savedOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(storedConfig));
+    const targetOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(effectiveConfig));
+    const originMismatch =
+      targetOrigin !== savedOrigin ||
+      (storedSecrets.apiOrigin.trim().length > 0 && storedSecrets.apiOrigin !== targetOrigin);
+
+    const baseApiPassword = originMismatch ? '' : storedSecrets.apiKeyPassword;
+    const baseReverseHeaders = originMismatch ? {} : storedSecrets.reverseProxyHeaders;
+
+    if (secretsOverride === undefined && !originMismatch) {
+      return { config: effectiveConfig, secrets: storedSecrets };
+    }
+
+    const apiKeyPassword = secretsOverride?.apiKeyPassword ?? baseApiPassword;
+    const reverseProxyHeaders = secretsOverride?.reverseProxyHeaders ?? baseReverseHeaders;
+    const proxyPassword = secretsOverride?.proxyPassword ?? storedSecrets.proxyPassword;
+    const hasApiCredentials =
+      apiKeyPassword.length > 0 || Object.keys(reverseProxyHeaders).length > 0;
+    const apiOrigin = hasApiCredentials
+      ? (targetOrigin ?? '')
+      : originMismatch
+        ? ''
+        : storedSecrets.apiOrigin;
+    const proxyTarget =
+      secretsOverride?.proxyPassword !== undefined
+        ? proxyPassword.length > 0
+          ? (normalizeProxyTarget(effectiveConfig.proxyConfig) ?? '')
+          : ''
+        : storedSecrets.proxyTarget;
+
+    return {
+      config: effectiveConfig,
+      secrets: {
+        apiKeyPassword,
+        proxyPassword,
+        reverseProxyHeaders,
+        apiOrigin,
+        proxyTarget,
+      },
+    };
   };
 
   const syncGroupsWithCredentials = async (
@@ -1211,6 +1244,15 @@ export function createPollerController(params: {
       storage.getCachedGroups(),
       storage.getCachedUsers(),
     ]);
+    const prevEffectiveUrl = resolveEffectiveApiBaseUrl(previousConfig).trim();
+    const prevOrigin = normalizeApiOrigin(prevEffectiveUrl);
+    const nextOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(config));
+    const apiOriginChanged = prevEffectiveUrl.length > 0 && prevOrigin !== nextOrigin;
+    const prevProxyTarget = normalizeProxyTarget(previousConfig.proxyConfig);
+    const nextProxyTarget = normalizeProxyTarget(config.proxyConfig);
+    const proxyTargetChanged =
+      prevProxyTarget !== null && prevProxyTarget.length > 0 && prevProxyTarget !== nextProxyTarget;
+
     const apiTargetOrCredsChanged =
       resolveEffectiveApiBaseUrl(previousConfig) !== resolveEffectiveApiBaseUrl(config) ||
       previousConfig.apiKeyName !== config.apiKeyName ||
@@ -1219,8 +1261,17 @@ export function createPollerController(params: {
       apiTargetOrCredsChanged && cachedGroups.status === 'forbidden';
     const shouldResetForbiddenUsers = apiTargetOrCredsChanged && cachedUsers.status === 'forbidden';
 
+    await storage.saveConfig(config);
+
+    const secretClearPatch: Partial<ExtensionSecrets> = {
+      ...(apiOriginChanged ? { apiKeyPassword: '', reverseProxyHeaders: {}, apiOrigin: '' } : {}),
+      ...(proxyTargetChanged ? { proxyPassword: '', proxyTarget: '' } : {}),
+    };
+
     await Promise.all([
-      storage.saveConfig(config),
+      ...(apiOriginChanged || proxyTargetChanged
+        ? [storage.updateSecrets(secretClearPatch, config.sessionOnlySecrets)]
+        : []),
       storage.clearHttpCache(),
       ...(shouldResetForbiddenGroups
         ? [
@@ -1268,19 +1319,42 @@ export function createPollerController(params: {
   };
 
   const updateSecrets = async (patch: SecretsPatch): Promise<void> => {
-    const cleanPatch: Partial<ExtensionSecrets> = {
-      ...(patch.apiKeyPassword !== undefined ? { apiKeyPassword: patch.apiKeyPassword } : {}),
-      ...(patch.proxyPassword !== undefined ? { proxyPassword: patch.proxyPassword } : {}),
-      ...(patch.reverseProxyHeaders !== undefined
-        ? { reverseProxyHeaders: patch.reverseProxyHeaders }
-        : {}),
-    };
     const [config, cachedGroups, cachedUsers] = await Promise.all([
       storage.getConfig(),
       storage.getCachedGroups(),
       storage.getCachedUsers(),
     ]);
     const previousSecrets = await storage.getSecrets(config.sessionOnlySecrets);
+
+    const nextApiKeyPassword = patch.apiKeyPassword ?? previousSecrets.apiKeyPassword;
+    const nextReverseHeaders = patch.reverseProxyHeaders ?? previousSecrets.reverseProxyHeaders;
+    const nextProxyPassword = patch.proxyPassword ?? previousSecrets.proxyPassword;
+    const apiSecretUpdated =
+      patch.apiKeyPassword !== undefined || patch.reverseProxyHeaders !== undefined;
+    const hasApiSecret =
+      nextApiKeyPassword.length > 0 || Object.keys(nextReverseHeaders).length > 0;
+    const boundApiOrigin = apiSecretUpdated
+      ? hasApiSecret
+        ? (normalizeApiOrigin(resolveEffectiveApiBaseUrl(config)) ?? '')
+        : ''
+      : undefined;
+    const proxySecretUpdated = patch.proxyPassword !== undefined;
+    const boundProxyTarget = proxySecretUpdated
+      ? nextProxyPassword.length > 0
+        ? (normalizeProxyTarget(config.proxyConfig) ?? '')
+        : ''
+      : undefined;
+
+    const cleanPatch: Partial<ExtensionSecrets> = {
+      ...(patch.apiKeyPassword !== undefined ? { apiKeyPassword: patch.apiKeyPassword } : {}),
+      ...(patch.proxyPassword !== undefined ? { proxyPassword: patch.proxyPassword } : {}),
+      ...(patch.reverseProxyHeaders !== undefined
+        ? { reverseProxyHeaders: patch.reverseProxyHeaders }
+        : {}),
+      ...(boundApiOrigin !== undefined ? { apiOrigin: boundApiOrigin } : {}),
+      ...(boundProxyTarget !== undefined ? { proxyTarget: boundProxyTarget } : {}),
+    };
+
     const apiKeyChanged =
       patch.apiKeyPassword !== undefined && patch.apiKeyPassword !== previousSecrets.apiKeyPassword;
     const headersChanged =

@@ -494,4 +494,60 @@ describe('AlertApp', () => {
     await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
     expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
   });
+
+  it('renders incidents with prototype-property team names safely in AlertApp', async () => {
+    const now = Date.now();
+    const state = createAlertState({
+      incidentsById: {
+        'inc-proto-1': {
+          incident: {
+            id: 'inc-proto-1',
+            displayId: 'INC-96100',
+            summary: 'Prototype team key alert check',
+            priority: 1,
+            state: 'assignedToTeam',
+            owner: '-',
+            team: 'constructor',
+            createdTime: new Date(now - 60_000).toISOString(),
+            eventSources: ['Prometheus'],
+            resource: { name: 'checkout-db' },
+          },
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 60_000).toISOString(),
+          lastAlertedAt: null,
+          cachedEvents: [],
+          notes: [],
+        },
+        'inc-proto-2': {
+          incident: {
+            id: 'inc-proto-2',
+            displayId: 'INC-96101',
+            summary: 'toString team key alert check',
+            priority: 2,
+            state: 'assignedToTeam',
+            owner: '-',
+            team: 'toString',
+            createdTime: new Date(now - 90_000).toISOString(),
+            eventSources: ['Prometheus'],
+            resource: { name: 'billing-kafka' },
+          },
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 90_000).toISOString(),
+          lastAlertedAt: null,
+          cachedEvents: [],
+          notes: [],
+        },
+      },
+    });
+
+    const { container } = render(<AlertApp initialState={state} requestHandler={vi.fn()} />);
+
+    expect(screen.getByText(/INC-96100 · checkout-db · constructor/)).toBeInTheDocument();
+    expect(screen.getByText(/INC-96101 · billing-kafka · toString/)).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+  });
 });

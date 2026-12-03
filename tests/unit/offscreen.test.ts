@@ -373,4 +373,40 @@ describe('offscreen audio controller', () => {
     expect(controller.getCurrentProfile()).toBeNull();
     expect(controller.getCurrentPriority()).toBeNull();
   });
+
+  it('ignores runtime messages from foreign sender IDs (I1)', async () => {
+    const mockCtx = createMockAudioContext();
+    const controller = createOffscreenAudioController(() => mockCtx.ctx);
+    type MsgListener = (
+      message: unknown,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (res: unknown) => void,
+    ) => boolean;
+    let listener: MsgListener | undefined;
+    const fakeEvent = {
+      addListener: vi.fn((fn: MsgListener) => {
+        listener = fn;
+      }),
+      removeListener: vi.fn(),
+    } as unknown as typeof chrome.runtime.onMessage;
+
+    registerOffscreenMessageListener(controller, fakeEvent, 'self-extension-id');
+
+    const foreignResp = vi.fn();
+    expect(
+      listener?.(
+        { type: 'PLAY_SIREN', priority: 1, volume: 0.9, loop: true },
+        { id: 'foreign-extension-id' },
+        foreignResp,
+      ),
+    ).toBe(false);
+    expect(foreignResp).not.toHaveBeenCalled();
+    expect(controller.isPlaying()).toBe(false);
+
+    const selfResp = vi.fn();
+    expect(listener?.({ type: 'STOP_SIREN' }, { id: 'self-extension-id' }, selfResp)).toBe(true);
+    await vi.waitFor(() => {
+      expect(selfResp).toHaveBeenCalledWith({ ok: true, type: 'STOP_SIREN' });
+    });
+  });
 });

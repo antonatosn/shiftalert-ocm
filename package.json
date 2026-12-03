@@ -1,6 +1,6 @@
 {
   "name": "shiftalert-ocm-extension",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "license": "MIT",
   "description": "Unofficial third-party Chrome Manifest V3 extension for IBM On-Call Manager incident monitoring, proxy routing, and triage",

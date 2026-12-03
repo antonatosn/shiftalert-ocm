@@ -149,11 +149,16 @@ describe('StorageRepository', () => {
       apiKeyPassword: 'secret-api-password',
       proxyPassword: 'secret-proxy-password',
       reverseProxyHeaders: { 'X-Relay-Token': 'relay-secret' },
+      apiOrigin: 'https://ocm.example.com',
+      proxyTarget: 'proxy.example.com:1080',
     });
 
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(true);
     expect(sessionStore.has(SECRETS_STORAGE_KEY)).toBe(false);
-    expect((await repo.getSecrets()).apiKeyPassword).toBe('secret-api-password');
+    const savedSecrets = await repo.getSecrets();
+    expect(savedSecrets.apiKeyPassword).toBe('secret-api-password');
+    expect(savedSecrets.apiOrigin).toBe('https://ocm.example.com');
+    expect(savedSecrets.proxyTarget).toBe('proxy.example.com:1080');
 
     const sessionCfg = { ...createDefaultConfig(), sessionOnlySecrets: true };
     await repo.saveConfig(sessionCfg);
@@ -165,7 +170,16 @@ describe('StorageRepository', () => {
     const updated = await repo.updateSecrets({ apiKeyPassword: 'rotated-password' });
     expect(updated.apiKeyPassword).toBe('rotated-password');
     expect(updated.proxyPassword).toBe('secret-proxy-password');
+    expect(updated.apiOrigin).toBe('https://ocm.example.com');
+    expect(updated.proxyTarget).toBe('proxy.example.com:1080');
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(false);
+
+    const rebound = await repo.updateSecrets({
+      apiOrigin: 'https://ocm-eu.example.com',
+      proxyTarget: '',
+    });
+    expect(rebound.apiOrigin).toBe('https://ocm-eu.example.com');
+    expect(rebound.proxyTarget).toBe('');
 
     // Toggle back to persistent local storage
     await repo.saveConfig({ ...sessionCfg, sessionOnlySecrets: false });
@@ -399,6 +413,7 @@ describe('chrome-adapters', () => {
 
   it('wraps Chrome extension APIs including notifications, runtime, tabs, proxy, alarms, action, offscreen, windows, permissions, and fetch', async () => {
     let permissionCb: ((level: string) => void) | undefined;
+    const proxySetSpy = vi.fn().mockResolvedValue(undefined);
     const mockLocal = {
       get: vi.fn().mockResolvedValue({ foo: 'bar' }),
       set: vi.fn().mockResolvedValue(undefined),
@@ -426,7 +441,7 @@ describe('chrome-adapters', () => {
             .fn()
             .mockResolvedValueOnce({ levelOfControl: 'controlled_by_this_extension', value: {} })
             .mockResolvedValueOnce({ levelOfControl: 'unknown_value', value: {} }),
-          set: vi.fn().mockResolvedValue(undefined),
+          set: proxySetSpy,
           clear: vi.fn().mockResolvedValue(undefined),
         },
       },
@@ -512,6 +527,26 @@ describe('chrome-adapters', () => {
     await adapters.proxy.setPacScript('function FindProxyForURL() { return "DIRECT"; }');
     await adapters.proxy.setPacUrl('https://pac.corp.internal/proxy.pac');
     await adapters.proxy.clear();
+    expect(proxySetSpy).toHaveBeenNthCalledWith(1, {
+      scope: 'regular',
+      value: {
+        mode: 'pac_script',
+        pacScript: {
+          data: 'function FindProxyForURL() { return "DIRECT"; }',
+          mandatory: false,
+        },
+      },
+    });
+    expect(proxySetSpy).toHaveBeenNthCalledWith(2, {
+      scope: 'regular',
+      value: {
+        mode: 'pac_script',
+        pacScript: {
+          url: 'https://pac.corp.internal/proxy.pac',
+          mandatory: false,
+        },
+      },
+    });
 
     await expect(
       adapters.notifications.create('n1', {

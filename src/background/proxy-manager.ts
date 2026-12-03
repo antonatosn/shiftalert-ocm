@@ -4,6 +4,11 @@ import {
   generateScopedPacScript,
   PacValidationError,
 } from '../shared/pac-generator.js';
+import {
+  HttpsPacUrlSchema,
+  normalizeProxyTarget,
+  toChromeOriginPattern,
+} from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
 import type {
   DiagnosticsResult,
@@ -64,23 +69,7 @@ export interface ProxyManager {
   testProxy(apiClient: OcmApiClient, options?: ProxyTestOptions): Promise<DiagnosticsResult>;
 }
 
-/**
- * Converts a URL into a Chrome MV3 host match pattern (`scheme://hostname/*`, without port).
- */
-export function toChromeOriginPattern(urlString: string): string | null {
-  try {
-    const parsed = new URL(urlString.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (parsed.hostname.length === 0) {
-      return null;
-    }
-    return `${parsed.protocol}//${parsed.hostname}/*`;
-  } catch {
-    return null;
-  }
-}
+export { toChromeOriginPattern };
 
 /**
  * Resolves the list of target hostnames that a scoped PAC script should route via proxy.
@@ -99,7 +88,9 @@ export function resolveScopedTargetHosts(config: ExtensionConfig): readonly stri
     try {
       const sampleWebUrl = config.incidentWebUrlTemplate.replace('{id}', 'test');
       const webHost = extractTargetHostFromUrl(sampleWebUrl);
-      if (!hosts.includes(webHost)) {
+      const isRelatedHost =
+        webHost === primary || webHost.endsWith(`.${primary}`) || primary.endsWith(`.${webHost}`);
+      if (isRelatedHost && !hosts.includes(webHost)) {
         hosts.push(webHost);
       }
     } catch {
@@ -243,7 +234,16 @@ export function createProxyManager(
     }
 
     if (proxyCfg.mode === 'pac_url') {
-      await adapters.proxy.setPacUrl(proxyCfg.pacUrl);
+      const pacParsed = HttpsPacUrlSchema.safeParse(proxyCfg.pacUrl);
+      if (!pacParsed.success) {
+        return {
+          applied: false,
+          conflict: false,
+          levelOfControl: beforeLevel,
+          message: pacParsed.error.issues[0]?.message ?? 'PAC URL must use https://.',
+        };
+      }
+      await adapters.proxy.setPacUrl(pacParsed.data);
       const afterLevel = await detectConflict();
       const conflict = afterLevel === 'controlled_by_other_extensions';
       return {
@@ -252,7 +252,7 @@ export function createProxyManager(
         levelOfControl: afterLevel,
         message: conflict
           ? 'Proxy conflict detected after applying PAC URL.'
-          : `PAC URL applied (${proxyCfg.pacUrl}).`,
+          : `PAC URL applied (${pacParsed.data}).`,
       };
     }
 
@@ -294,7 +294,7 @@ export function createProxyManager(
   const handleAuthRequired = async (
     details: AuthRequiredDetailsLike,
   ): Promise<chrome.webRequest.BlockingResponse> => {
-    if (!details.isProxy) {
+    if (!details.isProxy || details.challenger === undefined) {
       return {};
     }
 
@@ -307,17 +307,23 @@ export function createProxyManager(
     }
 
     const scopedCfg = currentConfig.proxyConfig;
-    if (details.challenger !== undefined) {
-      const challengerHost = details.challenger.host.trim().toLowerCase();
-      const configuredHost = scopedCfg.host.trim().toLowerCase();
-      if (challengerHost !== configuredHost || details.challenger.port !== scopedCfg.port) {
-        return {};
-      }
+    const challengerHost = details.challenger.host.trim().toLowerCase();
+    const configuredHost = scopedCfg.host.trim().toLowerCase();
+    if (challengerHost !== configuredHost || details.challenger.port !== scopedCfg.port) {
+      return {};
+    }
+
+    const challengerTarget = `${challengerHost}:${String(details.challenger.port)}`;
+    if (
+      currentSecrets.proxyTarget.trim().length > 0 &&
+      currentSecrets.proxyTarget.trim().toLowerCase() !== challengerTarget
+    ) {
+      return {};
     }
 
     const username = scopedCfg.username ?? '';
     const password = currentSecrets.proxyPassword;
-    if (username.length === 0 && password.length === 0) {
+    if (username.trim().length === 0 || password.length === 0) {
       return {};
     }
 
@@ -353,27 +359,44 @@ export function createProxyManager(
     options?: ProxyTestOptions,
   ): Promise<DiagnosticsResult> => {
     const startedAt = nowFn();
-    const baseConfig = await storage.getConfig();
-    const baseSecrets = await storage.getSecrets(baseConfig.sessionOnlySecrets);
+    const savedConfig = await storage.getConfig();
+    const savedSecrets = await storage.getSecrets(savedConfig.sessionOnlySecrets);
 
     const effectiveConfig: ExtensionConfig =
       options?.proxyConfigOverride !== undefined
-        ? { ...baseConfig, proxyConfig: options.proxyConfigOverride }
-        : baseConfig;
+        ? { ...savedConfig, proxyConfig: options.proxyConfigOverride }
+        : savedConfig;
+
+    const savedTarget = normalizeProxyTarget(savedConfig.proxyConfig);
+    const effectiveTarget = normalizeProxyTarget(effectiveConfig.proxyConfig);
+    const targetMismatch =
+      effectiveTarget !== savedTarget ||
+      (savedSecrets.proxyTarget.trim().length > 0 && savedSecrets.proxyTarget !== effectiveTarget);
+
     const effectiveSecrets: ExtensionSecrets =
       options?.proxyPasswordOverride !== undefined
-        ? { ...baseSecrets, proxyPassword: options.proxyPasswordOverride }
-        : baseSecrets;
+        ? {
+            ...savedSecrets,
+            proxyPassword: options.proxyPasswordOverride,
+            proxyTarget: options.proxyPasswordOverride.length > 0 ? (effectiveTarget ?? '') : '',
+          }
+        : targetMismatch
+          ? {
+              ...savedSecrets,
+              proxyPassword: '',
+              proxyTarget: '',
+            }
+          : savedSecrets;
 
     const proxyMode = effectiveConfig.proxyConfig.mode;
-    const hasOverride =
-      options?.proxyConfigOverride !== undefined || options?.proxyPasswordOverride !== undefined;
+    const hasConfigOverride = options?.proxyConfigOverride !== undefined;
+    const hasOverride = hasConfigOverride || options?.proxyPasswordOverride !== undefined;
+    const previousTestOverride = activeTestOverride;
 
     if (hasOverride) {
       activeTestOverride = { config: effectiveConfig, secrets: effectiveSecrets };
     }
 
-    let appliedTemporarily = false;
     try {
       const applyResult = await applyProxyConfig(effectiveConfig, {
         requestReversePermission: options?.requestReversePermission ?? false,
@@ -404,8 +427,6 @@ export function createProxyManager(
           proxyControlStatus: applyResult.levelOfControl,
         };
       }
-
-      appliedTemporarily = hasOverride && (proxyMode === 'scoped' || proxyMode === 'pac_url');
 
       const connResult = await apiClient.testConnection(effectiveConfig, effectiveSecrets, {
         signal: options?.signal,
@@ -474,10 +495,10 @@ export function createProxyManager(
         message: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      activeTestOverride = undefined;
-      if (appliedTemporarily) {
+      activeTestOverride = previousTestOverride;
+      if (hasConfigOverride) {
         try {
-          await applyProxyConfig(baseConfig);
+          await applyProxyConfig(savedConfig);
         } catch {
           // Best-effort restore of previous proxy configuration.
         }

@@ -24,10 +24,10 @@ All files below have been verified for exact Chrome Web Store dimensions and col
 
 ## 1. Package Tab
 
-- **Upload file:** `shiftalert-v1.0.1.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
+- **Upload file:** `shiftalert-v1.0.2.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
 - **Manifest Name:** `ShiftAlert for IBM On-Call Manager`
 - **Short Name:** `ShiftAlert`
-- **Version:** `1.0.1`
+- **Version:** `1.0.2`
 
 ### Rebuild & Repackage Command
 
@@ -41,7 +41,7 @@ pwsh -NoProfile -Command '
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $distRoot = (Resolve-Path "dist").Path
-$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.1.zip"
+$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.2.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
@@ -69,7 +69,7 @@ Use [`.github/workflows/publish-cws.yml`](./.github/workflows/publish-cws.yml) t
   - **Release tag:** Push a tag matching `manifest.json` (auto-uploads and submits for review):
 
     ```bash
-    git tag v1.0.1 && git push origin v1.0.1
+    git tag v1.0.2 && git push origin v1.0.2
     ```
 
 ---
@@ -236,10 +236,10 @@ ShiftAlert connects to a user's own IBM On-Call Manager API endpoint configured 
   - Or choose **Unlisted** if you prefer link-only distribution.
 - **Pricing:** `Free`
 - **Geographic Distribution:** `All regions`
-- **Version 1.0.1 Release Notes (optional):**
+- **Version 1.0.2 Release Notes (optional):**
 
 ```text
-ShiftAlert for IBM On-Call Manager (v1.0.1):
+ShiftAlert for IBM On-Call Manager (v1.0.2):
 - Manifest V3 durable polling (30s default, optional 5s fast poll) with ETag / 304 caching and health watchdog
 - Zero static host permissions: dynamic Grant Host Access for user-configured API origins plus linked Web UI URL templates
 - 7 distinct synthesized Web Audio sirens + chimes with per-sound Play/Stop previews, Critical Alert pop-up windows, and OS DND readiness checker
@@ -248,6 +248,7 @@ ShiftAlert for IBM On-Call Manager (v1.0.1):
 - Two-stage mix-and-match alert filter builder, IBM Groups/Users API directory sync, and Bulk Group Alias Import with comments
 - Corporate proxy support (System Default, Scoped PAC with 407 auth, PAC URL, Reverse Proxy)
 - 100% local-only storage, credential-free JSON config import/export, and zero external telemetry
+- Security hardening (v1.0.2): HTTPS-only API & PAC URL validation (loopback HTTP allowed for local dev), origin/proxy-bound credentials, redirect blocking, 5 MiB bounded responses, credential-safe default config import with network diff confirmation, prototype-safe alias/incident lookups with ErrorBoundary recovery, ReDoS regex guards, Markdown report escaping, and fail-open PAC routing (mandatory: false)
 ```
 
 ---
@@ -256,7 +257,7 @@ ShiftAlert for IBM On-Call Manager (v1.0.1):
 
 - [ ] Pay the one-time $5 Chrome Web Store developer registration fee (if new developer account).
 - [ ] Push `PRIVACY.md` to a public HTTPS URL and verify it loads without login.
-- [ ] Upload `shiftalert-v1.0.1.zip` under **Package**.
+- [ ] Upload `shiftalert-v1.0.2.zip` under **Package**.
 - [ ] Upload `store-assets/store-icon-128x128.png`, `store-assets/screenshot-1..5`, `store-assets/promo-small-440x280.png`, and `store-assets/promo-marquee-1400x560.png` under **Store listing**.
 - [ ] Paste the Description, Single Purpose, Permission Justifications, Data Disclosures, Privacy Policy URL, and Reviewer Testing Instructions.
 - [ ] Submit for review.

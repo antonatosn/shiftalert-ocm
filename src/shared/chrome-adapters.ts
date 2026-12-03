@@ -214,7 +214,7 @@ export function createChromeProxyAdapter(): ChromeProxyAdapter {
           mode: 'pac_script',
           pacScript: {
             data: pacScriptData,
-            mandatory: true,
+            mandatory: false,
           },
         },
       });
@@ -226,7 +226,7 @@ export function createChromeProxyAdapter(): ChromeProxyAdapter {
           mode: 'pac_script',
           pacScript: {
             url,
-            mandatory: true,
+            mandatory: false,
           },
         },
       });

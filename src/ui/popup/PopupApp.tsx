@@ -21,6 +21,7 @@ import {
   formatCompactAge,
   formatProxyModeTag,
   getChromeApi,
+  getOwnRecordValue,
   IncidentRow,
   openExtensionOptionsPage,
   openExternalUrl,
@@ -296,7 +297,7 @@ export function PopupApp({
       if (runtimeState === null) {
         return;
       }
-      const record = runtimeState.incidentsById[incidentId];
+      const record = getOwnRecordValue(runtimeState.incidentsById, incidentId);
       if (record === undefined) {
         return;
       }
@@ -326,7 +327,7 @@ export function PopupApp({
       setActionBusyId(null);
       if (response.ok && response.type === 'ACK_INCIDENT') {
         setRuntimeState(response.state);
-        const ackedRecord = response.state.incidentsById[incidentId];
+        const ackedRecord = getOwnRecordValue(response.state.incidentsById, incidentId);
         const label = ackedRecord?.incident.displayId ?? incidentId;
         setAnnouncement(`Acknowledged ${label}`);
         if (response.warning !== undefined) {
@@ -346,7 +347,7 @@ export function PopupApp({
       setActionBusyId(null);
       if (response.ok && response.type === 'RESOLVE_INCIDENT') {
         setRuntimeState(response.state);
-        const resolvedRecord = response.state.incidentsById[incidentId];
+        const resolvedRecord = getOwnRecordValue(response.state.incidentsById, incidentId);
         const label = resolvedRecord?.incident.displayId ?? incidentId;
         setAnnouncement(`Resolved ${label}`);
       } else if (!response.ok) {

@@ -11,6 +11,10 @@ import {
   evaluateRuleGroup,
   evaluateRules,
   evaluateSingleRule,
+  isSafeRegexPattern,
+  MAX_REGEX_CACHE_ENTRIES,
+  MAX_REGEX_INPUT_LENGTH,
+  MAX_REGEX_PATTERN_LENGTH,
   type AlertRule,
   type RuleEventLike,
   type RuleGroup,
@@ -549,5 +553,122 @@ describe('evaluateRuleGroup & evaluateRules', () => {
         targetHosts: ['ocm.example.com'],
       }).proxyDirective,
     ).toBe('SOCKS5 127.0.0.1:1080');
+  });
+
+  it('safely handles prototype-property team names and severity strings without crashing (M3)', () => {
+    for (const protoTeam of ['constructor', 'toString', 'valueOf', '__proto__', 'prototype']) {
+      const inc: RuleIncidentLike = {
+        ...BASE_INCIDENT,
+        team: protoTeam,
+      };
+      expect(() =>
+        evaluateCondition(
+          inc,
+          { field: 'team', operator: 'is', value: 'Payments SRE' },
+          { teamAliases: TEAM_ALIASES },
+        ),
+      ).not.toThrow();
+      expect(
+        evaluateCondition(
+          inc,
+          { field: 'team', operator: 'is', value: protoTeam },
+          { teamAliases: TEAM_ALIASES },
+        ),
+      ).toBe(true);
+    }
+
+    expect(() =>
+      evaluateCondition(
+        BASE_INCIDENT,
+        { field: 'severity', operator: '>=', value: 'constructor' },
+        { events: BASE_EVENTS },
+      ),
+    ).not.toThrow();
+    expect(
+      evaluateCondition(
+        BASE_INCIDENT,
+        { field: 'severity', operator: '>=', value: 'toString' },
+        { events: BASE_EVENTS },
+      ),
+    ).toBe(false);
+  });
+
+  it('guards against ReDoS patterns, bounds input length, and caches compiled regexes (L2)', () => {
+    expect(MAX_REGEX_PATTERN_LENGTH).toBe(200);
+    expect(MAX_REGEX_INPUT_LENGTH).toBe(2000);
+    expect(MAX_REGEX_CACHE_ENTRIES).toBe(256);
+
+    // Unsafe patterns must be rejected.
+    expect(isSafeRegexPattern('')).toBe(false);
+    expect(isSafeRegexPattern('a'.repeat(MAX_REGEX_PATTERN_LENGTH + 1))).toBe(false);
+    expect(isSafeRegexPattern('(a+)+$')).toBe(false);
+    expect(isSafeRegexPattern('(\\w+)+')).toBe(false);
+    expect(isSafeRegexPattern('(a*)*')).toBe(false);
+    expect(isSafeRegexPattern('(a|aa)+')).toBe(false);
+    expect(isSafeRegexPattern('([a-z]+){2,}')).toBe(false);
+    expect(isSafeRegexPattern('((a+)b)*')).toBe(false);
+    expect(isSafeRegexPattern('.*.*')).toBe(false);
+    expect(isSafeRegexPattern('.+.+')).toBe(false);
+    expect(isSafeRegexPattern('.*.{2,}')).toBe(false);
+    expect(isSafeRegexPattern('a++')).toBe(false);
+    expect(isSafeRegexPattern('a{1,2}+')).toBe(false);
+    expect(isSafeRegexPattern('(foo)\\1')).toBe(false);
+    expect(isSafeRegexPattern('\\k<name>')).toBe(false);
+    expect(isSafeRegexPattern('abc\\')).toBe(false);
+
+    // Safe SRE patterns must pass.
+    expect(isSafeRegexPattern('^prod-(checkout|billing)-[0-9]+$')).toBe(true);
+    expect(isSafeRegexPattern('eu-(west|central)-1')).toBe(true);
+    expect(isSafeRegexPattern('[a-z(]+')).toBe(true);
+    expect(isSafeRegexPattern('\\(a+\\)+')).toBe(true);
+    expect(isSafeRegexPattern('a+?')).toBe(true);
+    expect(isSafeRegexPattern('a{1,3}?')).toBe(true);
+    expect(isSafeRegexPattern('error.*timeout')).toBe(true);
+    expect(isSafeRegexPattern('a'.repeat(MAX_REGEX_PATTERN_LENGTH))).toBe(true);
+
+    // Safe regex evaluation works cleanly.
+    expect(
+      evaluateCondition(
+        { ...BASE_INCIDENT, summary: 'prod-checkout-42' },
+        { field: 'summary', operator: 'regex', value: '^prod-(checkout|billing)-[0-9]+$' },
+      ),
+    ).toBe(true);
+
+    // Pathological ReDoS patterns evaluate to false safely without hanging.
+    const adversarial: RuleIncidentLike = {
+      ...BASE_INCIDENT,
+      summary: `${'a'.repeat(80)}!`,
+    };
+    for (const evil of ['(a+)+$', '(\\w+)+', '(a|aa)+', 'a'.repeat(201)]) {
+      expect(
+        evaluateCondition(adversarial, { field: 'summary', operator: 'regex', value: evil }),
+      ).toBe(false);
+    }
+
+    // Input length is bounded to MAX_REGEX_INPUT_LENGTH.
+    const longIncident: RuleIncidentLike = {
+      ...BASE_INCIDENT,
+      summary: `${'x'.repeat(MAX_REGEX_INPUT_LENGTH)}NEEDLE`,
+    };
+    expect(
+      evaluateCondition(longIncident, { field: 'summary', operator: 'regex', value: 'NEEDLE' }),
+    ).toBe(false);
+
+    // Bounded regex cache handles > MAX_REGEX_CACHE_ENTRIES distinct patterns cleanly.
+    for (let i = 0; i < MAX_REGEX_CACHE_ENTRIES + 10; i += 1) {
+      expect(
+        evaluateCondition(
+          { ...BASE_INCIDENT, summary: `token-${String(i)}` },
+          { field: 'summary', operator: 'regex', value: `^token-${String(i)}$` },
+        ),
+      ).toBe(true);
+    }
+    // Cached pattern hit after eviction cycles still evaluates cleanly.
+    expect(
+      evaluateCondition(
+        { ...BASE_INCIDENT, summary: 'token-0' },
+        { field: 'summary', operator: 'regex', value: '^token-0$' },
+      ),
+    ).toBe(true);
   });
 });

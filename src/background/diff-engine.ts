@@ -136,17 +136,33 @@ function getHigherPriority(a: Priority | null, b: Priority): Priority {
   return b < a ? b : a;
 }
 
+const DANGEROUS_RECORD_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+function isSafeRecordKey(key: string): boolean {
+  return key.length > 0 && !DANGEROUS_RECORD_KEYS.has(key);
+}
+
+function getOwnRecordValue<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined {
+  if (record === undefined || !isSafeRecordKey(key) || !Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  return record[key];
+}
+
 function pruneResolvedRecords(
-  records: Record<string, LocalIncidentRecord>,
+  recordsMap: ReadonlyMap<string, LocalIncidentRecord>,
 ): Record<string, LocalIncidentRecord> {
   const resolvedEntries: [string, LocalIncidentRecord][] = [];
-  for (const [id, rec] of Object.entries(records)) {
-    if (rec.triageBucket === 'resolved') {
+  for (const [id, rec] of recordsMap.entries()) {
+    if (isSafeRecordKey(id) && rec.triageBucket === 'resolved') {
       resolvedEntries.push([id, rec]);
     }
   }
   if (resolvedEntries.length <= MAX_RESOLVED_RECORDS) {
-    return records;
+    return Object.fromEntries([...recordsMap.entries()].filter(([id]) => isSafeRecordKey(id)));
   }
 
   resolvedEntries.sort(([, a], [, b]) => {
@@ -156,13 +172,9 @@ function pruneResolvedRecords(
   });
 
   const toDrop = new Set<string>(resolvedEntries.slice(MAX_RESOLVED_RECORDS).map(([id]) => id));
-  const pruned: Record<string, LocalIncidentRecord> = {};
-  for (const [id, rec] of Object.entries(records)) {
-    if (!toDrop.has(id)) {
-      pruned[id] = rec;
-    }
-  }
-  return pruned;
+  return Object.fromEntries(
+    [...recordsMap.entries()].filter(([id]) => isSafeRecordKey(id) && !toDrop.has(id)),
+  );
 }
 
 /**
@@ -177,7 +189,22 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
     (rule) => rule.enabled && rule.action.type === 'alert',
   );
 
-  const nextIncidentsById: Record<string, LocalIncidentRecord> = {};
+  const previousMap = new Map<string, LocalIncidentRecord>();
+  for (const [id, rec] of Object.entries(input.previousIncidentsById)) {
+    if (isSafeRecordKey(id)) {
+      previousMap.set(id, rec);
+    }
+  }
+  const eventsMap = new Map<string, readonly Event[]>();
+  if (input.eventsByIncidentId !== undefined) {
+    for (const [id, evs] of Object.entries(input.eventsByIncidentId)) {
+      if (isSafeRecordKey(id)) {
+        eventsMap.set(id, evs);
+      }
+    }
+  }
+
+  const nextMap = new Map<string, LocalIncidentRecord>();
   const alertEvents: DiffAlertEvent[] = [];
   const autoClearedIds: string[] = [];
   const suppressedIncidentIds: string[] = [];
@@ -186,9 +213,13 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
   const seenIds = new Set<string>();
 
   for (const incoming of input.incomingIncidents) {
+    if (!isSafeRecordKey(incoming.id)) {
+      continue;
+    }
     seenIds.add(incoming.id);
-    const previous = input.previousIncidentsById[incoming.id];
-    const events = input.eventsByIncidentId?.[incoming.id] ?? previous?.cachedEvents;
+    const previous = previousMap.get(incoming.id);
+    const incomingEvents = eventsMap.get(incoming.id);
+    const events = incomingEvents ?? previous?.cachedEvents;
 
     const ruleEval = evaluateRules(incoming, input.config.alertRules, {
       events,
@@ -210,8 +241,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         ? { cachedEventsLastChanged: previous.cachedEventsLastChanged }
         : {}),
       ...(events !== undefined ? { cachedEvents: events } : {}),
-      ...(input.eventsByIncidentId?.[incoming.id] !== undefined &&
-      incoming.lastChanged !== undefined
+      ...(incomingEvents !== undefined && incoming.lastChanged !== undefined
         ? { cachedEventsLastChanged: incoming.lastChanged }
         : {}),
       ...(previous?.cachedTimeline !== undefined
@@ -231,7 +261,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
       if (previous?.triageBucket === 'triggered') {
         autoClearedIds.push(incoming.id);
       }
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'resolved',
@@ -240,7 +270,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         lastAlertedAt: previous?.lastAlertedAt ?? null,
         ...(previous?.lastRenagAt !== undefined ? { lastRenagAt: previous.lastRenagAt } : {}),
-      };
+      });
       continue;
     }
 
@@ -251,7 +281,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
       }
       const ackActor =
         previous?.localAckedBy ?? (incoming.owner !== '-' ? incoming.owner : 'IBM OCM');
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'acknowledged',
@@ -260,7 +290,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         lastAlertedAt: previous?.lastAlertedAt ?? null,
         ...(previous?.lastRenagAt !== undefined ? { lastRenagAt: previous.lastRenagAt } : {}),
-      };
+      });
       continue;
     }
 
@@ -273,7 +303,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         previous !== undefined &&
         (previous.notes.length > 0 || previous.triageBucket === 'acknowledged')
       ) {
-        nextIncidentsById[incoming.id] = {
+        nextMap.set(incoming.id, {
           ...basePreserved,
           incident: incoming,
           triageBucket: 'acknowledged',
@@ -282,7 +312,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
           snoozedUntil: null,
           lastAlertedAt: previous.lastAlertedAt,
           ...(previous.lastRenagAt !== undefined ? { lastRenagAt: previous.lastRenagAt } : {}),
-        };
+        });
       }
       continue;
     }
@@ -297,7 +327,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         matchedRuleName: ruleEval.ruleName,
         matchedAction,
       });
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'triggered',
@@ -305,7 +335,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         firstSeenAt: nowIso,
         lastAlertedAt: nowIso,
-      };
+      });
       activeAlarmIncidentIds.push(incoming.id);
       highestActivePriority = getHigherPriority(highestActivePriority, incoming.priority);
       continue;
@@ -323,7 +353,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         matchedRuleName: ruleEval.ruleName,
         matchedAction,
       });
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'triggered',
@@ -331,7 +361,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         lastAlertedAt: nowIso,
         lastRenagAt: null,
-      };
+      });
       activeAlarmIncidentIds.push(incoming.id);
       highestActivePriority = getHigherPriority(highestActivePriority, incoming.priority);
       continue;
@@ -348,7 +378,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         matchedRuleName: ruleEval.ruleName,
         matchedAction,
       });
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'triggered',
@@ -356,7 +386,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         lastAlertedAt: nowIso,
         lastRenagAt: null,
-      };
+      });
       activeAlarmIncidentIds.push(incoming.id);
       highestActivePriority = getHigherPriority(highestActivePriority, incoming.priority);
       continue;
@@ -373,7 +403,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         matchedRuleName: ruleEval.ruleName,
         matchedAction,
       });
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'triggered',
@@ -381,7 +411,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: null,
         lastAlertedAt: nowIso,
         lastRenagAt: null,
-      };
+      });
       activeAlarmIncidentIds.push(incoming.id);
       highestActivePriority = getHigherPriority(highestActivePriority, incoming.priority);
       continue;
@@ -389,7 +419,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
 
     // Preserve local acknowledgement cleanly when IBM state hasn't moved away from active
     if (previous.triageBucket === 'acknowledged') {
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'acknowledged',
@@ -398,7 +428,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: previous.snoozedUntil,
         lastAlertedAt: previous.lastAlertedAt,
         ...(previous.lastRenagAt !== undefined ? { lastRenagAt: previous.lastRenagAt } : {}),
-      };
+      });
       continue;
     }
 
@@ -406,7 +436,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
     const hadSnooze = previous.snoozedUntil !== null;
     const stillSnoozed = isSnoozedAt(previous, nowMs);
     if (stillSnoozed) {
-      nextIncidentsById[incoming.id] = {
+      nextMap.set(incoming.id, {
         ...basePreserved,
         incident: incoming,
         triageBucket: 'triggered',
@@ -414,7 +444,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         snoozedUntil: previous.snoozedUntil,
         lastAlertedAt: previous.lastAlertedAt,
         ...(previous.lastRenagAt !== undefined ? { lastRenagAt: previous.lastRenagAt } : {}),
-      };
+      });
       continue;
     }
 
@@ -444,7 +474,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
       });
     }
 
-    nextIncidentsById[incoming.id] = {
+    nextMap.set(incoming.id, {
       ...basePreserved,
       incident: incoming,
       triageBucket: 'triggered',
@@ -452,19 +482,19 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
       snoozedUntil: null,
       lastAlertedAt: previous.lastAlertedAt ?? nowIso,
       ...(nextLastRenagAt !== undefined ? { lastRenagAt: nextLastRenagAt } : {}),
-    };
+    });
     activeAlarmIncidentIds.push(incoming.id);
     highestActivePriority = getHigherPriority(highestActivePriority, incoming.priority);
   }
 
   // Handle previously tracked records missing from incoming poll results
-  for (const [id, previous] of Object.entries(input.previousIncidentsById)) {
+  for (const [id, previous] of previousMap.entries()) {
     if (seenIds.has(id)) {
       continue;
     }
 
     if (id.startsWith(SIMULATED_INCIDENT_PREFIX)) {
-      nextIncidentsById[id] = previous;
+      nextMap.set(id, previous);
       if (
         previous.triageBucket === 'triggered' &&
         !isSnoozedAt(previous, nowMs) &&
@@ -484,18 +514,18 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
         autoClearedIds.push(id);
       }
       if (previous.triageBucket !== 'resolved') {
-        nextIncidentsById[id] = {
+        nextMap.set(id, {
           ...previous,
           triageBucket: 'resolved',
           snoozedUntil: null,
-        };
+        });
       } else {
-        nextIncidentsById[id] = previous;
+        nextMap.set(id, previous);
       }
       continue;
     }
 
-    nextIncidentsById[id] = previous;
+    nextMap.set(id, previous);
     if (
       previous.triageBucket === 'triggered' &&
       !isSnoozedAt(previous, nowMs) &&
@@ -507,7 +537,7 @@ export function evaluateIncidentDiff(input: EvaluateDiffInput): EvaluateDiffResu
   }
 
   return {
-    nextIncidentsById: pruneResolvedRecords(nextIncidentsById),
+    nextIncidentsById: pruneResolvedRecords(nextMap),
     alertEvents,
     autoClearedIds,
     suppressedIncidentIds,
@@ -523,7 +553,10 @@ export function countUnacknowledgedIncidents(
   incidentsById: Readonly<Record<string, LocalIncidentRecord>>,
 ): number {
   let count = 0;
-  for (const record of Object.values(incidentsById)) {
+  for (const [id, record] of Object.entries(incidentsById)) {
+    if (!isSafeRecordKey(id)) {
+      continue;
+    }
     if (record.triageBucket === 'triggered' && record.matchedAction?.type !== 'suppress') {
       count += 1;
     }
@@ -571,14 +604,14 @@ export function areIncidentsMapsEqual(
   a: Readonly<Record<string, LocalIncidentRecord>>,
   b: Readonly<Record<string, LocalIncidentRecord>>,
 ): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
+  const keysA = Object.keys(a).filter(isSafeRecordKey);
+  const keysB = Object.keys(b).filter(isSafeRecordKey);
   if (keysA.length !== keysB.length) {
     return false;
   }
   for (const key of keysA) {
-    const valA = a[key];
-    const valB = b[key];
+    const valA = getOwnRecordValue(a, key);
+    const valB = getOwnRecordValue(b, key);
     if (valA === undefined || valB === undefined || !deepEqualUnknown(valA, valB)) {
       return false;
     }

@@ -13,10 +13,14 @@ import {
   IncidentIdSchema,
   IncidentSchema,
   IncidentUpdatePayloadSchema,
+  isAllowedApiUrl,
+  isLoopbackHostname,
+  normalizeApiOrigin,
   OcmGroupSchema,
   parseIncidentV1Response,
   parseIncidentV2Response,
   TimelineResponseSchema,
+  toChromeOriginPattern,
   UsersListResponseSchema,
 } from '../shared/schemas.js';
 import type {
@@ -38,6 +42,7 @@ import type {
 
 export const MAX_V2_PAGES = 10;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 export const V1_INCIDENT_CEILING = 500;
 export const MISSING_API_BASE_URL_MESSAGE =
   'API Base URL is not configured. Set your API Base URL in Options -> Connection & Shift.';
@@ -83,7 +88,10 @@ export class OcmApiError extends Error {
 export interface ApiClientOptions {
   readonly timeoutMs?: number | undefined;
   readonly now?: (() => number) | undefined;
+  readonly hasHostPermission?: ((originPattern: string) => Promise<boolean>) | undefined;
 }
+
+export type OcmApiClientOptions = ApiClientOptions;
 
 export interface QueryValidators {
   readonly etag?: string | undefined;
@@ -503,6 +511,18 @@ export function classifyFetchException(
     });
   }
 
+  if (combined.includes('redirect')) {
+    return new OcmApiError({
+      message:
+        'Request blocked: server attempted an HTTP redirect (credentials are never forwarded across redirects).',
+      category: 'network',
+      httpStatus: null,
+      endpoint,
+      isTimeout: timedOut,
+      cause: err,
+    });
+  }
+
   if (
     combined.includes('proxy') ||
     combined.includes('socks') ||
@@ -605,6 +625,37 @@ export function createOcmApiClient(
 ): OcmApiClient {
   const timeoutMs = clientOptions?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const nowFn = clientOptions?.now ?? ((): number => Date.now());
+  const hasHostPermission = clientOptions?.hasHostPermission;
+
+  const readBoundedResponseText = async (response: Response, endpoint: string): Promise<string> => {
+    const rawContentLength = response.headers.get('content-length');
+    if (rawContentLength !== null) {
+      const trimmedLen = rawContentLength.trim();
+      if (/^\d+$/.test(trimmedLen)) {
+        const declaredBytes = Number(trimmedLen);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_RESPONSE_BYTES) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new OcmApiError({
+            message: `Response from ${endpoint} exceeded maximum size limit of ${String(MAX_RESPONSE_BYTES)} bytes.`,
+            category: 'schema',
+            httpStatus: response.status,
+            endpoint,
+          });
+        }
+      }
+    }
+    const bodyText = await response.text();
+    const actualBytes = new TextEncoder().encode(bodyText).byteLength;
+    if (actualBytes > MAX_RESPONSE_BYTES) {
+      throw new OcmApiError({
+        message: `Response from ${endpoint} exceeded maximum size limit of ${String(MAX_RESPONSE_BYTES)} bytes.`,
+        category: 'schema',
+        httpStatus: response.status,
+        endpoint,
+      });
+    }
+    return bodyText;
+  };
 
   interface HttpGetOutcome {
     readonly notModified: boolean;
@@ -656,10 +707,23 @@ export function createOcmApiClient(
         endpoint: endpointPath,
       });
     }
+    let parsedBaseUrl: URL;
     let requestUrl: URL;
     try {
+      parsedBaseUrl = new URL(baseUrl);
+      if (!isAllowedApiUrl(baseUrl)) {
+        throw new OcmApiError({
+          message: `Disallowed API base URL "${baseUrl}". API URLs must use https:// (or http://localhost / http://127.0.0.1 for local testing).`,
+          category: 'network',
+          httpStatus: null,
+          endpoint: endpointPath,
+        });
+      }
       requestUrl = new URL(`${baseUrl}${endpointPath}`);
     } catch (err: unknown) {
+      if (err instanceof OcmApiError) {
+        throw err;
+      }
       throw new OcmApiError({
         message: `Invalid API base URL "${baseUrl}"`,
         category: 'network',
@@ -667,6 +731,44 @@ export function createOcmApiClient(
         endpoint: endpointPath,
         cause: err,
       });
+    }
+
+    const targetOrigin = normalizeApiOrigin(baseUrl);
+    const hasStoredCredentials =
+      secrets.apiKeyPassword.length > 0 || Object.keys(secrets.reverseProxyHeaders).length > 0;
+    if (
+      secrets.apiOrigin.trim().length > 0 &&
+      secrets.apiOrigin !== targetOrigin &&
+      hasStoredCredentials
+    ) {
+      throw new OcmApiError({
+        message:
+          'Stored credentials are bound to a different API origin. Re-enter your API key in Options -> Connection & Shift.',
+        category: 'auth',
+        httpStatus: null,
+        endpoint: endpointPath,
+      });
+    }
+
+    const sendsCredentials =
+      config.apiKeyName.trim().length > 0 ||
+      secrets.apiKeyPassword.length > 0 ||
+      (config.proxyConfig.mode === 'reverse' &&
+        Object.keys(secrets.reverseProxyHeaders).length > 0);
+    if (
+      hasHostPermission !== undefined &&
+      !isLoopbackHostname(parsedBaseUrl.hostname) &&
+      sendsCredentials
+    ) {
+      const pattern = toChromeOriginPattern(baseUrl);
+      if (pattern === null || !(await hasHostPermission(pattern))) {
+        throw new OcmApiError({
+          message: `Host permission is not granted for ${pattern ?? baseUrl}. Click Grant Host Access in Options -> Connection & Shift before sending credentials.`,
+          category: 'auth',
+          httpStatus: null,
+          endpoint: endpointPath,
+        });
+      }
     }
 
     if (queryParams !== undefined) {
@@ -711,6 +813,7 @@ export function createOcmApiClient(
         method,
         headers,
         credentials: 'omit',
+        redirect: 'error',
         ...(body !== undefined ? { body } : {}),
         signal: controller.signal,
       });
@@ -782,7 +885,7 @@ export function createOcmApiClient(
       };
     }
 
-    const bodyText = await response.text();
+    const bodyText = await readBoundedResponseText(response, endpointPath);
     if (!response.ok) {
       throw classifyHttpError(response.status, bodyText, endpointPath, extraSecrets);
     }
@@ -837,7 +940,7 @@ export function createOcmApiClient(
       return null;
     }
 
-    const bodyText = await response.text();
+    const bodyText = await readBoundedResponseText(response, endpointPath);
     if (!response.ok) {
       const apiErr = classifyHttpError(response.status, bodyText, endpointPath, extraSecrets);
       if (response.status === 409 && !/bad state transition/i.test(apiErr.message)) {

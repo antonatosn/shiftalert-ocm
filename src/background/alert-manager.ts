@@ -233,7 +233,11 @@ function formatNotificationContextMessage(
   reason: AlertTriggerReason,
   teamAliases: Readonly<Record<string, string>>,
 ): string {
-  const teamLabel = teamAliases[incident.team] ?? incident.team;
+  const rawAlias = Object.hasOwn(teamAliases, incident.team)
+    ? teamAliases[incident.team]
+    : undefined;
+  const teamLabel =
+    typeof rawAlias === 'string' && rawAlias.trim().length > 0 ? rawAlias : incident.team;
   const serviceLabel = incident.eventSources[0] ?? incident.resource?.name ?? 'service';
   const ownerLabel = incident.owner === '-' ? 'Unassigned' : `@${incident.owner}`;
   return `${formatTriggerPrefix(reason)} · ${serviceLabel} · ${teamLabel} · ${ownerLabel}`;

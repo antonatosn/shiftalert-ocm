@@ -16,6 +16,7 @@ import type {
   LocalIncidentRecord,
   OsPlatform,
 } from '../../src/shared/types.js';
+import { ErrorBoundary } from '../../src/ui/components/ErrorBoundary.js';
 import { HighlightText } from '../../src/ui/components/HighlightText.js';
 import {
   buildIncidentWebUrl,
@@ -25,6 +26,7 @@ import {
   formatDurationSeconds,
   formatEscalationLabel,
   formatProxyModeTag,
+  getOwnRecordValue,
   openExternalUrl,
   resolveTeamDisplay,
   sanitizeExternalUrl,
@@ -963,5 +965,121 @@ describe('PopupApp & shared triage components', () => {
 
     await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
     expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
+  });
+
+  it('handles prototype-property team names safely without crashing PopupApp', async () => {
+    const baseAliases = { 'team-pay-uuid': 'Payments SRE' };
+    expect(resolveTeamDisplay('constructor', baseAliases)).toBe('constructor');
+    expect(resolveTeamDisplay('toString', baseAliases)).toBe('toString');
+    expect(resolveTeamDisplay('valueOf', baseAliases)).toBe('valueOf');
+    expect(resolveTeamDisplay('__proto__', baseAliases)).toBe('__proto__');
+    expect(resolveTeamDisplay('prototype', baseAliases)).toBe('prototype');
+    expect(getOwnRecordValue(baseAliases, 'toString')).toBeUndefined();
+    expect(getOwnRecordValue(baseAliases, 'team-pay-uuid')).toBe('Payments SRE');
+
+    const now = Date.now();
+    const state = createRuntimeState({
+      incidentsById: {
+        'inc-ctor': {
+          incident: {
+            id: 'inc-ctor',
+            displayId: 'INC-96001',
+            summary: 'Service using constructor team key',
+            priority: 1,
+            state: 'assignedToTeam',
+            owner: '-',
+            team: 'constructor',
+            createdTime: new Date(now - 30_000).toISOString(),
+            eventSources: ['Prometheus'],
+            resource: { name: 'proto-svc' },
+          },
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 30_000).toISOString(),
+          lastAlertedAt: null,
+          notes: [],
+        },
+        'inc-tostr': {
+          incident: {
+            id: 'inc-tostr',
+            displayId: 'INC-96002',
+            summary: 'Service using toString team key',
+            priority: 2,
+            state: 'inProgress',
+            owner: 'john.doe',
+            team: 'toString',
+            createdTime: new Date(now - 60_000).toISOString(),
+            eventSources: ['Prometheus'],
+            resource: { name: 'string-svc' },
+          },
+          triageBucket: 'acknowledged',
+          localAckedAt: new Date(now - 30_000).toISOString(),
+          localAckedBy: 'john.doe',
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 60_000).toISOString(),
+          lastAlertedAt: null,
+          notes: [],
+        },
+      },
+    });
+
+    const { container } = render(<PopupApp initialState={state} requestHandler={vi.fn()} />);
+
+    expect(screen.getByText('INC-96001')).toBeInTheDocument();
+    expect(screen.getByText(/· constructor$/)).toBeInTheDocument();
+    expect(screen.getByText('INC-96002')).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('renders ErrorBoundary fallback with Try Again and Reload View recovery and 0 axe violations', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let shouldThrow = true;
+    function Bomb(): never {
+      if (shouldThrow) {
+        throw new Error('Synthetic render failure');
+      }
+      throw new Error('Unexpected throw after reset');
+    }
+    function ToggleChild() {
+      if (shouldThrow) {
+        return <Bomb />;
+      }
+      return <div data-testid="recovered-child">Recovered Popup</div>;
+    }
+
+    const { container } = render(
+      <ErrorBoundary surfaceName="Popup Triage">
+        <ToggleChild />
+      </ErrorBoundary>,
+    );
+
+    const fallback = screen.getByTestId('app-error-boundary');
+    expect(fallback).toHaveAttribute('role', 'alert');
+    expect(fallback).toHaveTextContent('Popup Triage encountered a render error');
+    expect(fallback).toHaveTextContent('Synthetic render failure');
+    expect(await axe(container)).toHaveNoViolations();
+
+    const origLocDescriptor = Object.getOwnPropertyDescriptor(window, 'location');
+    const reloadSpy = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { reload: reloadSpy },
+    });
+    try {
+      await user.click(screen.getByRole('button', { name: 'Reload View' }));
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origLocDescriptor !== undefined) {
+        Object.defineProperty(window, 'location', origLocDescriptor);
+      }
+    }
+
+    shouldThrow = false;
+    await user.click(screen.getByRole('button', { name: 'Try Again' }));
+    expect(screen.queryByTestId('app-error-boundary')).not.toBeInTheDocument();
+    expect(screen.getByTestId('recovered-child')).toHaveTextContent('Recovered Popup');
   });
 });

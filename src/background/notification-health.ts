@@ -1,5 +1,6 @@
 import type { ChromeAdapters } from '../shared/chrome-adapters.js';
 import { CHROME_NOTIFICATIONS_SETTINGS_URL, normalizeOsPlatform } from '../shared/os-guides.js';
+import { toChromeOriginPattern } from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
 import type {
   DesktopDeliveryStatus,
@@ -8,7 +9,6 @@ import type {
   OsPlatform,
 } from '../shared/types.js';
 import { resolveEffectiveApiBaseUrl } from './api-client.js';
-import { toChromeOriginPattern } from './proxy-manager.js';
 
 export const DELIVERY_TEST_NOTIFICATION_PREFIX = 'ocm-delivery-test-';
 
