@@ -113,7 +113,7 @@ jobs:
           ls -lh "${ZIP_PATH}"
 
       - name: Upload packaged zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: shiftalert-v${{ steps.meta.outputs.version }}
           path: ${{ steps.meta.outputs.zip_path }}
