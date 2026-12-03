@@ -8,6 +8,7 @@ import {
   type SyntheticEvent,
 } from 'react';
 import { searchIncidents } from '../../shared/fuzzy-search.js';
+import { buildEffectiveTeamAliases } from '../../shared/schemas.js';
 import type {
   Event,
   ExtensionRequest,
@@ -28,7 +29,7 @@ import {
   toSearchableIncidents,
   type SearchableIncidentRecord,
 } from '../components/IncidentRow.js';
-import { NotificationBanner } from '../components/NotificationBanner.js';
+import { AckFeedbackBanner, NotificationBanner } from '../components/NotificationBanner.js';
 import {
   applyThemePreference,
   sendExtensionRequest,
@@ -199,15 +200,22 @@ function formatUtcShort(isoString: string | undefined): string {
   return new Date(ms).toISOString().slice(11, 19);
 }
 
-function formatTimelineEntryText(entry: TimelineEntry): string {
+function formatTimelineEntryText(
+  entry: TimelineEntry,
+  teamAliases: Readonly<Record<string, string>>,
+): string {
   switch (entry.type) {
     case 'comment': {
       const author = entry.commentBy !== undefined ? `@${entry.commentBy}: ` : '';
       return `${author}${entry.comment ?? entry.description ?? 'Comment added'}`;
     }
     case 'ownerchange': {
+      const resolvedTeam =
+        entry.team !== undefined && entry.team.length > 0
+          ? (teamAliases[entry.team] ?? entry.team)
+          : undefined;
       const targetParts = [
-        entry.team,
+        resolvedTeam,
         entry.owner !== undefined ? `@${entry.owner}` : undefined,
       ].filter((part): part is string => part !== undefined && part.length > 0 && part !== '-');
       const target = targetParts.length > 0 ? targetParts.join(' / ') : 'queue';
@@ -230,6 +238,7 @@ function buildMarkdownReport(
   item: SearchableIncidentRecord,
   events: readonly Event[],
   timeline: readonly TimelineEntry[],
+  teamAliases: Readonly<Record<string, string>>,
 ): string {
   const lines: string[] = [
     `## ${item.displayLabel} (P${String(item.priority)}) — ${item.service}`,
@@ -253,7 +262,7 @@ function buildMarkdownReport(
     lines.push('', '### Escalation Timeline');
     for (const entry of timeline) {
       const ts = formatUtcShort(entry.timestamp ?? entry.createdTime);
-      lines.push(`- \`${ts}\` ${formatTimelineEntryText(entry)}`);
+      lines.push(`- \`${ts}\` ${formatTimelineEntryText(entry, teamAliases)}`);
     }
   }
 
@@ -298,6 +307,8 @@ export function SidePanelApp({
     }
   }
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailsById, setDetailsById] = useState<Record<string, IncidentDetailsCacheEntry>>({});
@@ -485,31 +496,41 @@ export function SidePanelApp({
     }
   }, [queryCurrentActiveTab]);
 
+  const effectiveTeamAliases = useMemo(
+    () =>
+      runtimeState === null
+        ? {}
+        : buildEffectiveTeamAliases(
+            runtimeState.cachedGroups.groups,
+            runtimeState.config.teamAliases,
+          ),
+    [runtimeState],
+  );
+
   const openItems = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
-    return toSearchableIncidents(
-      runtimeState.incidentsById,
-      runtimeState.config.teamAliases,
-    ).filter((item) => item.record.triageBucket !== 'resolved');
-  }, [runtimeState]);
+    return toSearchableIncidents(runtimeState.incidentsById, effectiveTeamAliases).filter(
+      (item) => item.record.triageBucket !== 'resolved',
+    );
+  }, [runtimeState, effectiveTeamAliases]);
 
   const allItems = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
-    return toSearchableIncidents(runtimeState.incidentsById, runtimeState.config.teamAliases);
-  }, [runtimeState]);
+    return toSearchableIncidents(runtimeState.incidentsById, effectiveTeamAliases);
+  }, [runtimeState, effectiveTeamAliases]);
 
   const searchHits = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
     return searchIncidents(openItems, searchQuery, {
-      teamAliases: runtimeState.config.teamAliases,
+      teamAliases: effectiveTeamAliases,
     });
-  }, [openItems, searchQuery, runtimeState]);
+  }, [openItems, searchQuery, runtimeState, effectiveTeamAliases]);
 
   const selectedItem = useMemo(() => {
     if (selectedId !== null) {
@@ -613,9 +634,16 @@ export function SidePanelApp({
   );
 
   const handleAck = async (incidentId: string): Promise<void> => {
+    setAckError(null);
+    setAckWarning(null);
     const response = await sendReq({ type: 'ACK_INCIDENT', incidentId });
     if (response.ok && response.type === 'ACK_INCIDENT') {
       setRuntimeState(response.state);
+      if (response.warning !== undefined) {
+        setAckWarning(response.warning);
+      }
+    } else if (!response.ok) {
+      setAckError(response.error);
     }
   };
 
@@ -670,7 +698,12 @@ export function SidePanelApp({
     if (selectedItem === null) {
       return;
     }
-    const markdown = buildMarkdownReport(selectedItem, selectedEvents, selectedTimeline);
+    const markdown = buildMarkdownReport(
+      selectedItem,
+      selectedEvents,
+      selectedTimeline,
+      effectiveTeamAliases,
+    );
     try {
       await navigator.clipboard.writeText(markdown);
     } catch {
@@ -756,6 +789,17 @@ export function SidePanelApp({
           }}
         />
       )}
+
+      <AckFeedbackBanner
+        error={ackError}
+        warning={ackWarning}
+        onDismissError={() => {
+          setAckError(null);
+        }}
+        onDismissWarning={() => {
+          setAckWarning(null);
+        }}
+      />
 
       <main className="flex-1 overflow-y-auto ext-scroll">
         {loadError !== null && runtimeState === null ? (
@@ -984,12 +1028,14 @@ export function SidePanelApp({
                       <button
                         type="button"
                         onClick={() => {
-                          openUrl(
-                            buildIncidentWebUrl(
-                              selectedItem.record.incident,
-                              runtimeState.config.incidentWebUrlTemplate,
-                            ),
+                          const url = buildIncidentWebUrl(
+                            selectedItem.record.incident,
+                            runtimeState.config.incidentWebUrlTemplate,
+                            runtimeState.config.apiBaseUrl,
                           );
+                          if (url !== undefined) {
+                            openUrl(url);
+                          }
                         }}
                         className="px-2 py-1 rounded-[4px] border text-xs cursor-pointer bg-transparent"
                         style={{
@@ -1123,7 +1169,7 @@ export function SidePanelApp({
                             {formatUtcShort(entry.timestamp ?? entry.createdTime)}
                           </span>
                           <span style={{ color: 'var(--ext-fg-2)' }}>
-                            {formatTimelineEntryText(entry)}
+                            {formatTimelineEntryText(entry, effectiveTeamAliases)}
                           </span>
                         </div>
                       ))}

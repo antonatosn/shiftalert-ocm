@@ -13,6 +13,7 @@ function createMockAudioContext() {
     startMock: ReturnType<typeof vi.fn>;
     stopMock: ReturnType<typeof vi.fn>;
     freqSetMock: ReturnType<typeof vi.fn>;
+    freqLinearRampMock: ReturnType<typeof vi.fn>;
   }[] = [];
   const gains: {
     gain: AudioGainLike;
@@ -44,15 +45,19 @@ function createMockAudioContext() {
       const startMock = vi.fn();
       const stopMock = vi.fn();
       const freqSetMock = vi.fn();
+      const freqLinearRampMock = vi.fn();
       const osc: AudioOscillatorLike = {
         type: 'sine',
-        frequency: { setValueAtTime: freqSetMock },
+        frequency: {
+          setValueAtTime: freqSetMock,
+          linearRampToValueAtTime: freqLinearRampMock,
+        },
         connect: vi.fn(),
         start: startMock,
         stop: stopMock,
         disconnect: vi.fn(),
       };
-      oscillators.push({ osc, startMock, stopMock, freqSetMock });
+      oscillators.push({ osc, startMock, stopMock, freqSetMock, freqLinearRampMock });
       return osc;
     },
     createGain: () => {
@@ -283,5 +288,89 @@ describe('offscreen audio controller', () => {
 
     await controller.dispose();
     expect(controller.isIdle()).toBe(true);
+  });
+
+  it('synthesizes all 6 new sirens, supports frequency ramps and gain scaling, tracks getCurrentProfile, and stops on none', async () => {
+    let mockCtx = createMockAudioContext();
+    const controller = createOffscreenAudioController(() => {
+      mockCtx = createMockAudioContext();
+      return mockCtx.ctx;
+    });
+
+    // 1. siren_klaxon: 2x dual-harmonic dive blasts (220->185Hz & 440->370Hz, gainScale 0.65)
+    await controller.play(1, 0.8, true, 'siren_klaxon');
+    expect(controller.isPlaying()).toBe(true);
+    expect(controller.getCurrentProfile()).toBe('siren_klaxon');
+    expect(mockCtx.oscillators).toHaveLength(4);
+    expect(mockCtx.oscillators[0]?.freqSetMock).toHaveBeenCalledWith(220, 10);
+    expect(mockCtx.oscillators[0]?.freqLinearRampMock).toHaveBeenCalledWith(185, 10.42);
+    expect(mockCtx.oscillators[1]?.freqSetMock).toHaveBeenCalledWith(440, 10);
+    expect(mockCtx.gains[0]?.linearRampMock).toHaveBeenCalledWith(
+      expect.closeTo(0.8 * 0.35 * 0.65, 5),
+      expect.any(Number),
+    );
+
+    // 2. siren_european: Hi-Lo square cadence (770 / 580 Hz)
+    await controller.play(1, 0.7, false, 'siren_european');
+    expect(controller.getCurrentProfile()).toBe('siren_european');
+    expect(mockCtx.oscillators).toHaveLength(4);
+    expect(mockCtx.oscillators[0]?.osc.type).toBe('square');
+    expect(mockCtx.oscillators[0]?.freqSetMock).toHaveBeenCalledWith(770, 10);
+    expect(mockCtx.oscillators[1]?.freqSetMock).toHaveBeenCalledWith(580, 10.3);
+
+    // 3. siren_wail: pitch sweep 440->1180->480 Hz via linearRampToValueAtTime
+    await controller.play(1, 0.9, false, 'siren_wail');
+    expect(controller.getCurrentProfile()).toBe('siren_wail');
+    expect(mockCtx.oscillators).toHaveLength(2);
+    expect(mockCtx.oscillators[0]?.freqSetMock).toHaveBeenCalledWith(440, 10);
+    expect(mockCtx.oscillators[0]?.freqLinearRampMock).toHaveBeenCalledWith(1180, 10.72);
+    expect(mockCtx.oscillators[1]?.freqLinearRampMock).toHaveBeenCalledWith(480, 11.5);
+
+    // 4. siren_pager_beep: 4x 2048Hz square micro-beeps
+    await controller.play(1, 0.6, false, 'siren_pager_beep');
+    expect(controller.getCurrentProfile()).toBe('siren_pager_beep');
+    expect(mockCtx.oscillators).toHaveLength(4);
+    expect(mockCtx.oscillators[0]?.osc.type).toBe('square');
+    expect(mockCtx.oscillators[3]?.freqSetMock).toHaveBeenCalledWith(2048, 10.42);
+
+    // 5. siren_radar_pulse: 3 ascending swept steps
+    await controller.play(1, 0.6, false, 'siren_radar_pulse');
+    expect(controller.getCurrentProfile()).toBe('siren_radar_pulse');
+    expect(mockCtx.oscillators).toHaveLength(3);
+    expect(mockCtx.oscillators[0]?.osc.type).toBe('triangle');
+    expect(mockCtx.oscillators[2]?.freqSetMock).toHaveBeenCalledWith(1046, 10.56);
+    expect(mockCtx.oscillators[2]?.freqLinearRampMock).toHaveBeenCalledWith(
+      1318,
+      expect.closeTo(10.86, 5),
+    );
+
+    // 6. siren_airhorn: 3 blasts x 3 stacked chord voices (415/523/622Hz) with gainScale 0.45
+    await controller.play(1, 1.0, false, 'siren_airhorn');
+    expect(controller.getCurrentProfile()).toBe('siren_airhorn');
+    expect(mockCtx.oscillators).toHaveLength(9);
+    expect(mockCtx.oscillators[0]?.freqSetMock).toHaveBeenCalledWith(415, 10);
+    expect(mockCtx.oscillators[1]?.freqSetMock).toHaveBeenCalledWith(523, 10);
+    expect(mockCtx.oscillators[2]?.freqSetMock).toHaveBeenCalledWith(622, 10);
+    expect(mockCtx.gains[0]?.linearRampMock).toHaveBeenCalledWith(
+      expect.closeTo(1.0 * 0.35 * 0.45, 5),
+      expect.any(Number),
+    );
+
+    // handleMessage forwards soundProfile and updates getCurrentProfile()
+    await controller.handleMessage({
+      type: 'PLAY_SIREN',
+      priority: 1,
+      soundProfile: 'siren_pager_beep',
+      volume: 0.75,
+      loop: false,
+    });
+    expect(controller.isPlaying()).toBe(true);
+    expect(controller.getCurrentProfile()).toBe('siren_pager_beep');
+
+    // 'none' stops active audio and clears currentProfile cleanly
+    await controller.play(1, 0.8, true, 'none');
+    expect(controller.isPlaying()).toBe(false);
+    expect(controller.getCurrentProfile()).toBeNull();
+    expect(controller.getCurrentPriority()).toBeNull();
   });
 });

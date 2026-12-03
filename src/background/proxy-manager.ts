@@ -86,6 +86,11 @@ export function toChromeOriginPattern(urlString: string): string | null {
  * Resolves the list of target hostnames that a scoped PAC script should route via proxy.
  */
 export function resolveScopedTargetHosts(config: ExtensionConfig): readonly string[] {
+  if (config.apiBaseUrl.trim().length === 0) {
+    throw new PacValidationError(
+      'Configure API Base URL in Connection & Shift before enabling Scoped PAC.',
+    );
+  }
   const hosts: string[] = [];
   const primary = extractTargetHostFromUrl(config.apiBaseUrl);
   hosts.push(primary);
@@ -200,7 +205,10 @@ export function createProxyManager(
           conflict: afterLevel === 'controlled_by_other_extensions',
           levelOfControl: afterLevel,
           permissionGranted: false,
-          message: `Invalid reverse proxy base URL "${effectiveBaseUrl}".`,
+          message:
+            effectiveBaseUrl.trim().length === 0
+              ? 'Configure API Base URL or Custom Reverse Proxy URL before enabling Reverse Proxy mode.'
+              : `Invalid reverse proxy base URL "${effectiveBaseUrl}".`,
         };
       }
       return {

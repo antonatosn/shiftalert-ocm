@@ -175,6 +175,40 @@ export interface MockUpdateIncidentPatch {
   readonly timelineEntry?: Partial<MockTimelineEntry>;
 }
 
+export interface MockGroup {
+  readonly id?: string;
+  readonly name: string;
+  readonly label?: string;
+  readonly notifyUnassignedShifts?: boolean;
+  readonly users?: readonly string[];
+}
+
+export interface MockGroupWireResponse {
+  readonly id?: string;
+  readonly name: string;
+  readonly label?: string;
+  readonly notifyUnassignedShifts?: boolean;
+  readonly users?: readonly string[] | Readonly<Record<string, Readonly<Record<string, never>>>>;
+}
+
+export type MockEditIncidentsStatus = 200 | 403 | 409 | 500;
+
+export interface MockIncidentUpdateRequest {
+  readonly incidentId: string;
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly timestamp: string;
+}
+
+export interface MockUserSummary {
+  readonly id: string;
+  readonly fullName: string;
+  readonly emailAddress: string;
+  readonly altEmailAddress?: string;
+  readonly groups: readonly string[];
+  readonly roles: readonly string[];
+  readonly deletionRequested: boolean;
+}
+
 export interface MockOcmServerOptions {
   readonly port?: number;
   readonly host?: string;
@@ -185,6 +219,8 @@ export interface MockOcmServerOptions {
   readonly v2ResponseKey?: MockV2ResponseKey;
   readonly seedDefaultData?: boolean;
   readonly initialIncidents?: readonly MockInjectIncidentInput[];
+  readonly initialGroups?: readonly MockGroup[];
+  readonly initialUsers?: readonly MockUserSummary[];
 }
 
 export interface MockOcmServer {
@@ -199,6 +235,15 @@ export interface MockOcmServer {
     options?: { readonly remainingRequests?: number },
   ) => void;
   readonly setV2ResponseKey: (key: MockV2ResponseKey) => void;
+  readonly setGroups: (groups: readonly MockGroup[]) => void;
+  readonly setGroupsForbidden: (forbidden: boolean) => void;
+  readonly getGroups: () => readonly MockGroup[];
+  readonly setUsers: (users: readonly MockUserSummary[]) => void;
+  readonly setUsersForbidden: (forbidden: boolean) => void;
+  readonly getUsers: () => readonly MockUserSummary[];
+  readonly setEditIncidentsStatus: (status: MockEditIncidentsStatus) => void;
+  readonly getUpdateRequests: () => readonly MockIncidentUpdateRequest[];
+  readonly lastUpdateRequests: readonly MockIncidentUpdateRequest[];
   readonly getRequests: () => readonly MockRecordedRequest[];
   readonly getIncidents: () => readonly MockIncident[];
   readonly getDatasetRevision: () => number;
@@ -207,7 +252,7 @@ export interface MockOcmServer {
 export const DEFAULT_MOCK_OCM_USERNAME = 'ocm-test-key';
 export const DEFAULT_MOCK_OCM_PASSWORD = 'ocm-test-secret';
 
-const SWAGGER_UUID_V1_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SWAGGER_UUID_V1_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 
@@ -411,6 +456,128 @@ export function generateUuidV1(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+export function createDefaultSeedGroups(): readonly MockGroup[] {
+  return [
+    {
+      id: 'a4f98e10-771b-11ef-9c21-0242ac12c210',
+      name: 'payments-sre',
+      label: 'Payments SRE',
+      notifyUnassignedShifts: true,
+      users: ['john.doe@example.com', 'jane.doe@example.com'],
+    },
+    {
+      id: 'c6b1a030-771b-11ef-9c21-0242ac12e432',
+      name: 'platform-edge',
+      label: 'Platform Edge',
+      notifyUnassignedShifts: true,
+      users: ['jane.doe@example.com', 'oncall-lead@example.com'],
+    },
+    {
+      id: 'devops',
+      name: 'devops',
+      label: 'Core Platform',
+      notifyUnassignedShifts: false,
+      users: ['john.doe@example.com'],
+    },
+    {
+      id: 'b5a09f20-771b-11ef-9c21-0242ac12d321',
+      name: 'Network & Security',
+      label: 'Network & Security',
+      notifyUnassignedShifts: false,
+      users: ['oncall-primary@example.com'],
+    },
+  ];
+}
+
+export function createDefaultSeedUsers(): readonly MockUserSummary[] {
+  return [
+    {
+      id: 'john.doe@example.com',
+      fullName: 'John Doe',
+      emailAddress: 'john.doe@example.com',
+      altEmailAddress: 'john.doe@pager.example.com',
+      groups: ['a4f98e10-771b-11ef-9c21-0242ac12c210', 'devops'],
+      roles: ['Operator', 'Responder'],
+      deletionRequested: false,
+    },
+    {
+      id: 'jane.doe@example.com',
+      fullName: 'Jane Doe',
+      emailAddress: 'jane.doe@example.com',
+      groups: ['a4f98e10-771b-11ef-9c21-0242ac12c210', 'c6b1a030-771b-11ef-9c21-0242ac12e432'],
+      roles: ['Operator', 'Responder'],
+      deletionRequested: false,
+    },
+    {
+      id: 'oncall-primary@example.com',
+      fullName: 'On-Call Primary',
+      emailAddress: 'oncall-primary@example.com',
+      groups: ['b5a09f20-771b-11ef-9c21-0242ac12d321'],
+      roles: ['Administrator', 'Responder'],
+      deletionRequested: false,
+    },
+    {
+      id: 'oncall-lead@example.com',
+      fullName: 'On-Call Lead',
+      emailAddress: 'oncall-lead@example.com',
+      groups: ['c6b1a030-771b-11ef-9c21-0242ac12e432'],
+      roles: ['Supervisor'],
+      deletionRequested: false,
+    },
+  ];
+}
+
+function formatUserResponse(
+  user: MockUserSummary,
+  groups: readonly MockGroup[],
+  useGroupId: boolean,
+): MockUserSummary {
+  const mappedGroups = user.groups.map((gid) => {
+    const matched = groups.find((g) => g.id === gid || g.name === gid);
+    if (matched === undefined) {
+      return gid;
+    }
+    return useGroupId ? (matched.id ?? matched.name) : matched.name;
+  });
+
+  return {
+    id: user.id,
+    fullName: user.fullName,
+    emailAddress: user.emailAddress,
+    ...(user.altEmailAddress !== undefined ? { altEmailAddress: user.altEmailAddress } : {}),
+    groups: mappedGroups,
+    roles: user.roles,
+    deletionRequested: user.deletionRequested,
+  };
+}
+
+function formatGroupResponse(group: MockGroup, usersAsObject: boolean): MockGroupWireResponse {
+  let formattedUsers:
+    readonly string[] | Readonly<Record<string, Readonly<Record<string, never>>>> | undefined =
+    group.users;
+
+  if (usersAsObject) {
+    const entries = new Map<string, Readonly<Record<string, never>>>();
+    for (const user of group.users ?? []) {
+      if (user === '__proto__' || user === 'constructor' || user === 'prototype') {
+        continue;
+      }
+      entries.set(user, {});
+    }
+    formattedUsers = Object.fromEntries(entries);
+  }
+
+  return {
+    ...(group.id !== undefined ? { id: group.id } : {}),
+    name: group.name,
+    ...(group.label !== undefined ? { label: group.label } : {}),
+    ...(group.notifyUnassignedShifts !== undefined
+      ? { notifyUnassignedShifts: group.notifyUnassignedShifts }
+      : {}),
+    ...(formattedUsers !== undefined ? { users: formattedUsers } : {}),
+  };
+}
+
 export function createDefaultSeedIncidents(nowMs = Date.now()): readonly MockInjectIncidentInput[] {
   const p1Created = new Date(nowMs - 8 * 60_000).toISOString();
   const p2Created = new Date(nowMs - 25 * 60_000).toISOString();
@@ -467,7 +634,7 @@ export function createDefaultSeedIncidents(nowMs = Date.now()): readonly MockInj
       priority: 2,
       state: 'assignedToIndividual',
       team: 'payments-sre',
-      owner: 'anton.k',
+      owner: 'john.doe',
       eventSources: ['Instana'],
       assignedBy: 'POLICY',
       createdTime: p2Created,
@@ -499,7 +666,7 @@ export function createDefaultSeedIncidents(nowMs = Date.now()): readonly MockInj
       priority: 3,
       state: 'inProgress',
       team: 'platform-edge',
-      owner: 'nikos.m',
+      owner: 'jane.doe',
       eventSources: ['Prometheus'],
       createdTime: p3Created,
       lastChanged: new Date(nowMs - 40 * 60_000).toISOString(),
@@ -1090,9 +1257,15 @@ export async function createMockOcmServer(
   let sequenceCounter = 10000;
   let datasetRevision = 1;
   let baseUrl = '';
+  let groups: MockGroup[] = [...(options.initialGroups ?? createDefaultSeedGroups())];
+  let groupsForbidden = false;
+  let users: MockUserSummary[] = [...(options.initialUsers ?? createDefaultSeedUsers())];
+  let usersForbidden = false;
+  let editIncidentsStatus: MockEditIncidentsStatus = 200;
 
   const store = new Map<string, StoredIncidentRecord>();
   const recordedRequests: MockRecordedRequest[] = [];
+  const recordedUpdateRequests: MockIncidentUpdateRequest[] = [];
 
   const buildEvent = (
     incidentId: string,
@@ -1310,6 +1483,26 @@ export async function createMockOcmServer(
     datasetRevision += 1;
   };
 
+  const setGroups = (nextGroups: readonly MockGroup[]): void => {
+    groups = [...nextGroups];
+  };
+
+  const setGroupsForbidden = (forbidden: boolean): void => {
+    groupsForbidden = forbidden;
+  };
+
+  const setUsers = (nextUsers: readonly MockUserSummary[]): void => {
+    users = [...nextUsers];
+  };
+
+  const setUsersForbidden = (forbidden: boolean): void => {
+    usersForbidden = forbidden;
+  };
+
+  const setEditIncidentsStatus = (status: MockEditIncidentsStatus): void => {
+    editIncidentsStatus = status;
+  };
+
   const seedInitialData = (shouldSeed: boolean): void => {
     if (options.initialIncidents !== undefined && options.initialIncidents.length > 0) {
       for (const item of options.initialIncidents) {
@@ -1327,10 +1520,16 @@ export async function createMockOcmServer(
   const reset = (resetOpts?: { readonly seed?: boolean }): void => {
     store.clear();
     recordedRequests.length = 0;
+    recordedUpdateRequests.length = 0;
     failureState = null;
     v2ResponseKey = initialV2Key;
     sequenceCounter = 10000;
     datasetRevision += 1;
+    groups = [...(options.initialGroups ?? createDefaultSeedGroups())];
+    groupsForbidden = false;
+    users = [...(options.initialUsers ?? createDefaultSeedUsers())];
+    usersForbidden = false;
+    editIncidentsStatus = 200;
     seedInitialData(resetOpts?.seed ?? options.seedDefaultData ?? false);
   };
 
@@ -1610,6 +1809,11 @@ export async function createMockOcmServer(
       return;
     }
 
+    if (method === 'GET' && pathname === '/__control/updates') {
+      sendJson(res, 200, { updates: recordedUpdateRequests });
+      return;
+    }
+
     let body: unknown;
     try {
       body = await readJsonBody(req);
@@ -1672,6 +1876,73 @@ export async function createMockOcmServer(
       return;
     }
 
+    if (method === 'POST' && pathname === '/__control/groups-forbidden') {
+      const rawForbidden = obj['forbidden'] ?? obj['enabled'];
+      if (typeof rawForbidden !== 'boolean') {
+        sendJson(res, 400, makeErrorResponse('forbidden must be a boolean', 'BAD_REQUEST'));
+        return;
+      }
+      setGroupsForbidden(rawForbidden);
+      sendJson(res, 200, { ok: true, forbidden: rawForbidden });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/__control/groups') {
+      const rawGroups = obj['groups'];
+      if (!Array.isArray(rawGroups)) {
+        sendJson(res, 400, makeErrorResponse('groups must be an array', 'BAD_REQUEST'));
+        return;
+      }
+      const nextGroups: MockGroup[] = [];
+      for (const item of rawGroups) {
+        if (!isRecord(item) || typeof item['name'] !== 'string' || item['name'].length === 0) {
+          continue;
+        }
+        const usersRaw = item['users'];
+        const users = Array.isArray(usersRaw)
+          ? usersRaw.filter((u): u is string => typeof u === 'string')
+          : undefined;
+        nextGroups.push({
+          ...(typeof item['id'] === 'string' ? { id: item['id'] } : {}),
+          name: item['name'],
+          ...(typeof item['label'] === 'string' ? { label: item['label'] } : {}),
+          ...(typeof item['notifyUnassignedShifts'] === 'boolean'
+            ? { notifyUnassignedShifts: item['notifyUnassignedShifts'] }
+            : {}),
+          ...(users !== undefined ? { users } : {}),
+        });
+      }
+      setGroups(nextGroups);
+      sendJson(res, 200, { ok: true, groups: nextGroups });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/__control/users-forbidden') {
+      const rawForbidden = obj['forbidden'] ?? obj['enabled'];
+      if (typeof rawForbidden !== 'boolean') {
+        sendJson(res, 400, makeErrorResponse('forbidden must be a boolean', 'BAD_REQUEST'));
+        return;
+      }
+      setUsersForbidden(rawForbidden);
+      sendJson(res, 200, { ok: true, forbidden: rawForbidden });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/__control/edit-incidents-status') {
+      const status = obj['status'];
+      if (status !== 200 && status !== 403 && status !== 409 && status !== 500) {
+        sendJson(
+          res,
+          400,
+          makeErrorResponse('status must be 200, 403, 409, or 500', 'BAD_REQUEST'),
+        );
+        return;
+      }
+      setEditIncidentsStatus(status);
+      sendJson(res, 200, { ok: true, status });
+      return;
+    }
+
     if ((method === 'PATCH' || method === 'POST') && pathname.startsWith('/__control/incidents/')) {
       const id = pathname.slice('/__control/incidents/'.length);
       try {
@@ -1727,12 +1998,282 @@ export async function createMockOcmServer(
     sendJson(res, 404, makeErrorResponse(`Unknown control route: ${pathname}`, 'NOT_FOUND'));
   };
 
-  const handleApiRequest = (
+  const ALLOWED_INCIMGMT_KEYS = new Set([
+    'state',
+    'resolutionCode',
+    'owner',
+    'team',
+    'matchedPolicies',
+  ]);
+
+  const handleIncimgmtPost = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    query: Readonly<Record<string, string>>,
+    username: string,
+  ): Promise<void> => {
+    if (req.method !== 'POST') {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        405,
+        makeErrorResponse('Method not allowed', 'METHOD_NOT_ALLOWED'),
+      );
+      return;
+    }
+
+    const rawId = pathname.slice('/api/incimgmt/v1/'.length);
+    if (rawId.length === 0 || rawId.includes('/') || !SWAGGER_UUID_V1_PATTERN.test(rawId)) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse(`Invalid incident UUID format: "${rawId}"`, 'INVALID_UUID'),
+      );
+      return;
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await readJsonBody(req);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Invalid JSON body';
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse(msg, 'BAD_REQUEST'),
+      );
+      return;
+    }
+
+    if (!isRecord(rawBody) || Object.keys(rawBody).length === 0) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse('Incident update payload must be a non-empty JSON object', 'BAD_REQUEST'),
+      );
+      return;
+    }
+
+    for (const key of Object.keys(rawBody)) {
+      if (!ALLOWED_INCIMGMT_KEYS.has(key)) {
+        recordAndRespond(
+          req,
+          res,
+          pathname,
+          query,
+          true,
+          username,
+          400,
+          makeErrorResponse(`Unknown property in incident update payload: "${key}"`, 'BAD_REQUEST'),
+        );
+        return;
+      }
+    }
+
+    let nextState: MockIncidentState | undefined;
+    if ('state' in rawBody) {
+      nextState = toMockIncidentState(rawBody['state']);
+      if (nextState === undefined) {
+        recordAndRespond(
+          req,
+          res,
+          pathname,
+          query,
+          true,
+          username,
+          400,
+          makeErrorResponse('Invalid incident state in update payload', 'BAD_REQUEST'),
+        );
+        return;
+      }
+    }
+
+    if ('resolutionCode' in rawBody) {
+      const code = rawBody['resolutionCode'];
+      if (code !== '' && code !== 'rejected') {
+        recordAndRespond(
+          req,
+          res,
+          pathname,
+          query,
+          true,
+          username,
+          400,
+          makeErrorResponse('resolutionCode must be "" or "rejected"', 'BAD_REQUEST'),
+        );
+        return;
+      }
+      if (nextState !== 'resolved' && nextState !== 'closed') {
+        recordAndRespond(
+          req,
+          res,
+          pathname,
+          query,
+          true,
+          username,
+          400,
+          makeErrorResponse(
+            'resolutionCode requires state to be "resolved" or "closed"',
+            'BAD_REQUEST',
+          ),
+        );
+        return;
+      }
+    }
+
+    if ('owner' in rawBody && typeof rawBody['owner'] !== 'string') {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse('owner must be a string', 'BAD_REQUEST'),
+      );
+      return;
+    }
+
+    if ('team' in rawBody && typeof rawBody['team'] !== 'string') {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse('team must be a string', 'BAD_REQUEST'),
+      );
+      return;
+    }
+
+    if ('matchedPolicies' in rawBody && !Array.isArray(rawBody['matchedPolicies'])) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        400,
+        makeErrorResponse('matchedPolicies must be an array', 'BAD_REQUEST'),
+      );
+      return;
+    }
+
+    if (editIncidentsStatus === 403) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        403,
+        makeErrorResponse(
+          'Forbidden: API key lacks cem.incidents.edit_incidents permission',
+          'FORBIDDEN',
+        ),
+      );
+      return;
+    }
+
+    if (editIncidentsStatus === 409) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        409,
+        makeErrorResponse('Conflict: Bad state transition', 'CONFLICT'),
+      );
+      return;
+    }
+
+    if (editIncidentsStatus === 500) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        500,
+        makeErrorResponse('Internal server error updating incident', 'INTERNAL_ERROR'),
+      );
+      return;
+    }
+
+    const lookupId = store.has(rawId) ? rawId : rawId.toLowerCase();
+    if (!store.has(lookupId)) {
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        username,
+        404,
+        makeErrorResponse(`Incident not found: ${rawId}`, 'NOT_FOUND'),
+      );
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const patch: MockUpdateIncidentPatch = {
+      ...(nextState !== undefined ? { state: nextState } : {}),
+      ...(typeof rawBody['owner'] === 'string' ? { owner: rawBody['owner'] } : {}),
+      ...(typeof rawBody['team'] === 'string' ? { team: rawBody['team'] } : {}),
+      lastChanged: nowIso,
+    };
+
+    const updated = updateIncident(lookupId, patch);
+
+    const bodyEntries = new Map<string, unknown>();
+    for (const key of ALLOWED_INCIMGMT_KEYS) {
+      if (key in rawBody) {
+        bodyEntries.set(key, rawBody[key]);
+      }
+    }
+    recordedUpdateRequests.push({
+      incidentId: lookupId,
+      body: Object.fromEntries(bodyEntries),
+      timestamp: nowIso,
+    });
+
+    recordAndRespond(req, res, pathname, query, true, username, 200, updated);
+  };
+
+  const handleApiRequest = async (
     req: http.IncomingMessage,
     res: http.ServerResponse,
     pathname: string,
     searchParams: URLSearchParams,
-  ): void => {
+  ): Promise<void> => {
     const query = extractQueryMap(searchParams);
     const parsedAuth = parseBasicAuthHeader(req.headers.authorization);
 
@@ -1885,6 +2426,11 @@ export async function createMockOcmServer(
         makeErrorResponse('Invalid API key name or password', 'UNAUTHORIZED'),
         { 'WWW-Authenticate': 'Basic realm="IBM On-Call Manager"' },
       );
+      return;
+    }
+
+    if (pathname.startsWith('/api/incimgmt/v1/')) {
+      await handleIncimgmtPost(req, res, pathname, query, parsedAuth.username);
       return;
     }
 
@@ -2082,6 +2628,123 @@ export async function createMockOcmServer(
       return;
     }
 
+    if (pathname === '/api/groups/v1') {
+      if (groupsForbidden) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 403, {
+          error: 'Forbidden: API key lacks public.groups permission',
+        });
+        return;
+      }
+      const usersAsObject = searchParams.get('usersObj') === 'true';
+      const payload = groups.map((group) => formatGroupResponse(group, usersAsObject));
+      recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 200, payload);
+      return;
+    }
+
+    if (pathname.startsWith('/api/groups/v1/')) {
+      if (groupsForbidden) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 403, {
+          error: 'Forbidden: API key lacks public.groups permission',
+        });
+        return;
+      }
+      const encodedTarget = pathname.slice('/api/groups/v1/'.length);
+      if (encodedTarget.length === 0 || encodedTarget.includes('/')) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 404, {
+          error: 'Group not found',
+        });
+        return;
+      }
+      let decodedTarget: string;
+      try {
+        decodedTarget = decodeURIComponent(encodedTarget);
+      } catch {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 400, {
+          error: 'Invalid URL encoding in group identifier',
+        });
+        return;
+      }
+      const byId = searchParams.get('groupId') === 'true';
+      const usersAsObject = searchParams.get('usersObj') === 'true';
+      const matchedGroup = groups.find((group) =>
+        byId ? group.id === decodedTarget : group.name === decodedTarget,
+      );
+      if (matchedGroup === undefined) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 404, {
+          error: 'Group not found',
+        });
+        return;
+      }
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        parsedAuth.username,
+        200,
+        formatGroupResponse(matchedGroup, usersAsObject),
+      );
+      return;
+    }
+
+    if (pathname === '/api/users/v1') {
+      if (usersForbidden) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 403, {
+          error: 'Forbidden: API key lacks public.users permission',
+        });
+        return;
+      }
+      const useGroupId = searchParams.get('groupId') === 'true';
+      const payload = users.map((user) => formatUserResponse(user, groups, useGroupId));
+      recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 200, payload);
+      return;
+    }
+
+    if (pathname.startsWith('/api/users/v1/')) {
+      if (usersForbidden) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 403, {
+          error: 'Forbidden: API key lacks public.users permission',
+        });
+        return;
+      }
+      const encodedTarget = pathname.slice('/api/users/v1/'.length);
+      if (encodedTarget.length === 0 || encodedTarget.includes('/')) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 404, {
+          error: 'User not found',
+        });
+        return;
+      }
+      let decodedTarget: string;
+      try {
+        decodedTarget = decodeURIComponent(encodedTarget);
+      } catch {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 400, {
+          error: 'Invalid URL encoding in user identifier',
+        });
+        return;
+      }
+      const matchedUser = users.find((user) => user.id === decodedTarget);
+      if (matchedUser === undefined) {
+        recordAndRespond(req, res, pathname, query, true, parsedAuth.username, 404, {
+          error: 'User not found',
+        });
+        return;
+      }
+      const useGroupId = searchParams.get('groupId') === 'true';
+      recordAndRespond(
+        req,
+        res,
+        pathname,
+        query,
+        true,
+        parsedAuth.username,
+        200,
+        formatUserResponse(matchedUser, groups, useGroupId),
+      );
+      return;
+    }
+
     recordAndRespond(
       req,
       res,
@@ -2117,7 +2780,12 @@ export async function createMockOcmServer(
       return;
     }
 
-    handleApiRequest(req, res, pathname, requestUrl.searchParams);
+    void handleApiRequest(req, res, pathname, requestUrl.searchParams).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : 'Internal server error';
+      if (!res.headersSent) {
+        sendJson(res, 500, makeErrorResponse(msg, 'INTERNAL_ERROR'));
+      }
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -2159,6 +2827,17 @@ export async function createMockOcmServer(
     updateIncident,
     setFailureMode,
     setV2ResponseKey,
+    setGroups,
+    setGroupsForbidden,
+    getGroups: () => [...groups],
+    setUsers,
+    setUsersForbidden,
+    getUsers: () => [...users],
+    setEditIncidentsStatus,
+    getUpdateRequests: () => [...recordedUpdateRequests],
+    get lastUpdateRequests() {
+      return [...recordedUpdateRequests];
+    },
     getRequests: () => [...recordedRequests],
     getIncidents: () => Array.from(store.values(), (entry) => entry.incident),
     getDatasetRevision: () => datasetRevision,

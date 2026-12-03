@@ -83,27 +83,29 @@ KEY FEATURES
   - Conditional ETag / If-Modified-Since (304 Not Modified) caching and automatic exponential backoff on HTTP 429 / 5xx.
   - Explicit toolbar badge (!) and desktop alerts if authentication fails or polling goes offline so monitoring never fails silently.
 
-• Zero-Miss Escalation, Audio Sirens & OS DND Check
-  - Per-priority (P1–P5) alert matrix supporting persistent desktop notifications, Web Audio sirens via an isolated MV3 offscreen document, re-nagging intervals, and optional pop-to-front Critical Alert Windows.
+• Zero-Miss Escalation, 7 Synthesized Sirens & Configurable Acknowledge
+  - Per-priority (P1–P5) alert matrix supporting persistent desktop notifications, 7 distinct synthesized Web Audio sirens (plus chimes/pings with per-sound Play/Stop previews via an isolated MV3 offscreen document), re-nagging intervals, and optional pop-to-front Critical Alert Windows.
+  - Configurable Acknowledge Button Behavior: silent local triage by default, or opt-in IBM On-Call Manager updates (POST /api/incimgmt/v1/{id}) for state, group, and Current User or specific owner assignment.
   - Built-in Desktop Delivery Test and OS Do Not Disturb / Focus Assist guides for Windows, macOS, and ChromeOS.
 
 • Keyboard-First Popup & Native Side Panel Workspace
   - Compact 380×520 toolbar popup with fuzzy search (/), keyboard triage (J/K, A to acknowledge, Enter to open), Off-Shift muting, and adaptive Dark/Light themes.
   - Persistent Chrome Side Panel workspace showing correlated events, incident timelines, direct runbook links, local timestamped debugging notes, and one-click Markdown report copy.
 
-• Two-Stage Mix-and-Match Alert Filters
+• Two-Stage Mix-and-Match Alert Filters, Directory Sync & Bulk Alias Import
   - Stage 1 server-side IBM Cloud Event Management Swagger 2.0 filter syntax linter (incident_filter and event_filter_1..5).
-  - Stage 2 nested client-side ALL/ANY rule builder matching priority, service, owner, team aliases, summary, and event fields—complete with a live match preview.
+  - Stage 2 nested client-side ALL/ANY rule builder matching priority, service, owner, team aliases, summary, and event fields—complete with IBM Groups & Users API sync, Bulk Group Alias Import (uuid = label with # comments), and a live match preview.
 
-• Corporate Proxy Routing
+• Corporate Proxy Routing & Dynamic Host Permissions
+  - Zero static host permissions bundled; Chrome host access is requested dynamically strictly for the user-configured API origin.
   - Supports System Default, Scoped PAC (HTTP/HTTPS/SOCKS4/SOCKS5 with optional HTTP 407 proxy auth scoped strictly to your OCM hostname while routing all other traffic DIRECT), PAC URL, and custom Reverse Proxy base URLs.
 
-• Local-Only Privacy
-  - All credentials, alert rules, and incident snapshots stay strictly on your device in chrome.storage.local (or optional chrome.storage.session cleared when Chrome closes).
-  - Zero analytics, zero external telemetry, zero remote code, and automatic secret redaction in diagnostics exports.
+• Local-Only Privacy & Credential-Free Config Backup
+  - All credentials, alert rules, Current User setting, and incident/directory snapshots stay strictly on your device in chrome.storage.local (or optional chrome.storage.session cleared when Chrome closes).
+  - Zero analytics, zero external telemetry, zero remote code, automatic secret redaction in diagnostics exports, and credential-free JSON configuration import/export (stripping API keys, passwords, proxy usernames, and custom proxy headers).
 
 REQUIREMENTS
-Requires an existing IBM On-Call Manager account and a read-only Incident Query API key (API Key Name + Password).
+Requires an existing IBM On-Call Manager account and API key (API Key Name + Password): Incident Query scope for monitoring, plus optional public.groups / public.users scopes for group & user pickers and optional cem.incidents.edit_incidents scope if opting into IBM incident updates on acknowledge.
 
 DISCLAIMER
 ShiftAlert is an independent, unofficial third-party extension and is not affiliated with, endorsed by, or sponsored by International Business Machines Corporation (IBM). IBM and IBM On-Call Manager are trademarks of International Business Machines Corporation.
@@ -138,20 +140,19 @@ Monitor and alert on-call engineers to active incidents from their configured IB
 
 Copy each row verbatim into the Chrome Web Store Privacy tab:
 
-| Permission                                                                              | Justification                                                                                                                                                                                                                                                              |
-| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `alarms`                                                                                | Drives reliable background incident polling on a minimum 30-second interval (`chrome.alarms`) and schedules re-nagging reminders and exponential failure backoff across Manifest V3 service worker hibernation cycles.                                                     |
-| `notifications`                                                                         | Displays persistent desktop alerts for new or escalated incidents, alerts when monitoring goes offline or authentication fails, and runs the user-initiated OS Do Not Disturb delivery verification test.                                                                  |
-| `storage`                                                                               | Persists user configuration, mix-and-match alert filter rules, team aliases, cached incident snapshots, bounded poll telemetry logs, and user-entered API credentials locally in `chrome.storage.local` (or optionally `chrome.storage.session`). Never synced externally. |
-| `offscreen`                                                                             | Hosts an isolated Manifest V3 offscreen document (`src/offscreen/offscreen.html`) required to play synthesized Web Audio alert sirens (`AUDIO_PLAYBACK`) and run an optional sub-30s fast-poll timer (`WORKERS`) when explicitly enabled by the user.                      |
-| `idle`                                                                                  | Detects when the computer wakes from sleep or unlocks (`chrome.idle.onStateChanged`) to reconcile polling schedules and immediately check for incidents missed while away.                                                                                                 |
-| `sidePanel`                                                                             | Renders the persistent incident triage workspace (`src/ui/sidepanel/sidepanel.html`) inside Chrome's native Side Panel so engineers can inspect correlated events, timelines, runbooks, and local notes alongside their browser tabs.                                      |
-| `proxy`                                                                                 | Allows users on corporate networks to configure a strictly host-scoped PAC script (`pac_script`) that routes only their configured IBM On-Call Manager hostname(s) through their HTTP/HTTPS/SOCKS proxy while sending all other browser traffic `DIRECT`.                  |
-| `webRequest`                                                                            | Used together with `webRequestAuthProvider` solely to listen for proxy authentication challenges (`onAuthRequired`) when the user enables authenticated Scoped Proxy or PAC routing.                                                                                       |
-| `webRequestAuthProvider`                                                                | Supplies user-configured proxy credentials to Chrome when a configured corporate proxy responds with HTTP 407 Proxy Authentication Required for IBM On-Call Manager traffic.                                                                                               |
-| `tabs` _(optional)_                                                                     | Requested only when needed to open incident deep links in IBM On-Call Manager or open `chrome://settings/content/notifications` from the OS notification readiness guide.                                                                                                  |
-| `host_permissions` (`https://oncallmanager.ibm.com/*`)                                  | Required to execute read-only REST GET requests against the IBM On-Call Manager Incident Query API (`/api/incidentquery/v2`, `/api/incidentquery/v1`, `/events`, `/timeline`, `/attributes`).                                                                              |
-| `optional_host_permissions` (`https://*/*`, `http://localhost/*`, `http://127.0.0.1/*`) | Requested dynamically at runtime only when a user explicitly configures a custom API base URL, corporate reverse-proxy relay endpoint, or local testing server.                                                                                                            |
+| Permission                                                                              | Justification                                                                                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alarms`                                                                                | Drives reliable background incident polling on a minimum 30-second interval (`chrome.alarms`) and schedules re-nagging reminders and exponential failure backoff across Manifest V3 service worker hibernation cycles.                                                                                               |
+| `notifications`                                                                         | Displays persistent desktop alerts for new or escalated incidents, alerts when monitoring goes offline or authentication fails, and runs the user-initiated OS Do Not Disturb delivery verification test.                                                                                                            |
+| `storage`                                                                               | Persists user configuration, mix-and-match alert filter rules, team aliases, optional Current User setting, cached incident/group/user snapshots, bounded poll telemetry logs, and user-entered API credentials locally in `chrome.storage.local` (or optionally `chrome.storage.session`). Never synced externally. |
+| `offscreen`                                                                             | Hosts an isolated Manifest V3 offscreen document (`src/offscreen/offscreen.html`) required to play synthesized Web Audio alert sirens (`AUDIO_PLAYBACK`) and run an optional sub-30s fast-poll timer (`WORKERS`) when explicitly enabled by the user.                                                                |
+| `idle`                                                                                  | Detects when the computer wakes from sleep or unlocks (`chrome.idle.onStateChanged`) to reconcile polling schedules and immediately check for incidents missed while away.                                                                                                                                           |
+| `sidePanel`                                                                             | Renders the persistent incident triage workspace (`src/ui/sidepanel/sidepanel.html`) inside Chrome's native Side Panel so engineers can inspect correlated events, timelines, runbooks, and local notes alongside their browser tabs.                                                                                |
+| `proxy`                                                                                 | Allows users on corporate networks to configure a strictly host-scoped PAC script (`pac_script`) that routes only their configured IBM On-Call Manager hostname(s) through their HTTP/HTTPS/SOCKS proxy while sending all other browser traffic `DIRECT`.                                                            |
+| `webRequest`                                                                            | Used together with `webRequestAuthProvider` solely to listen for proxy authentication challenges (`onAuthRequired`) and completion/error events, with listeners dynamically registered **only** for origins explicitly granted by the user.                                                                          |
+| `webRequestAuthProvider`                                                                | Supplies user-configured proxy credentials to Chrome **only** for origins explicitly granted by the user when a configured corporate proxy responds with HTTP 407 Proxy Authentication Required.                                                                                                                     |
+| `tabs` _(optional)_                                                                     | Requested only when needed to open incident deep links in IBM On-Call Manager or open `chrome://settings/content/notifications` from the OS notification readiness guide.                                                                                                                                            |
+| `optional_host_permissions` (`https://*/*`, `http://localhost/*`, `http://127.0.0.1/*`) | Zero static host permissions are declared; all API and proxy host access is requested dynamically at runtime strictly for the exact origin configured by the user (their IBM On-Call Manager API base URL, corporate reverse-proxy relay, or local testing server).                                                  |
 
 ### Remote Code Declaration
 
@@ -165,7 +166,7 @@ Copy each row verbatim into the Chrome Web Store Privacy tab:
 
 - **Check:**
   - `[x]` **Authentication information** — User-entered IBM On-Call Manager API key (and optional corporate proxy password), stored strictly locally in `chrome.storage.local` or `chrome.storage.session` and transmitted solely to the user's configured OCM/proxy endpoint.
-  - `[x]` **Website content** — Read-only incident payloads fetched from the user's configured IBM On-Call Manager API endpoint and cached locally on-device for diffing, filtering, and triage.
+  - `[x]` **Website content** — Incident payloads, correlated events, timelines, and optional group/user summaries fetched from the user's configured IBM On-Call Manager API endpoint and cached locally on-device for diffing, filtering, and triage (plus optional incident state, group, or owner updates sent on acknowledge only when explicitly enabled by the user).
 - **Leave UNCHECKED:** Personally identifiable information, Health information, Financial and payment information, Personal communications, Location, Web history, User activity.
 - **Limited Use Certifications (check all 3):**
   - `[x]` I do not sell or transfer user data to third parties, outside of the approved use cases.
@@ -184,21 +185,26 @@ Host [PRIVACY.md](./PRIVACY.md) at a public HTTPS URL—for example:
 Paste this into the **"Testing instructions" / "Notes for reviewer"** field during submission so reviewers can verify all core features even without an IBM On-Call Manager account:
 
 ```text
-ShiftAlert connects to a user's own IBM On-Call Manager account via read-only API keys (https://oncallmanager.ibm.com/api). Reviewers without an IBM On-Call Manager account can verify the complete UI, alerting pipeline, filtering engine, proxy generator, and desktop readiness checks offline using the built-in simulation tools:
+ShiftAlert connects to a user's own IBM On-Call Manager API endpoint configured by the user (zero static host permissions or default IBM hostnames are bundled). Reviewers without an IBM On-Call Manager account can verify the complete UI, alerting pipeline, audio library, filtering engine, proxy generator, desktop readiness checks, and credential-free config backup offline using the built-in simulation tools:
 
-1. Open Options Studio by clicking the ShiftAlert toolbar icon -> gear icon (or right-click toolbar icon -> Options).
+1. Connection & Shift tab (open Options Studio via ShiftAlert toolbar icon -> gear icon, or right-click icon -> Options):
+   - Enter any sample API Base URL (e.g. https://ocm.example.com/api) and observe the paired Incident Web UI URL Template auto-update to https://ocm.example.com/incidents/{id} (Linked to API Base URL; editing the template unlinks them without altering API Base URL).
+   - Observe the dynamic Grant Host Access indicator requesting access solely for the entered origin, plus the optional Current User field.
 2. Alerts & Audio tab:
    - Click "Test Desktop Delivery" to verify Chrome desktop notifications and the OS Do Not Disturb readiness guide (Windows / macOS / ChromeOS).
-   - Click "Preview Siren (3s)" to test the isolated MV3 offscreen Web Audio engine.
+   - In the Siren & Sound Library, click individual Play / Stop buttons across all 7 synthesized Web Audio sirens (Classic Two-Tone Siren, Submarine Klaxon, Hi-Lo European Siren, Rising Sweep Wail, Classic On-Call Pager, Red-Alert Radar Pulse, Emergency Airhorn) plus chimes/pings, or use per-priority Play/Stop buttons in P1–P5.
+   - Inspect Acknowledge Button Behavior ("Local only" default vs. opt-in "Update incident in IBM On-Call Manager" with live JSON payload preview for state, group, and Current User assignment).
    - Click "Simulate P1 Alert" to inject a local synthetic P1 incident. This triggers the red toolbar badge, persistent notification, Web Audio siren, and opens the Critical Alert Window (where you can test Acknowledge and Silence Siren).
 3. Popup & Side Panel:
    - Click the ShiftAlert toolbar icon to inspect the simulated incident in the 380x520 Popup, test fuzzy search (/), keyboard triage (J/K/A), and Dark/Light theme switching.
    - Click the Side Panel button in the popup header to open the persistent Incident Workspace and add a local timestamped note or copy a Markdown report.
 4. Alert Filters tab:
    - Click "+ Add Rule" to create a mix-and-match rule and observe the real-time "Live Match Preview" evaluate the built-in sample queue, plus test the Stage 1 Swagger filter syntax linter.
+   - Under Team UUID Aliases, click "Bulk Import" and paste sample "uuid = Team Label" lines with "#" comment lines to verify comment-aware preview and import.
 5. Proxy Manager tab:
-   - Select "Scoped PAC", enter any sample proxy host/port (e.g. proxy.example.com:8080), and observe the generated host-scoped PAC script preview that routes only oncallmanager.ibm.com via the proxy and returns DIRECT for all other browsing.
-6. Privacy verification:
+   - First ensure a sample API Base URL (e.g. https://ocm.example.com/api) is entered in Connection & Shift (and observe the linked Incident Web UI URL Template), then switch to Proxy Manager -> Scoped PAC, enter any sample proxy host/port (e.g. proxy.example.com:8080), and observe the generated host-scoped PAC script preview routing only ocm.example.com via the proxy while returning DIRECT for all other browsing.
+6. Privacy & Backup verification:
+   - Under Privacy & Diagnostics -> Import / Export Configuration, click Export to inspect the pre-download notice confirming API keys, passwords, proxy usernames, and custom proxy headers are stripped from exported JSON backups.
    - No remote code or external telemetry exists; all credentials and cached state remain strictly in chrome.storage.local (or chrome.storage.session when Session-Only Secrets is enabled).
 ```
 
@@ -216,11 +222,13 @@ ShiftAlert connects to a user's own IBM On-Call Manager account via read-only AP
 ```text
 Initial public release of ShiftAlert for IBM On-Call Manager (v1.0.0):
 - Manifest V3 durable polling (30s default, optional 5s fast poll) with ETag / 304 caching and health watchdog
-- Priority-based notifications, Web Audio sirens, Critical Alert pop-up windows, and OS DND readiness checker
+- Zero static host permissions: dynamic Grant Host Access for user-configured API origins plus linked Web UI URL templates
+- 7 distinct synthesized Web Audio sirens + chimes with per-sound Play/Stop previews, Critical Alert pop-up windows, and OS DND readiness checker
+- Configurable Acknowledge Behavior (Local only default, or opt-in IBM incident state/group/Current User updates)
 - Keyboard-first 380x520 triage popup (Dark & Light) and persistent Chrome Side Panel workspace
-- Two-stage mix-and-match alert filter builder with live match preview and team UUID aliases
+- Two-stage mix-and-match alert filter builder, IBM Groups/Users API directory sync, and Bulk Group Alias Import with comments
 - Corporate proxy support (System Default, Scoped PAC with 407 auth, PAC URL, Reverse Proxy)
-- 100% local-only storage with zero external telemetry
+- 100% local-only storage, credential-free JSON config import/export, and zero external telemetry
 ```
 
 ---

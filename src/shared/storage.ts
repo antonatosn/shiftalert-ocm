@@ -2,6 +2,10 @@ import { z } from 'zod';
 import type { ChromeStorageAdapter, ChromeStorageAreaAdapter } from './chrome-adapters.js';
 import {
   CachedAttributesSchema,
+  CachedGroupsSchema,
+  CachedUsersSchema,
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultSecrets,
@@ -16,6 +20,8 @@ import {
 } from './schemas.js';
 import type {
   CachedAttributes,
+  CachedGroups,
+  CachedUsers,
   ExtensionConfig,
   ExtensionRuntimeState,
   ExtensionSecrets,
@@ -34,6 +40,8 @@ export const WATCHDOG_STORAGE_KEY = 'ibm_ocm_watchdog_v1';
 export const ATTRIBUTES_CACHE_STORAGE_KEY = 'ibm_ocm_attributes_v1';
 export const NOTIFICATION_HEALTH_STORAGE_KEY = 'ibm_ocm_notification_health_v1';
 export const HTTP_CACHE_STORAGE_KEY = 'ibm_ocm_http_cache_v1';
+export const GROUPS_CACHE_STORAGE_KEY = 'ibm_ocm_groups_cache_v1';
+export const USERS_CACHE_STORAGE_KEY = 'ocm_cached_users_v1';
 
 export const DEFAULT_POLL_LOG_LIMIT = 100;
 
@@ -66,6 +74,10 @@ export interface StorageRepository {
   saveWatchdogHot(watchdog: WatchdogState, flushToLocal: boolean): Promise<void>;
   getCachedAttributes(): Promise<CachedAttributes>;
   saveCachedAttributes(attributes: CachedAttributes): Promise<void>;
+  getCachedGroups(): Promise<CachedGroups>;
+  saveCachedGroups(cachedGroups: CachedGroups): Promise<void>;
+  getCachedUsers(): Promise<CachedUsers>;
+  saveCachedUsers(cachedUsers: CachedUsers): Promise<void>;
   getNotificationHealth(): Promise<NotificationHealth>;
   saveNotificationHealth(health: NotificationHealth): Promise<void>;
   getHttpCache(): Promise<HttpCacheEntry | null>;
@@ -112,6 +124,8 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
   let watchdogCache: WatchdogState | undefined;
   let pollLogsCache: readonly PollLogEntry[] | undefined;
   let attributesCache: CachedAttributes | undefined;
+  let groupsCache: CachedGroups | undefined;
+  let usersCache: CachedUsers | undefined;
   let notificationHealthCache: NotificationHealth | undefined;
   let httpCacheMemory: HttpCacheEntry | null | undefined;
 
@@ -122,6 +136,8 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
     watchdogCache = undefined;
     pollLogsCache = undefined;
     attributesCache = undefined;
+    groupsCache = undefined;
+    usersCache = undefined;
     notificationHealthCache = undefined;
     httpCacheMemory = undefined;
   };
@@ -349,6 +365,46 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
     await storage.local.set({ [ATTRIBUTES_CACHE_STORAGE_KEY]: validated });
   };
 
+  const getCachedGroups = async (): Promise<CachedGroups> => {
+    if (groupsCache !== undefined) {
+      return groupsCache;
+    }
+    const loaded = await readValidated(
+      storage.local,
+      GROUPS_CACHE_STORAGE_KEY,
+      CachedGroupsSchema,
+      createDefaultCachedGroups,
+    );
+    groupsCache = loaded;
+    return loaded;
+  };
+
+  const saveCachedGroups = async (cachedGroups: CachedGroups): Promise<void> => {
+    const validated = CachedGroupsSchema.parse(cachedGroups);
+    groupsCache = validated;
+    await storage.local.set({ [GROUPS_CACHE_STORAGE_KEY]: validated });
+  };
+
+  const getCachedUsers = async (): Promise<CachedUsers> => {
+    if (usersCache !== undefined) {
+      return usersCache;
+    }
+    const loaded = await readValidated(
+      storage.local,
+      USERS_CACHE_STORAGE_KEY,
+      CachedUsersSchema,
+      createDefaultCachedUsers,
+    );
+    usersCache = loaded;
+    return loaded;
+  };
+
+  const saveCachedUsers = async (cachedUsers: CachedUsers): Promise<void> => {
+    const validated = CachedUsersSchema.parse(cachedUsers);
+    usersCache = validated;
+    await storage.local.set({ [USERS_CACHE_STORAGE_KEY]: validated });
+  };
+
   const getNotificationHealth = async (): Promise<NotificationHealth> => {
     if (notificationHealthCache !== undefined) {
       return notificationHealthCache;
@@ -395,15 +451,25 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
 
   const getRuntimeState = async (): Promise<ExtensionRuntimeState> => {
     const config = await getConfig();
-    const [secrets, incidentsById, watchdog, notificationHealth, pollLogs, cachedAttributes] =
-      await Promise.all([
-        getSecrets(config.sessionOnlySecrets),
-        getIncidentsById(),
-        getWatchdogState(),
-        getNotificationHealth(),
-        getPollLogs(),
-        getCachedAttributes(),
-      ]);
+    const [
+      secrets,
+      incidentsById,
+      watchdog,
+      notificationHealth,
+      pollLogs,
+      cachedAttributes,
+      cachedGroups,
+      cachedUsers,
+    ] = await Promise.all([
+      getSecrets(config.sessionOnlySecrets),
+      getIncidentsById(),
+      getWatchdogState(),
+      getNotificationHealth(),
+      getPollLogs(),
+      getCachedAttributes(),
+      getCachedGroups(),
+      getCachedUsers(),
+    ]);
 
     return {
       config,
@@ -417,6 +483,8 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
       pollLogs,
       cachedIncidentAttributes: cachedAttributes.incidentAttributes,
       cachedEventAttributes: cachedAttributes.eventAttributes,
+      cachedGroups,
+      cachedUsers,
     };
   };
 
@@ -439,6 +507,10 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
     saveWatchdogHot,
     getCachedAttributes,
     saveCachedAttributes,
+    getCachedGroups,
+    saveCachedGroups,
+    getCachedUsers,
+    saveCachedUsers,
     getNotificationHealth,
     saveNotificationHealth,
     getHttpCache,

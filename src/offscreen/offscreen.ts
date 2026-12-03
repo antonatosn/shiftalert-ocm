@@ -1,10 +1,16 @@
-import { ExtensionRequestSchema } from '../shared/schemas.js';
-import type { ExtensionResponse, Priority } from '../shared/types.js';
+import { defaultSoundProfileForPriority, ExtensionRequestSchema } from '../shared/schemas.js';
+import type {
+  AlertProfile,
+  ExtensionResponse,
+  PlayableAlertProfile,
+  Priority,
+} from '../shared/types.js';
 
 export interface AudioOscillatorLike {
   type: OscillatorType;
   readonly frequency: {
     setValueAtTime(value: number, startTime: number): unknown;
+    linearRampToValueAtTime?(value: number, endTime: number): unknown;
   };
   connect(destination: AudioNode): unknown;
   start(when?: number): void;
@@ -41,7 +47,12 @@ export interface OffscreenControllerOptions {
 }
 
 export interface OffscreenAudioController {
-  play(priority: Priority, volume: number, loop?: boolean): Promise<void>;
+  play(
+    priority: Priority,
+    volume: number,
+    loop?: boolean,
+    soundProfile?: AlertProfile,
+  ): Promise<void>;
   stop(): Promise<void>;
   setFastPoll(intervalMs: number | null): number | null;
   getFastPollIntervalMs(): number | null;
@@ -49,14 +60,17 @@ export interface OffscreenAudioController {
   dispose(): Promise<void>;
   isPlaying(): boolean;
   getCurrentPriority(): Priority | null;
+  getCurrentProfile(): PlayableAlertProfile | null;
   handleMessage(message: unknown): Promise<ExtensionResponse | undefined>;
 }
 
 interface ToneStep {
   readonly freqHz: number;
+  readonly endFreqHz?: number | undefined;
   readonly offsetSec: number;
   readonly durationSec: number;
   readonly wave: OscillatorType;
+  readonly gainScale?: number | undefined;
 }
 
 interface SoundProfileSpec {
@@ -65,9 +79,9 @@ interface SoundProfileSpec {
   readonly defaultLoop: boolean;
 }
 
-const SOUND_PROFILES: Readonly<Record<Priority, SoundProfileSpec>> = {
-  1: {
-    // Urgent alternating two-tone siren (high-low-high-low)
+const SOUND_PROFILES: Readonly<Record<PlayableAlertProfile, SoundProfileSpec>> = {
+  p1_siren: {
+    // Classic alternating two-tone siren (high-low-high-low)
     steps: [
       { freqHz: 880, offsetSec: 0, durationSec: 0.22, wave: 'sawtooth' },
       { freqHz: 660, offsetSec: 0.24, durationSec: 0.22, wave: 'sawtooth' },
@@ -77,7 +91,103 @@ const SOUND_PROFILES: Readonly<Record<Priority, SoundProfileSpec>> = {
     cycleDurationMs: 1000,
     defaultLoop: true,
   },
-  2: {
+  siren_klaxon: {
+    // Two heavy low-mid brassy dual-harmonic submarine dive blasts
+    steps: [
+      {
+        freqHz: 220,
+        endFreqHz: 185,
+        offsetSec: 0,
+        durationSec: 0.42,
+        wave: 'sawtooth',
+        gainScale: 0.65,
+      },
+      {
+        freqHz: 440,
+        endFreqHz: 370,
+        offsetSec: 0,
+        durationSec: 0.42,
+        wave: 'sawtooth',
+        gainScale: 0.65,
+      },
+      {
+        freqHz: 220,
+        endFreqHz: 185,
+        offsetSec: 0.56,
+        durationSec: 0.42,
+        wave: 'sawtooth',
+        gainScale: 0.65,
+      },
+      {
+        freqHz: 440,
+        endFreqHz: 370,
+        offsetSec: 0.56,
+        durationSec: 0.42,
+        wave: 'sawtooth',
+        gainScale: 0.65,
+      },
+    ],
+    cycleDurationMs: 1300,
+    defaultLoop: true,
+  },
+  siren_european: {
+    // Crisp alternating European Hi-Lo emergency cadence
+    steps: [
+      { freqHz: 770, offsetSec: 0, durationSec: 0.28, wave: 'square' },
+      { freqHz: 580, offsetSec: 0.3, durationSec: 0.28, wave: 'square' },
+      { freqHz: 770, offsetSec: 0.6, durationSec: 0.28, wave: 'square' },
+      { freqHz: 580, offsetSec: 0.9, durationSec: 0.28, wave: 'square' },
+    ],
+    cycleDurationMs: 1200,
+    defaultLoop: true,
+  },
+  siren_wail: {
+    // Continuous rising/falling pitch sweep wail
+    steps: [
+      { freqHz: 440, endFreqHz: 1180, offsetSec: 0, durationSec: 0.72, wave: 'sawtooth' },
+      { freqHz: 1180, endFreqHz: 480, offsetSec: 0.74, durationSec: 0.76, wave: 'sawtooth' },
+    ],
+    cycleDurationMs: 1600,
+    defaultLoop: true,
+  },
+  siren_pager_beep: {
+    // 4x sharp rapid on-call pager micro-beeps
+    steps: [
+      { freqHz: 2048, offsetSec: 0, durationSec: 0.09, wave: 'square' },
+      { freqHz: 2048, offsetSec: 0.14, durationSec: 0.09, wave: 'square' },
+      { freqHz: 2048, offsetSec: 0.28, durationSec: 0.09, wave: 'square' },
+      { freqHz: 2048, offsetSec: 0.42, durationSec: 0.09, wave: 'square' },
+    ],
+    cycleDurationMs: 1100,
+    defaultLoop: true,
+  },
+  siren_radar_pulse: {
+    // Ascending urgent 3-step radar sweep pulses
+    steps: [
+      { freqHz: 523, endFreqHz: 659, offsetSec: 0, durationSec: 0.22, wave: 'triangle' },
+      { freqHz: 784, endFreqHz: 932, offsetSec: 0.28, durationSec: 0.22, wave: 'sawtooth' },
+      { freqHz: 1046, endFreqHz: 1318, offsetSec: 0.56, durationSec: 0.3, wave: 'sawtooth' },
+    ],
+    cycleDurationMs: 1400,
+    defaultLoop: true,
+  },
+  siren_airhorn: {
+    // Triple-blast stacked detuned brass chord with scaled per-voice gain
+    steps: [
+      { freqHz: 415, offsetSec: 0, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 523, offsetSec: 0, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 622, offsetSec: 0, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 415, offsetSec: 0.34, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 523, offsetSec: 0.34, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 622, offsetSec: 0.34, durationSec: 0.24, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 415, offsetSec: 0.68, durationSec: 0.48, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 523, offsetSec: 0.68, durationSec: 0.48, wave: 'sawtooth', gainScale: 0.45 },
+      { freqHz: 622, offsetSec: 0.68, durationSec: 0.48, wave: 'sawtooth', gainScale: 0.45 },
+    ],
+    cycleDurationMs: 1500,
+    defaultLoop: true,
+  },
+  p2_urgent: {
     // Urgent 3-note ascending chime
     steps: [
       { freqHz: 784, offsetSec: 0, durationSec: 0.16, wave: 'triangle' },
@@ -87,7 +197,7 @@ const SOUND_PROFILES: Readonly<Record<Priority, SoundProfileSpec>> = {
     cycleDurationMs: 1800,
     defaultLoop: true,
   },
-  3: {
+  p3_chime: {
     // Double chime
     steps: [
       { freqHz: 659, offsetSec: 0, durationSec: 0.18, wave: 'sine' },
@@ -96,13 +206,13 @@ const SOUND_PROFILES: Readonly<Record<Priority, SoundProfileSpec>> = {
     cycleDurationMs: 2500,
     defaultLoop: false,
   },
-  4: {
+  p4_ping: {
     // Single crisp ping
     steps: [{ freqHz: 587, offsetSec: 0, durationSec: 0.22, wave: 'sine' }],
     cycleDurationMs: 2500,
     defaultLoop: false,
   },
-  5: {
+  p5_subtle: {
     // Subtle low ping
     steps: [{ freqHz: 440, offsetSec: 0, durationSec: 0.18, wave: 'sine' }],
     cycleDurationMs: 2500,
@@ -146,6 +256,7 @@ export function createOffscreenAudioController(
   let fastPollIntervalMs: number | null = null;
   let playing = false;
   let currentPriority: Priority | null = null;
+  let currentProfile: PlayableAlertProfile | null = null;
   const activeOscillators = new Set<AudioOscillatorLike>();
   const activeGains = new Set<AudioGainLike>();
   const sendFastPollTick = options?.onFastPollTick ?? defaultFastPollTickSender;
@@ -191,6 +302,7 @@ export function createOffscreenAudioController(
     stopActiveNodes();
     playing = false;
     currentPriority = null;
+    currentProfile = null;
 
     if (ctx !== null) {
       const toClose = ctx;
@@ -212,22 +324,29 @@ export function createOffscreenAudioController(
   ): void => {
     stopActiveNodes();
     const baseTime = context.currentTime;
-    const peakGain = Math.max(0.0001, gainLevel * 0.35);
+    const basePeakGain = Math.max(0.0001, gainLevel * 0.35);
 
     for (const step of spec.steps) {
       const startTime = baseTime + step.offsetSec;
       const stopTime = startTime + step.durationSec;
+      const stepPeakGain = Math.max(0.0001, basePeakGain * (step.gainScale ?? 1));
 
       const osc = context.createOscillator();
       const gainNode = context.createGain();
       osc.type = step.wave;
       osc.frequency.setValueAtTime(step.freqHz, startTime);
+      if (
+        step.endFreqHz !== undefined &&
+        typeof osc.frequency.linearRampToValueAtTime === 'function'
+      ) {
+        osc.frequency.linearRampToValueAtTime(step.endFreqHz, stopTime);
+      }
 
       gainNode.gain.setValueAtTime(0.0001, startTime);
       if (typeof gainNode.gain.linearRampToValueAtTime === 'function') {
-        gainNode.gain.linearRampToValueAtTime(peakGain, startTime + 0.015);
+        gainNode.gain.linearRampToValueAtTime(stepPeakGain, startTime + 0.015);
       } else {
-        gainNode.gain.setValueAtTime(peakGain, startTime);
+        gainNode.gain.setValueAtTime(stepPeakGain, startTime);
       }
       if (typeof gainNode.gain.exponentialRampToValueAtTime === 'function') {
         gainNode.gain.exponentialRampToValueAtTime(0.0001, stopTime);
@@ -246,25 +365,33 @@ export function createOffscreenAudioController(
     }
   };
 
-  const play = async (priority: Priority, volume: number, loop?: boolean): Promise<void> => {
+  const play = async (
+    priority: Priority,
+    volume: number,
+    loop?: boolean,
+    soundProfile?: AlertProfile,
+  ): Promise<void> => {
     const normalizedVolume = clampVolume(volume);
     await stop();
 
-    if (normalizedVolume <= 0) {
+    if (soundProfile === 'none' || normalizedVolume <= 0) {
       return;
     }
 
+    const effectiveProfile: PlayableAlertProfile =
+      soundProfile ?? defaultSoundProfileForPriority(priority);
     const context = audioContextFactory();
     ctx = context;
     if (context.state === 'suspended') {
       await context.resume();
     }
 
-    const spec = SOUND_PROFILES[priority];
+    const spec = SOUND_PROFILES[effectiveProfile];
     const shouldLoop = loop ?? spec.defaultLoop;
 
     playing = true;
     currentPriority = priority;
+    currentProfile = effectiveProfile;
     scheduleBurst(context, spec, normalizedVolume);
 
     if (shouldLoop) {
@@ -327,7 +454,7 @@ export function createOffscreenAudioController(
 
     const req = parsed.data;
     if (req.type === 'PLAY_SIREN') {
-      await play(req.priority, req.volume, req.loop);
+      await play(req.priority, req.volume, req.loop, req.soundProfile);
       return { ok: true, type: 'PLAY_SIREN' };
     }
     if (req.type === 'STOP_SIREN') {
@@ -350,6 +477,7 @@ export function createOffscreenAudioController(
     dispose,
     isPlaying: () => playing,
     getCurrentPriority: () => currentPriority,
+    getCurrentProfile: () => currentProfile,
     handleMessage,
   };
 }

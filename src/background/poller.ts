@@ -1,8 +1,15 @@
 import type { ChromeAdapters } from '../shared/chrome-adapters.js';
 import { validateEventFilters, validateFilterExpression } from '../shared/filter-validator.js';
 import { redactString } from '../shared/redact.js';
+import {
+  buildEffectiveTeamAliases,
+  buildIncidentUpdatePayload,
+  resolveCurrentUserId,
+} from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
 import type {
+  CachedGroups,
+  CachedUsers,
   DiagnosticsResult,
   ErrorCategory,
   Event,
@@ -13,6 +20,7 @@ import type {
   Incident,
   IncidentNote,
   LocalIncidentRecord,
+  OcmGroup,
   PollLogEntry,
   Priority,
   ProxyConfig,
@@ -24,6 +32,7 @@ import type {
 import type { AlertManager } from './alert-manager.js';
 import {
   classifyFetchException,
+  MISSING_API_BASE_URL_MESSAGE,
   OcmApiError,
   resolveEffectiveApiBaseUrl,
   type OcmApiClient,
@@ -44,7 +53,13 @@ export const MIN_ALARM_PERIOD_SECONDS = 30;
 export const MAX_BACKOFF_SECONDS = 900;
 export const LOCAL_FLUSH_INTERVAL_MS = 60_000;
 export const QUERY_WINDOW_BUCKET_MS = 300_000;
+export const GROUPS_SYNC_STALE_MS = 30 * 60_000;
+export const GROUPS_SYNC_COOLDOWN_MS = 5 * 60_000;
+export const GROUPS_FORBIDDEN_MESSAGE =
+  'API key lacks public.groups / an.all permission; enable it in IBM OCM API Keys for automatic GUID resolution.';
+export const USERS_FORBIDDEN_MESSAGE = 'API key lacks public.users / an.all scope.';
 const EVENT_HYDRATION_CONCURRENCY = 4;
+const UUID_GROUP_QUERY_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface SecretsPatch {
   readonly apiKeyPassword?: string | undefined;
@@ -62,7 +77,11 @@ export interface PollerController {
   handleAlarm(alarmName: string): Promise<void>;
   handleFastPollTick(): Promise<void>;
   handleIdleStateChanged(state: IdleStateValue): Promise<void>;
-  ackIncident(incidentId: string): Promise<ExtensionRuntimeState>;
+  ackIncident(incidentId: string): Promise<{
+    readonly state: ExtensionRuntimeState;
+    readonly ibmUpdated: boolean;
+    readonly warning?: string | undefined;
+  }>;
   resolveIncident(incidentId: string): Promise<ExtensionRuntimeState>;
   snoozeIncident(
     incidentId: string,
@@ -105,6 +124,27 @@ export interface PollerController {
     readonly latencyMs: number;
     readonly httpStatus?: number | undefined;
     readonly message: string;
+  }>;
+  syncGroups(
+    configOverride?: ExtensionConfig,
+    secretsOverride?: SecretsPatch,
+  ): Promise<{
+    readonly cachedGroups: CachedGroups;
+    readonly latencyMs: number;
+  }>;
+  resolveGroup(
+    query: string,
+    byId?: boolean,
+  ): Promise<{
+    readonly found: boolean;
+    readonly group?: OcmGroup | undefined;
+    readonly latencyMs: number;
+    readonly httpStatus: number;
+    readonly message: string;
+  }>;
+  syncUsers(): Promise<{
+    readonly cachedUsers: CachedUsers;
+    readonly latencyMs: number;
   }>;
 }
 
@@ -200,6 +240,69 @@ function isCacheFreshForIncident(
   return cachedLastChanged === incidentLastChanged;
 }
 
+function upsertCachedGroup(existingGroups: readonly OcmGroup[], resolved: OcmGroup): OcmGroup[] {
+  let replaced = false;
+  const next: OcmGroup[] = [];
+  for (const item of existingGroups) {
+    const sameId =
+      resolved.id !== undefined &&
+      resolved.id.length > 0 &&
+      item.id !== undefined &&
+      item.id === resolved.id;
+    const sameName = item.name === resolved.name;
+    if (sameId || sameName) {
+      if (!replaced) {
+        next.push(resolved);
+        replaced = true;
+      }
+    } else {
+      next.push(item);
+    }
+  }
+  if (!replaced) {
+    next.push(resolved);
+  }
+  return next;
+}
+
+function shouldAutoSyncGroups(params: {
+  readonly cachedGroups: CachedGroups;
+  readonly manualAliases: Readonly<Record<string, string>>;
+  readonly incidents: readonly Incident[];
+  readonly lastAttemptMs: number | null;
+  readonly nowMs: number;
+}): boolean {
+  const { cachedGroups, manualAliases, incidents, lastAttemptMs, nowMs } = params;
+  if (cachedGroups.status === 'forbidden') {
+    return false;
+  }
+  if (cachedGroups.syncedAt === null) {
+    return true;
+  }
+  const parsedSyncedMs = Date.parse(cachedGroups.syncedAt);
+  if (!Number.isFinite(parsedSyncedMs) || nowMs - parsedSyncedMs >= GROUPS_SYNC_STALE_MS) {
+    return true;
+  }
+  const effectiveAliases = buildEffectiveTeamAliases(cachedGroups.groups, manualAliases);
+  const hasUnmappedActiveTeam = incidents.some((inc) => {
+    if (inc.state === 'resolved' || inc.state === 'closed') {
+      return false;
+    }
+    const team = inc.team.trim();
+    return (
+      team.length > 0 &&
+      team !== '-' &&
+      !Object.prototype.hasOwnProperty.call(effectiveAliases, team)
+    );
+  });
+  if (!hasUnmappedActiveTeam) {
+    return false;
+  }
+  const referenceAttemptMs =
+    lastAttemptMs !== null ? Math.max(lastAttemptMs, parsedSyncedMs) : parsedSyncedMs;
+  return nowMs - referenceAttemptMs >= GROUPS_SYNC_COOLDOWN_MS;
+}
+
 /**
  * Creates the MV3 Poll Orchestrator, 5s Fast-Poll Coordinator, Exponential Backoff,
  * Conditional HTTP Cache, and Watchdog controller.
@@ -218,6 +321,158 @@ export function createPollerController(params: {
   let inFlightPoll: Promise<ExtensionRuntimeState> | null = null;
   let lastPollStartedAtMs: number | null = null;
   let lastLocalFlushMs: number | null = null;
+  let lastGroupSyncAttemptMs: number | null = null;
+
+  const resolveEffectiveConfigAndSecrets = async (
+    configOverride?: ExtensionConfig,
+    secretsOverride?: SecretsPatch,
+  ): Promise<{ readonly config: ExtensionConfig; readonly secrets: ExtensionSecrets }> => {
+    const storedConfig = await storage.getConfig();
+    const storedSecrets = await storage.getSecrets(storedConfig.sessionOnlySecrets);
+    const effectiveConfig = configOverride ?? storedConfig;
+    const effectiveSecrets: ExtensionSecrets =
+      secretsOverride !== undefined
+        ? {
+            apiKeyPassword: secretsOverride.apiKeyPassword ?? storedSecrets.apiKeyPassword,
+            proxyPassword: secretsOverride.proxyPassword ?? storedSecrets.proxyPassword,
+            reverseProxyHeaders:
+              secretsOverride.reverseProxyHeaders ?? storedSecrets.reverseProxyHeaders,
+          }
+        : storedSecrets;
+    return { config: effectiveConfig, secrets: effectiveSecrets };
+  };
+
+  const syncGroupsWithCredentials = async (
+    effectiveConfig: ExtensionConfig,
+    effectiveSecrets: ExtensionSecrets,
+    previousCachedGroups?: CachedGroups,
+  ): Promise<{ readonly cachedGroups: CachedGroups; readonly latencyMs: number }> => {
+    const baseCache = previousCachedGroups ?? (await storage.getCachedGroups());
+    if (resolveEffectiveApiBaseUrl(effectiveConfig).length === 0) {
+      const nextCached: CachedGroups = {
+        groups: [...baseCache.groups],
+        syncedAt: baseCache.syncedAt,
+        status: 'error',
+        errorMessage: MISSING_API_BASE_URL_MESSAGE,
+      };
+      await storage.saveCachedGroups(nextCached);
+      return { cachedGroups: nextCached, latencyMs: 0 };
+    }
+
+    const startedAt = nowFn();
+    lastGroupSyncAttemptMs = startedAt;
+
+    try {
+      const groups = await apiClient.fetchGroups(effectiveConfig, effectiveSecrets);
+      const finishedMs = nowFn();
+      const latencyMs = Math.max(0, finishedMs - startedAt);
+      const nextCached: CachedGroups = {
+        groups: [...groups],
+        syncedAt: new Date(finishedMs).toISOString(),
+        status: 'ok',
+        errorMessage: null,
+      };
+      await storage.saveCachedGroups(nextCached);
+      return { cachedGroups: nextCached, latencyMs };
+    } catch (err: unknown) {
+      const latencyMs = Math.max(0, nowFn() - startedAt);
+      const isForbidden =
+        err instanceof OcmApiError && (err.httpStatus === 401 || err.httpStatus === 403);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const nextCached: CachedGroups = {
+        groups: [...baseCache.groups],
+        syncedAt: baseCache.syncedAt,
+        status: isForbidden ? 'forbidden' : 'error',
+        errorMessage: isForbidden
+          ? GROUPS_FORBIDDEN_MESSAGE
+          : redactString(rawMessage, collectSecretValues(effectiveSecrets)),
+      };
+      await storage.saveCachedGroups(nextCached);
+      return { cachedGroups: nextCached, latencyMs };
+    }
+  };
+
+  const syncGroups = async (
+    configOverride?: ExtensionConfig,
+    secretsOverride?: SecretsPatch,
+  ): Promise<{ readonly cachedGroups: CachedGroups; readonly latencyMs: number }> => {
+    const [{ config, secrets }, previousCachedGroups] = await Promise.all([
+      resolveEffectiveConfigAndSecrets(configOverride, secretsOverride),
+      storage.getCachedGroups(),
+    ]);
+    return syncGroupsWithCredentials(config, secrets, previousCachedGroups);
+  };
+
+  const syncUsersWithCredentials = async (
+    effectiveConfig: ExtensionConfig,
+    effectiveSecrets: ExtensionSecrets,
+    previousCachedUsers?: CachedUsers,
+  ): Promise<{ readonly cachedUsers: CachedUsers; readonly latencyMs: number }> => {
+    const baseCache = previousCachedUsers ?? (await storage.getCachedUsers());
+    if (resolveEffectiveApiBaseUrl(effectiveConfig).length === 0) {
+      const nextCached: CachedUsers = {
+        users: [...baseCache.users],
+        syncedAt: baseCache.syncedAt,
+        status: 'error',
+        errorMessage: MISSING_API_BASE_URL_MESSAGE,
+      };
+      await storage.saveCachedUsers(nextCached);
+      return { cachedUsers: nextCached, latencyMs: 0 };
+    }
+    const extraSecrets = collectSecretValues(effectiveSecrets);
+    const startedAt = nowFn();
+
+    try {
+      const users = await apiClient.fetchUsers(effectiveConfig, effectiveSecrets, true);
+      const finishedMs = nowFn();
+      const latencyMs = Math.max(0, finishedMs - startedAt);
+      const nextCached: CachedUsers = {
+        users: [...users],
+        syncedAt: new Date(finishedMs).toISOString(),
+        status: 'ok',
+        errorMessage: null,
+      };
+      await storage.saveCachedUsers(nextCached);
+      return { cachedUsers: nextCached, latencyMs };
+    } catch (err: unknown) {
+      const finishedMs = nowFn();
+      const latencyMs = Math.max(0, finishedMs - startedAt);
+      const isForbidden = err instanceof OcmApiError && err.httpStatus === 403;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const nextCached: CachedUsers = {
+        users: [...baseCache.users],
+        syncedAt: isForbidden ? new Date(finishedMs).toISOString() : baseCache.syncedAt,
+        status: isForbidden ? 'forbidden' : 'error',
+        errorMessage: isForbidden
+          ? USERS_FORBIDDEN_MESSAGE
+          : redactString(rawMessage, extraSecrets),
+      };
+      await storage.saveCachedUsers(nextCached);
+      return { cachedUsers: nextCached, latencyMs };
+    }
+  };
+
+  const maybeAutoSyncGroups = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    previousCachedGroups: CachedGroups,
+    incidents: readonly Incident[],
+    nowMs: number,
+  ): Promise<CachedGroups> => {
+    if (
+      !shouldAutoSyncGroups({
+        cachedGroups: previousCachedGroups,
+        manualAliases: config.teamAliases,
+        incidents,
+        lastAttemptMs: lastGroupSyncAttemptMs,
+        nowMs,
+      })
+    ) {
+      return previousCachedGroups;
+    }
+    const syncRes = await syncGroupsWithCredentials(config, secrets, previousCachedGroups);
+    return syncRes.cachedGroups;
+  };
 
   const schedulePollAlarm = async (delaySeconds: number): Promise<void> => {
     const alarmSeconds = Math.max(MIN_ALARM_PERIOD_SECONDS, Math.floor(delaySeconds));
@@ -315,16 +570,48 @@ export function createPollerController(params: {
     lastPollStartedAtMs = attemptStartedMs;
     const attemptIso = new Date(attemptStartedMs).toISOString();
 
-    const [config, previousIncidentsById, previousWatchdog, cachedAttributes, existingHttpCache] =
-      await Promise.all([
-        storage.getConfig(),
-        storage.getIncidentsById(),
-        storage.getWatchdogState(),
-        storage.getCachedAttributes(),
-        storage.getHttpCache(),
-      ]);
+    const [
+      config,
+      previousIncidentsById,
+      previousWatchdog,
+      cachedAttributes,
+      existingHttpCache,
+      cachedGroups,
+    ] = await Promise.all([
+      storage.getConfig(),
+      storage.getIncidentsById(),
+      storage.getWatchdogState(),
+      storage.getCachedAttributes(),
+      storage.getHttpCache(),
+      storage.getCachedGroups(),
+    ]);
     const secrets = await storage.getSecrets(config.sessionOnlySecrets);
     const extraSecrets = collectSecretValues(secrets);
+
+    if (resolveEffectiveApiBaseUrl(config).length === 0) {
+      const wasUnhealthy =
+        previousWatchdog.status !== 'healthy' || previousWatchdog.consecutiveFailures > 0;
+      const idleWatchdog: WatchdogState = {
+        ...previousWatchdog,
+        status: 'healthy',
+        consecutiveFailures: 0,
+        lastErrorCategory: null,
+        lastErrorMessage: null,
+        isPolling: false,
+        nextPollAt: null,
+      };
+      await Promise.all([
+        storage.saveWatchdogHot(idleWatchdog, wasUnhealthy),
+        syncFastPollLifecycle(config, 0),
+        ...(wasUnhealthy
+          ? [
+              alertManager.clearWatchdogNotification(),
+              alertManager.syncToolbarState(config, previousIncidentsById, idleWatchdog),
+            ]
+          : []),
+      ]);
+      return await storage.getRuntimeState();
+    }
 
     await storage.saveWatchdogHot(
       {
@@ -381,6 +668,20 @@ export function createPollerController(params: {
       }
 
       if (queryRes.notModified) {
+        const activeLocalIncidents = Object.values(previousIncidentsById).map(
+          (record) => record.incident,
+        );
+        const syncedGroups = await maybeAutoSyncGroups(
+          config,
+          secrets,
+          cachedGroups,
+          activeLocalIncidents,
+          finishMs,
+        );
+        const effectiveConfig: ExtensionConfig = {
+          ...config,
+          teamAliases: buildEffectiveTeamAliases(syncedGroups.groups, config.teamAliases),
+        };
         const shouldFlushToLocal = wasRecovering || shouldFlushCheckpoint(finishMs);
         const notModifiedWatchdog: WatchdogState = {
           status: 'healthy',
@@ -411,11 +712,15 @@ export function createPollerController(params: {
         await Promise.all([
           storage.saveWatchdogHot(notModifiedWatchdog, shouldFlushToLocal),
           storage.appendPollLogHot(logEntry, shouldFlushToLocal),
-          syncFastPollLifecycle(config, 0),
+          syncFastPollLifecycle(effectiveConfig, 0),
           ...(wasRecovering
             ? [
                 alertManager.clearWatchdogNotification(),
-                alertManager.syncToolbarState(config, previousIncidentsById, notModifiedWatchdog),
+                alertManager.syncToolbarState(
+                  effectiveConfig,
+                  previousIncidentsById,
+                  notModifiedWatchdog,
+                ),
                 schedulePollAlarm(nextDelaySeconds),
               ]
             : []),
@@ -428,17 +733,19 @@ export function createPollerController(params: {
         return await storage.getRuntimeState();
       }
 
-      const eventsByIncidentId = await hydrateEventsIfNeeded(
-        config,
-        secrets,
-        queryRes.incidents,
-        previousIncidentsById,
-      );
+      const [eventsByIncidentId, syncedGroups] = await Promise.all([
+        hydrateEventsIfNeeded(config, secrets, queryRes.incidents, previousIncidentsById),
+        maybeAutoSyncGroups(config, secrets, cachedGroups, queryRes.incidents, finishMs),
+      ]);
+      const effectiveConfig: ExtensionConfig = {
+        ...config,
+        teamAliases: buildEffectiveTeamAliases(syncedGroups.groups, config.teamAliases),
+      };
 
       const diff = evaluateIncidentDiff({
         incomingIncidents: queryRes.incidents,
         previousIncidentsById,
-        config,
+        config: effectiveConfig,
         eventsByIncidentId,
         now: finishMs,
         markMissingAsResolved: !queryRes.truncatedByPageCap && !queryRes.hitV1LimitWarning,
@@ -469,7 +776,7 @@ export function createPollerController(params: {
       let sirenPlaying = previousWatchdog.sirenPlaying;
       if (hasAlertsOrClears || incidentsChanged || wasRecovering) {
         const dispatchRes = await alertManager.dispatchAlerts(diff.alertEvents, {
-          config,
+          config: effectiveConfig,
           incidentsById: diff.nextIncidentsById,
           watchdog: healthyWatchdog,
           activeAlarmIncidentIds: diff.activeAlarmIncidentIds,
@@ -727,14 +1034,126 @@ export function createPollerController(params: {
     return storage.getRuntimeState();
   };
 
-  const ackIncident = async (incidentId: string): Promise<ExtensionRuntimeState> =>
-    updateIncidentTriage(incidentId, (existing, config, nowIso) => ({
-      ...existing,
-      triageBucket: 'acknowledged',
-      localAckedAt: existing.localAckedAt ?? nowIso,
-      localAckedBy: config.apiKeyName.trim().length > 0 ? config.apiKeyName : 'local',
-      snoozedUntil: null,
-    }));
+  const ackIncident = async (
+    incidentId: string,
+  ): Promise<{
+    readonly state: ExtensionRuntimeState;
+    readonly ibmUpdated: boolean;
+    readonly warning?: string | undefined;
+  }> => {
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const [config, incidentsById] = await Promise.all([
+      storage.getConfig(),
+      storage.getIncidentsById(),
+    ]);
+
+    const existing = incidentsById[incidentId];
+    if (existing === undefined) {
+      throw new Error(`Incident "${incidentId}" was not found in local state.`);
+    }
+
+    const fallbackAckedBy = config.apiKeyName.trim().length > 0 ? config.apiKeyName : 'local';
+
+    if (
+      config.ackBehavior.mode === 'local_only' ||
+      incidentId.startsWith(SIMULATED_INCIDENT_PREFIX)
+    ) {
+      const state = await updateIncidentTriage(incidentId, (rec, _cfg, iso) => ({
+        ...rec,
+        triageBucket: 'acknowledged',
+        localAckedAt: rec.localAckedAt ?? iso,
+        localAckedBy: fallbackAckedBy,
+        snoozedUntil: null,
+      }));
+      return { state, ibmUpdated: false };
+    }
+
+    const [cachedUsers, cachedGroups, secrets] = await Promise.all([
+      storage.getCachedUsers(),
+      storage.getCachedGroups(),
+      storage.getSecrets(config.sessionOnlySecrets),
+    ]);
+    const resolvedCurrentUser = resolveCurrentUserId(
+      config,
+      cachedUsers.users,
+      cachedGroups.groups,
+    );
+    const built = buildIncidentUpdatePayload(config.ackBehavior, resolvedCurrentUser?.userId);
+    if (!built.ok) {
+      throw new Error(built.error);
+    }
+
+    const extraSecrets = collectSecretValues(secrets);
+
+    try {
+      const apiResult = await apiClient.updateIncident(config, secrets, incidentId, built.payload);
+      const patchedIncident: Incident =
+        apiResult !== null
+          ? { ...existing.incident, ...apiResult }
+          : {
+              ...existing.incident,
+              ...(built.payload.state !== undefined ? { state: built.payload.state } : {}),
+              ...(built.payload.team !== undefined ? { team: built.payload.team } : {}),
+              ...(built.payload.owner !== undefined ? { owner: built.payload.owner } : {}),
+              lastChanged: nowIso,
+            };
+
+      const targetBucket =
+        patchedIncident.state === 'resolved' || patchedIncident.state === 'closed'
+          ? 'resolved'
+          : 'acknowledged';
+      const localAckedBy =
+        built.payload.owner !== undefined && built.payload.owner !== '-'
+          ? built.payload.owner
+          : fallbackAckedBy;
+
+      await storage.clearHttpCache();
+      const state = await updateIncidentTriage(incidentId, (rec) => ({
+        ...rec,
+        incident: patchedIncident,
+        triageBucket: targetBucket,
+        localAckedAt: rec.localAckedAt ?? nowIso,
+        localAckedBy,
+        snoozedUntil: null,
+      }));
+      return { state, ibmUpdated: true };
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const redacted = redactString(rawMsg, extraSecrets);
+      const errMessage = redacted.startsWith('IBM OCM update failed:')
+        ? redacted
+        : `IBM OCM update failed: ${redacted}`;
+
+      if (config.ackBehavior.silenceLocallyOnApiError) {
+        const state = await updateIncidentTriage(incidentId, (rec, _cfg, iso) => ({
+          ...rec,
+          triageBucket: 'acknowledged',
+          localAckedAt: rec.localAckedAt ?? iso,
+          localAckedBy: fallbackAckedBy,
+          snoozedUntil: null,
+        }));
+        return {
+          state,
+          ibmUpdated: false,
+          warning: `Silenced locally, but ${errMessage}`,
+        };
+      }
+
+      if (err instanceof OcmApiError) {
+        throw new OcmApiError({
+          message: errMessage,
+          category: err.category,
+          httpStatus: err.httpStatus,
+          endpoint: err.endpoint,
+          ...(err.errorResponse !== undefined ? { errorResponse: err.errorResponse } : {}),
+          ...(err.errors !== undefined ? { errors: err.errors } : {}),
+          cause: err,
+        });
+      }
+      throw new Error(errMessage, { cause: err });
+    }
+  };
 
   const resolveIncident = async (incidentId: string): Promise<ExtensionRuntimeState> =>
     updateIncidentTriage(incidentId, (existing, _config, nowIso) => ({
@@ -787,7 +1206,45 @@ export function createPollerController(params: {
     readonly config: ExtensionConfig;
     readonly proxyConflict?: ProxyControlLevel | undefined;
   }> => {
-    await Promise.all([storage.saveConfig(config), storage.clearHttpCache()]);
+    const [previousConfig, cachedGroups, cachedUsers] = await Promise.all([
+      storage.getConfig(),
+      storage.getCachedGroups(),
+      storage.getCachedUsers(),
+    ]);
+    const apiTargetOrCredsChanged =
+      resolveEffectiveApiBaseUrl(previousConfig) !== resolveEffectiveApiBaseUrl(config) ||
+      previousConfig.apiKeyName !== config.apiKeyName ||
+      previousConfig.sessionOnlySecrets !== config.sessionOnlySecrets;
+    const shouldResetForbiddenGroups =
+      apiTargetOrCredsChanged && cachedGroups.status === 'forbidden';
+    const shouldResetForbiddenUsers = apiTargetOrCredsChanged && cachedUsers.status === 'forbidden';
+
+    await Promise.all([
+      storage.saveConfig(config),
+      storage.clearHttpCache(),
+      ...(shouldResetForbiddenGroups
+        ? [
+            storage.saveCachedGroups({
+              ...cachedGroups,
+              status: 'idle',
+              errorMessage: null,
+            }),
+          ]
+        : []),
+      ...(shouldResetForbiddenUsers
+        ? [
+            storage.saveCachedUsers({
+              ...cachedUsers,
+              status: 'idle',
+              errorMessage: null,
+            }),
+          ]
+        : []),
+    ]);
+    if (apiTargetOrCredsChanged) {
+      lastGroupSyncAttemptMs = null;
+    }
+
     const [applyResult, incidentsById, watchdog] = await Promise.all([
       proxyManager.applyProxyConfig(config),
       storage.getIncidentsById(),
@@ -818,38 +1275,81 @@ export function createPollerController(params: {
         ? { reverseProxyHeaders: patch.reverseProxyHeaders }
         : {}),
     };
-    await Promise.all([storage.updateSecrets(cleanPatch), storage.clearHttpCache()]);
+    const [config, cachedGroups, cachedUsers] = await Promise.all([
+      storage.getConfig(),
+      storage.getCachedGroups(),
+      storage.getCachedUsers(),
+    ]);
+    const previousSecrets = await storage.getSecrets(config.sessionOnlySecrets);
+    const apiKeyChanged =
+      patch.apiKeyPassword !== undefined && patch.apiKeyPassword !== previousSecrets.apiKeyPassword;
+    const headersChanged =
+      patch.reverseProxyHeaders !== undefined &&
+      JSON.stringify(patch.reverseProxyHeaders) !==
+        JSON.stringify(previousSecrets.reverseProxyHeaders);
+    const shouldResetForbiddenGroups =
+      (apiKeyChanged || headersChanged) && cachedGroups.status === 'forbidden';
+    const shouldResetForbiddenUsers =
+      (apiKeyChanged || headersChanged) && cachedUsers.status === 'forbidden';
+
+    await Promise.all([
+      storage.updateSecrets(cleanPatch),
+      storage.clearHttpCache(),
+      ...(shouldResetForbiddenGroups
+        ? [
+            storage.saveCachedGroups({
+              ...cachedGroups,
+              status: 'idle',
+              errorMessage: null,
+            }),
+          ]
+        : []),
+      ...(shouldResetForbiddenUsers
+        ? [
+            storage.saveCachedUsers({
+              ...cachedUsers,
+              status: 'idle',
+              errorMessage: null,
+            }),
+          ]
+        : []),
+    ]);
+    if (apiKeyChanged || headersChanged) {
+      lastGroupSyncAttemptMs = null;
+    }
   };
 
   const testConnection = async (
     configOverride?: ExtensionConfig,
     secretsOverride?: SecretsPatch,
   ): Promise<DiagnosticsResult> => {
-    const storedConfig = await storage.getConfig();
-    const storedSecrets = await storage.getSecrets(storedConfig.sessionOnlySecrets);
-
-    const effectiveConfig = configOverride ?? storedConfig;
-    const effectiveSecrets: ExtensionSecrets =
-      secretsOverride !== undefined
-        ? {
-            apiKeyPassword: secretsOverride.apiKeyPassword ?? storedSecrets.apiKeyPassword,
-            proxyPassword: secretsOverride.proxyPassword ?? storedSecrets.proxyPassword,
-            reverseProxyHeaders:
-              secretsOverride.reverseProxyHeaders ?? storedSecrets.reverseProxyHeaders,
-          }
-        : storedSecrets;
+    const { config: effectiveConfig, secrets: effectiveSecrets } =
+      await resolveEffectiveConfigAndSecrets(configOverride, secretsOverride);
 
     const proxyControlStatus = await proxyManager.detectConflict();
     const result = await apiClient.testConnection(effectiveConfig, effectiveSecrets, {
       proxyControlStatus,
     });
 
-    if (result.diagnostics.ok && result.incidentAttributes !== undefined) {
-      await storage.saveCachedAttributes({
-        incidentAttributes: [...result.incidentAttributes],
-        eventAttributes: [...(result.eventAttributes ?? [])],
-        fetchedAt: new Date(nowFn()).toISOString(),
-      });
+    if (result.diagnostics.ok) {
+      if (result.incidentAttributes !== undefined) {
+        await storage.saveCachedAttributes({
+          incidentAttributes: [...result.incidentAttributes],
+          eventAttributes: [...(result.eventAttributes ?? [])],
+          fetchedAt: new Date(nowFn()).toISOString(),
+        });
+      }
+      const cachedUsers = await storage.getCachedUsers();
+      await Promise.all([
+        syncGroups(effectiveConfig, effectiveSecrets),
+        ...(cachedUsers.status !== 'forbidden'
+          ? [
+              syncUsersWithCredentials(effectiveConfig, effectiveSecrets, cachedUsers).catch(
+                () => undefined,
+              ),
+            ]
+          : []),
+      ]);
     }
 
     return result.diagnostics;
@@ -1106,6 +1606,15 @@ export function createPollerController(params: {
       };
     }
 
+    if (resolveEffectiveApiBaseUrl(config).length === 0) {
+      return {
+        valid: false,
+        matchedCount: 0,
+        latencyMs: 0,
+        message: MISSING_API_BASE_URL_MESSAGE,
+      };
+    }
+
     const secrets = await storage.getSecrets(config.sessionOnlySecrets);
     const startedAt = nowFn();
     const probeConfig: ExtensionConfig = {
@@ -1152,6 +1661,106 @@ export function createPollerController(params: {
     }
   };
 
+  const resolveGroup = async (
+    query: string,
+    byId?: boolean,
+  ): Promise<{
+    readonly found: boolean;
+    readonly group?: OcmGroup | undefined;
+    readonly latencyMs: number;
+    readonly httpStatus: number;
+    readonly message: string;
+  }> => {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      return {
+        found: false,
+        latencyMs: 0,
+        httpStatus: 400,
+        message: 'Group ID or exact name is required.',
+      };
+    }
+
+    const [config, previousCachedGroups] = await Promise.all([
+      storage.getConfig(),
+      storage.getCachedGroups(),
+    ]);
+    if (resolveEffectiveApiBaseUrl(config).length === 0) {
+      return {
+        found: false,
+        latencyMs: 0,
+        httpStatus: 0,
+        message: MISSING_API_BASE_URL_MESSAGE,
+      };
+    }
+    const secrets = await storage.getSecrets(config.sessionOnlySecrets);
+    const extraSecrets = collectSecretValues(secrets);
+    const preferId = byId ?? UUID_GROUP_QUERY_REGEX.test(trimmed);
+    const startedAt = nowFn();
+
+    try {
+      let resolved = await apiClient.fetchGroupByIdentifier(config, secrets, trimmed, preferId);
+      if (resolved === null && byId === undefined) {
+        resolved = await apiClient.fetchGroupByIdentifier(config, secrets, trimmed, !preferId);
+      }
+      const latencyMs = Math.max(0, nowFn() - startedAt);
+      if (resolved === null) {
+        return {
+          found: false,
+          latencyMs,
+          httpStatus: 404,
+          message: 'Group not found in IBM On-Call Manager (404).',
+        };
+      }
+
+      const mergedGroups = upsertCachedGroup(previousCachedGroups.groups, resolved);
+      await storage.saveCachedGroups({
+        groups: mergedGroups,
+        syncedAt: previousCachedGroups.syncedAt,
+        status: previousCachedGroups.status,
+        ...(previousCachedGroups.errorMessage !== undefined
+          ? { errorMessage: previousCachedGroups.errorMessage }
+          : {}),
+      });
+
+      const displayLabel =
+        resolved.label !== undefined && resolved.label.trim().length > 0
+          ? `${resolved.label.trim()} (${resolved.name})`
+          : resolved.name;
+      return {
+        found: true,
+        group: resolved,
+        latencyMs,
+        httpStatus: 200,
+        message: `Resolved group ${displayLabel} · ${String(latencyMs)}ms`,
+      };
+    } catch (err: unknown) {
+      const latencyMs = Math.max(0, nowFn() - startedAt);
+      const httpStatus = err instanceof OcmApiError && err.httpStatus !== null ? err.httpStatus : 0;
+      const message =
+        httpStatus === 401 || httpStatus === 403
+          ? GROUPS_FORBIDDEN_MESSAGE
+          : redactString(err instanceof Error ? err.message : String(err), extraSecrets);
+      return {
+        found: false,
+        latencyMs,
+        httpStatus,
+        message,
+      };
+    }
+  };
+
+  const syncUsers = async (): Promise<{
+    readonly cachedUsers: CachedUsers;
+    readonly latencyMs: number;
+  }> => {
+    const [{ config, secrets }, previousCachedUsers] = await Promise.all([
+      resolveEffectiveConfigAndSecrets(),
+      storage.getCachedUsers(),
+    ]);
+    return syncUsersWithCredentials(config, secrets, previousCachedUsers);
+  };
+
   return {
     initialize,
     ensurePollAlarm,
@@ -1173,5 +1782,8 @@ export function createPollerController(params: {
     toggleLowUrgencyMute,
     toggleShiftStatus,
     validateFilter,
+    syncGroups,
+    resolveGroup,
+    syncUsers,
   };
 }

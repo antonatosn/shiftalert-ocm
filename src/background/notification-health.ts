@@ -26,6 +26,7 @@ export interface NotificationHealthMonitor {
 function buildHealthIssues(params: {
   readonly chromePermissionLevel: NotificationPermissionLevel;
   readonly hasNotificationsPermission: boolean;
+  readonly isBaseUrlConfigured: boolean;
   readonly hasHostPermission: boolean;
   readonly originLabel: string;
   readonly desktopDeliveryStatus: DesktopDeliveryStatus;
@@ -37,7 +38,9 @@ function buildHealthIssues(params: {
   if (params.chromePermissionLevel === 'denied') {
     issues.push('Chrome notification permission is set to "denied" for this extension.');
   }
-  if (!params.hasHostPermission) {
+  if (!params.isBaseUrlConfigured) {
+    issues.push('API Base URL is not configured yet (Options -> Connection & Shift).');
+  } else if (!params.hasHostPermission) {
     issues.push(`Host permission is not granted for API origin (${params.originLabel}).`);
   }
   if (params.desktopDeliveryStatus === 'blocked_suspected') {
@@ -75,7 +78,8 @@ export function createNotificationHealthMonitor(
     ]);
 
     const effectiveBaseUrl = resolveEffectiveApiBaseUrl(config);
-    const originPattern = toChromeOriginPattern(effectiveBaseUrl);
+    const isBaseUrlConfigured = effectiveBaseUrl.trim().length > 0;
+    const originPattern = isBaseUrlConfigured ? toChromeOriginPattern(effectiveBaseUrl) : null;
     const hasHostPermission =
       originPattern !== null
         ? await adapters.permissions.contains({ origins: [originPattern] })
@@ -93,6 +97,7 @@ export function createNotificationHealthMonitor(
     const issues = buildHealthIssues({
       chromePermissionLevel: permLevel,
       hasNotificationsPermission: hasNotificationsPerm,
+      isBaseUrlConfigured,
       hasHostPermission,
       originLabel: originPattern ?? effectiveBaseUrl,
       desktopDeliveryStatus,

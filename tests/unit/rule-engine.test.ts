@@ -75,12 +75,12 @@ describe('evaluateCondition', () => {
 
     const ownedActive: RuleIncidentLike = {
       ...BASE_INCIDENT,
-      owner: 'anton.k',
+      owner: 'john.doe',
       closedOwner: '-',
       state: 'assignedToIndividual',
     };
     expect(
-      evaluateCondition(ownedActive, { field: 'user', operator: 'is', value: 'anton.k' }),
+      evaluateCondition(ownedActive, { field: 'user', operator: 'is', value: 'john.doe' }),
     ).toBe(true);
     expect(evaluateCondition(ownedActive, { field: 'user', operator: 'is', value: '-' })).toBe(
       false,
@@ -89,10 +89,10 @@ describe('evaluateCondition', () => {
     const closedInc: RuleIncidentLike = {
       ...BASE_INCIDENT,
       owner: '-',
-      closedOwner: 'nikos',
+      closedOwner: 'jane.doe',
       state: 'closed',
     };
-    expect(evaluateCondition(closedInc, { field: 'user', operator: 'is', value: 'nikos' })).toBe(
+    expect(evaluateCondition(closedInc, { field: 'user', operator: 'is', value: 'jane.doe' })).toBe(
       true,
     );
   });
@@ -546,7 +546,7 @@ describe('evaluateRuleGroup & evaluateRules', () => {
         scheme,
         proxyHost: '127.0.0.1',
         proxyPort: 1080,
-        targetHosts: ['oncallmanager.ibm.com'],
+        targetHosts: ['ocm.example.com'],
       }).proxyDirective,
     ).toBe('SOCKS5 127.0.0.1:1080');
   });

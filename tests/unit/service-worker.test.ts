@@ -18,7 +18,7 @@ import type {
   ChromeWindowsAdapter,
   HttpClient,
 } from '../../src/shared/chrome-adapters.js';
-import { createDefaultConfig } from '../../src/shared/schemas.js';
+import { createDefaultAckBehavior, createDefaultConfig } from '../../src/shared/schemas.js';
 import type { Incident } from '../../src/shared/types.js';
 
 function createMemoryArea(): ChromeStorageAreaAdapter {
@@ -213,12 +213,64 @@ function createSwAdapters(incident: Incident) {
             ),
           );
         }
+        if (url.endsWith('/groups/v1')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: '99999999-1111-2222-3333-444444444444',
+                  name: 'edge_sre',
+                  label: 'Edge SRE',
+                  users: ['oncall@example.com'],
+                },
+              ]),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.includes('/groups/v1/edge_sre')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: '99999999-1111-2222-3333-444444444444',
+                name: 'edge_sre',
+                label: 'Edge SRE',
+                users: ['oncall@example.com'],
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.includes('/groups/v1/missing-group')) {
+          return Promise.resolve(new Response('Not found', { status: 404 }));
+        }
+        if (url.includes('/users/v1')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: 'john.doe@example.com',
+                  fullName: 'John Doe',
+                  emailAddress: 'john.doe@example.com',
+                  groups: ['99999999-1111-2222-3333-444444444444'],
+                  roles: ['operator'],
+                },
+              ]),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.includes('/incimgmt/v1/')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ ...incident, state: 'inProgress' }), { status: 200 }),
+          );
+        }
         return Promise.resolve(new Response(JSON.stringify(incident), { status: 200 }));
       }),
     },
   };
 
-  return { adapters, createTab };
+  return { adapters, createTab, sendMessage };
 }
 
 describe('service-worker', () => {
@@ -228,7 +280,7 @@ describe('service-worker', () => {
 
   it('handles every ExtensionRequest variant exhaustively and validates malformed messages', async () => {
     const inc = makeIncident();
-    const { adapters } = createSwAdapters(inc);
+    const { adapters, sendMessage } = createSwAdapters(inc);
     const app = createServiceWorkerApp({ adapters, now: () => 1_764_410_400_000 });
 
     const invalidRes = await app.handleRequest({ type: 'NON_EXISTENT' });
@@ -244,7 +296,11 @@ describe('service-worker', () => {
 
     const cfgUpdate = await app.handleRequest({
       type: 'UPDATE_CONFIG',
-      config: { ...createDefaultConfig(), apiKeyName: 'ops' },
+      config: {
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm.example.com/api',
+        apiKeyName: 'ops',
+      },
     });
     expect(cfgUpdate).toMatchObject({ ok: true, type: 'UPDATE_CONFIG' });
 
@@ -301,7 +357,7 @@ describe('service-worker', () => {
     ).toMatchObject({ ok: true, type: 'SNOOZE_INCIDENT', incidentId: VALID_UUID });
 
     expect(await app.handleRequest({ type: 'ACK_INCIDENT', incidentId: VALID_UUID })).toMatchObject(
-      { ok: true, type: 'ACK_INCIDENT', incidentId: VALID_UUID },
+      { ok: true, type: 'ACK_INCIDENT', incidentId: VALID_UUID, ibmUpdated: false },
     );
 
     expect(
@@ -326,8 +382,21 @@ describe('service-worker', () => {
     });
 
     expect(
-      await app.handleRequest({ type: 'PLAY_SIREN', priority: 2, volume: 0.7, loop: false }),
+      await app.handleRequest({
+        type: 'PLAY_SIREN',
+        priority: 2,
+        soundProfile: 'siren_wail',
+        volume: 0.7,
+        loop: false,
+      }),
     ).toEqual({ ok: true, type: 'PLAY_SIREN' });
+    expect(sendMessage).toHaveBeenCalledWith({
+      type: 'PLAY_SIREN',
+      priority: 2,
+      volume: 0.7,
+      loop: false,
+      soundProfile: 'siren_wail',
+    });
 
     expect(await app.handleRequest({ type: 'STOP_SIREN' })).toEqual({
       ok: true,
@@ -380,16 +449,145 @@ describe('service-worker', () => {
       matchedCount: 1,
       httpStatus: 200,
     });
+
+    expect(await app.handleRequest({ type: 'SYNC_GROUPS' })).toMatchObject({
+      ok: true,
+      type: 'SYNC_GROUPS',
+      cachedGroups: {
+        status: 'ok',
+        groups: [{ name: 'edge_sre', label: 'Edge SRE' }],
+      },
+    });
+
+    expect(
+      await app.handleRequest({ type: 'RESOLVE_GROUP', query: 'edge_sre', byId: false }),
+    ).toMatchObject({
+      ok: true,
+      type: 'RESOLVE_GROUP',
+      found: true,
+      httpStatus: 200,
+      group: { name: 'edge_sre', label: 'Edge SRE' },
+    });
+
+    expect(
+      await app.handleRequest({ type: 'RESOLVE_GROUP', query: 'missing-group', byId: false }),
+    ).toMatchObject({
+      ok: true,
+      type: 'RESOLVE_GROUP',
+      found: false,
+      httpStatus: 404,
+    });
+
+    expect(await app.handleRequest({ type: 'SYNC_USERS' })).toMatchObject({
+      ok: true,
+      type: 'SYNC_USERS',
+      cachedUsers: {
+        status: 'ok',
+        users: [{ id: 'john.doe@example.com', fullName: 'John Doe' }],
+      },
+    });
+
+    await app.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+      },
+    });
+    expect(await app.handleRequest({ type: 'ACK_INCIDENT', incidentId: VALID_UUID })).toMatchObject(
+      {
+        ok: true,
+        type: 'ACK_INCIDENT',
+        incidentId: VALID_UUID,
+        ibmUpdated: true,
+      },
+    );
+
+    // Strict IBM failure returns { ok: false } and notification button click swallows safely
+    const failingAdapters = createSwAdapters(inc);
+    const strictFetch = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.includes('/incimgmt/v1/')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: 'Transition denied' }), { status: 409 }),
+        );
+      }
+      if (url.includes('/incidentquery/v2')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ incidents: [inc], hasMore: false }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+    const strictApp = createServiceWorkerApp({
+      adapters: { ...failingAdapters.adapters, http: { fetch: strictFetch } },
+    });
+    await strictApp.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+        silenceLocallyOnApiError: false,
+      },
+    });
+    await strictApp.poller.pollNow();
+    const strictAckRes = await strictApp.handleRequest({
+      type: 'ACK_INCIDENT',
+      incidentId: VALID_UUID,
+    });
+    expect(strictAckRes.ok).toBe(false);
+    if (!strictAckRes.ok) {
+      expect(strictAckRes.code).toBe('unknown');
+      expect(strictAckRes.error).toContain('Bad state transition');
+    }
+    await expect(
+      strictApp.handleNotificationButtonClick(`ocm-incident:${VALID_UUID}`, 0),
+    ).resolves.toBeUndefined();
+
+    await strictApp.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+        silenceLocallyOnApiError: true,
+      },
+    });
+    const fallbackAckRes = await strictApp.handleRequest({
+      type: 'ACK_INCIDENT',
+      incidentId: VALID_UUID,
+    });
+    expect(fallbackAckRes).toMatchObject({
+      ok: true,
+      type: 'ACK_INCIDENT',
+      incidentId: VALID_UUID,
+      ibmUpdated: false,
+    });
+    if (fallbackAckRes.ok && fallbackAckRes.type === 'ACK_INCIDENT') {
+      expect(fallbackAckRes.warning).toContain('Silenced locally');
+    }
   });
 
   it('handles notification clicks/buttons and synchronously registers all MV3 top-level listeners', async () => {
     const inc = makeIncident();
     const { adapters, createTab } = createSwAdapters(inc);
     const app = createServiceWorkerApp({ adapters });
+    await app.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+    });
     await app.poller.pollNow();
 
     await app.handleNotificationButtonClick(`ocm-incident:${VALID_UUID}`, 1);
-    expect(createTab).toHaveBeenCalledWith(`https://oncallmanager.ibm.com/incidents/${VALID_UUID}`);
+    expect(createTab).toHaveBeenCalledWith(`https://ocm.example.com/incidents/${VALID_UUID}`);
 
     await app.handleNotificationButtonClick(`ocm-incident:${VALID_UUID}`, 0);
     const stateAfterAck = await app.storage.getRuntimeState();
@@ -407,6 +605,12 @@ describe('service-worker', () => {
         list.push(fn);
         listeners[name] = list;
       }),
+      hasListener: vi.fn((fn: (...args: never[]) => unknown) =>
+        (listeners[name] ?? []).includes(fn),
+      ),
+      removeListener: vi.fn((fn: (...args: never[]) => unknown) => {
+        listeners[name] = (listeners[name] ?? []).filter((entry) => entry !== fn);
+      }),
     });
 
     const mockChrome = {
@@ -423,6 +627,11 @@ describe('service-worker', () => {
         onPermissionLevelChanged: makeEvent('onPermissionLevelChanged'),
       },
       idle: { onStateChanged: makeEvent('onStateChanged') },
+      permissions: {
+        getAll: vi.fn(() => Promise.resolve({ origins: ['https://ocm.example.com/*'] })),
+        onAdded: makeEvent('onPermAdded'),
+        onRemoved: makeEvent('onPermRemoved'),
+      },
       webRequest: {
         onAuthRequired: makeEvent('onAuthRequired'),
         onCompleted: makeEvent('onCompleted'),
@@ -440,10 +649,15 @@ describe('service-worker', () => {
     expect(listeners['onClosed']).toHaveLength(1);
     expect(listeners['onPermissionLevelChanged']).toHaveLength(1);
     expect(listeners['onStateChanged']).toHaveLength(1);
-    expect(listeners['onAuthRequired']).toHaveLength(1);
-    expect(listeners['onCompleted']).toHaveLength(1);
-    expect(listeners['onErrorOccurred']).toHaveLength(1);
+    expect(listeners['onPermAdded']).toHaveLength(1);
+    expect(listeners['onPermRemoved']).toHaveLength(1);
     expect(listeners['onMessage']).toHaveLength(1);
+
+    await vi.waitFor(() => {
+      expect(listeners['onAuthRequired']).toHaveLength(1);
+      expect(listeners['onCompleted']).toHaveLength(1);
+      expect(listeners['onErrorOccurred']).toHaveLength(1);
+    });
 
     const onMsg = listeners['onMessage']?.[0] as
       | ((
@@ -501,7 +715,11 @@ describe('service-worker', () => {
       requestId: 'r-1',
     });
 
-    await app.poller.updateConfig({ ...createDefaultConfig(), apiKeyName: 'ops-user' });
+    await app.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+    });
     await app.initializeOnLifecycleEvent(true);
     await app.handleNotificationButtonClick(WATCHDOG_NOTIFICATION_ID, 0);
     await app.handleNotificationClick('unrelated-notification-id');
@@ -513,9 +731,228 @@ describe('service-worker', () => {
     });
     expect(errRes).toMatchObject({ ok: false, code: 'unknown' });
 
+    const unconfiguredAdapters = createSwAdapters(inc);
+    const unconfiguredFetch = vi.fn<HttpClient['fetch']>(() => {
+      throw new Error('fetch should not run');
+    });
+    const unconfiguredApp = createServiceWorkerApp({
+      adapters: { ...unconfiguredAdapters.adapters, http: { fetch: unconfiguredFetch } },
+    });
+    await unconfiguredApp.poller.updateConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: '',
+      apiKeyName: 'ops-user',
+    });
+    await unconfiguredApp.initializeOnLifecycleEvent(true);
+    expect(unconfiguredFetch).not.toHaveBeenCalled();
+
     vi.resetModules();
     vi.stubGlobal('chrome', mockChrome);
     await import('../../src/background/service-worker.js');
     expect(listeners['onInstalled']?.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('does not register webRequest listeners when permissions.getAll has zero granted origins or is absent', async () => {
+    const inc = makeIncident();
+    const { adapters } = createSwAdapters(inc);
+    const app = createServiceWorkerApp({ adapters });
+
+    const makeSpyEvent = () => {
+      const fns: ((...args: never[]) => unknown)[] = [];
+      const addListener = vi.fn((fn: (...args: never[]) => unknown) => {
+        fns.push(fn);
+      });
+      const hasListener = vi.fn((fn: (...args: never[]) => unknown) => fns.includes(fn));
+      const removeListener = vi.fn((fn: (...args: never[]) => unknown) => {
+        const idx = fns.indexOf(fn);
+        if (idx >= 0) {
+          fns.splice(idx, 1);
+        }
+      });
+      return { addListener, hasListener, removeListener, fns };
+    };
+
+    const onAuthReq = makeSpyEvent();
+    const onComp = makeSpyEvent();
+    const onErrOcc = makeSpyEvent();
+    const getAllSpy = vi.fn(() => Promise.resolve({ origins: [] as string[] }));
+
+    const mockChromeEmpty = {
+      runtime: {
+        onInstalled: makeSpyEvent(),
+        onStartup: makeSpyEvent(),
+        onMessage: makeSpyEvent(),
+      },
+      alarms: { onAlarm: makeSpyEvent() },
+      notifications: {
+        onClicked: makeSpyEvent(),
+        onButtonClicked: makeSpyEvent(),
+        onClosed: makeSpyEvent(),
+        onPermissionLevelChanged: makeSpyEvent(),
+      },
+      idle: { onStateChanged: makeSpyEvent() },
+      permissions: {
+        getAll: getAllSpy,
+        onAdded: makeSpyEvent(),
+        onRemoved: makeSpyEvent(),
+      },
+      webRequest: {
+        onAuthRequired: onAuthReq,
+        onCompleted: onComp,
+        onErrorOccurred: onErrOcc,
+      },
+    } as unknown as typeof chrome;
+
+    registerServiceWorkerListeners(mockChromeEmpty, app);
+    await vi.waitFor(() => {
+      expect(getAllSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(onAuthReq.addListener).not.toHaveBeenCalled();
+    expect(onComp.addListener).not.toHaveBeenCalled();
+    expect(onErrOcc.addListener).not.toHaveBeenCalled();
+
+    // Missing permissions.getAll API returns cleanly without throwing or registering
+    const mockChromeNoPerms = {
+      ...mockChromeEmpty,
+      permissions: undefined,
+    } as unknown as typeof chrome;
+    registerServiceWorkerListeners(mockChromeNoPerms, app);
+    await Promise.resolve();
+    expect(onAuthReq.addListener).not.toHaveBeenCalled();
+  });
+
+  it('registers scoped webRequest listeners for granted origins and re-syncs dynamically on onAdded / onRemoved', async () => {
+    const inc = makeIncident();
+    const { adapters } = createSwAdapters(inc);
+    const app = createServiceWorkerApp({ adapters });
+
+    const handleAuthSpy = vi
+      .spyOn(app.proxyManager, 'handleAuthRequired')
+      .mockResolvedValue({ authCredentials: { username: 'p', password: 's' } });
+    const clearAuthSpy = vi.spyOn(app.proxyManager, 'clearAuthAttempt');
+
+    const makeSpyEvent = () => {
+      const fns: ((...args: never[]) => unknown)[] = [];
+      const addListener = vi.fn((fn: (...args: never[]) => unknown) => {
+        fns.push(fn);
+      });
+      const hasListener = vi.fn((fn: (...args: never[]) => unknown) => fns.includes(fn));
+      const removeListener = vi.fn((fn: (...args: never[]) => unknown) => {
+        const idx = fns.indexOf(fn);
+        if (idx >= 0) {
+          fns.splice(idx, 1);
+        }
+      });
+      return { addListener, hasListener, removeListener, fns };
+    };
+
+    const onAuthReq = makeSpyEvent();
+    const onComp = makeSpyEvent();
+    const onErrOcc = makeSpyEvent();
+    const onAdded = makeSpyEvent();
+    const onRemoved = makeSpyEvent();
+
+    let grantedOrigins: string[] = ['https://ocm.example.com/*'];
+    const getAllSpy = vi.fn(() => Promise.resolve({ origins: grantedOrigins }));
+
+    const mockChromeDynamic = {
+      runtime: {
+        onInstalled: makeSpyEvent(),
+        onStartup: makeSpyEvent(),
+        onMessage: makeSpyEvent(),
+      },
+      alarms: { onAlarm: makeSpyEvent() },
+      notifications: {
+        onClicked: makeSpyEvent(),
+        onButtonClicked: makeSpyEvent(),
+        onClosed: makeSpyEvent(),
+        onPermissionLevelChanged: makeSpyEvent(),
+      },
+      idle: { onStateChanged: makeSpyEvent() },
+      permissions: {
+        getAll: getAllSpy,
+        onAdded,
+        onRemoved,
+      },
+      webRequest: {
+        onAuthRequired: onAuthReq,
+        onCompleted: onComp,
+        onErrorOccurred: onErrOcc,
+      },
+    } as unknown as typeof chrome;
+
+    registerServiceWorkerListeners(mockChromeDynamic, app);
+
+    await vi.waitFor(() => {
+      expect(onAuthReq.addListener).toHaveBeenCalledTimes(1);
+    });
+    expect(onAuthReq.addListener).toHaveBeenLastCalledWith(
+      expect.any(Function),
+      { urls: ['https://ocm.example.com/*'] },
+      ['asyncBlocking'],
+    );
+    expect(onComp.addListener).toHaveBeenLastCalledWith(expect.any(Function), {
+      urls: ['https://ocm.example.com/*'],
+    });
+    expect(onErrOcc.addListener).toHaveBeenLastCalledWith(expect.any(Function), {
+      urls: ['https://ocm.example.com/*'],
+    });
+
+    // Verify delegation to proxyManager
+    const registeredAuth = onAuthReq.fns[0] as
+      | ((
+          details: chrome.webRequest.OnAuthRequiredDetails,
+          cb?: (res: chrome.webRequest.BlockingResponse) => void,
+        ) => unknown)
+      | undefined;
+    const authCb = vi.fn();
+    registeredAuth?.(
+      { requestId: 'req-dyn-1', isProxy: true } as chrome.webRequest.OnAuthRequiredDetails,
+      authCb,
+    );
+    await vi.waitFor(() => {
+      expect(handleAuthSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId: 'req-dyn-1', isProxy: true }),
+      );
+      expect(authCb).toHaveBeenCalledWith({ authCredentials: { username: 'p', password: 's' } });
+    });
+
+    const registeredComp = onComp.fns[0] as ((d: { requestId: string }) => void) | undefined;
+    const registeredErr = onErrOcc.fns[0] as ((d: { requestId: string }) => void) | undefined;
+    registeredComp?.({ requestId: 'req-dyn-1' });
+    registeredErr?.({ requestId: 'req-dyn-2' });
+    expect(clearAuthSpy).toHaveBeenCalledWith('req-dyn-1');
+    expect(clearAuthSpy).toHaveBeenCalledWith('req-dyn-2');
+
+    // Grant new host via permissions.onAdded -> detaches old & re-registers with updated urls
+    grantedOrigins = ['https://ocm.example.com/*', 'https://relay.internal/*'];
+    const permAddedCb = onAdded.fns[0] as ((p: chrome.permissions.Permissions) => void) | undefined;
+    permAddedCb?.({ origins: ['https://relay.internal/*'] });
+    await vi.waitFor(() => {
+      expect(onAuthReq.addListener).toHaveBeenCalledTimes(2);
+    });
+    expect(onAuthReq.removeListener).toHaveBeenCalledTimes(1);
+    expect(onComp.removeListener).toHaveBeenCalledTimes(1);
+    expect(onErrOcc.removeListener).toHaveBeenCalledTimes(1);
+    expect(onAuthReq.addListener).toHaveBeenLastCalledWith(
+      expect.any(Function),
+      { urls: ['https://ocm.example.com/*', 'https://relay.internal/*'] },
+      ['asyncBlocking'],
+    );
+
+    // Revoke all hosts via permissions.onRemoved -> removes all listeners and does not re-add
+    grantedOrigins = [];
+    const permRemovedCb = onRemoved.fns[0] as
+      ((p: chrome.permissions.Permissions) => void) | undefined;
+    permRemovedCb?.({ origins: ['https://ocm.example.com/*', 'https://relay.internal/*'] });
+    await vi.waitFor(() => {
+      expect(onAuthReq.removeListener).toHaveBeenCalledTimes(2);
+    });
+    expect(onComp.removeListener).toHaveBeenCalledTimes(2);
+    expect(onErrOcc.removeListener).toHaveBeenCalledTimes(2);
+    expect(onAuthReq.addListener).toHaveBeenCalledTimes(2);
+    expect(onAuthReq.fns).toHaveLength(0);
+    expect(onComp.fns).toHaveLength(0);
+    expect(onErrOcc.fns).toHaveLength(0);
   });
 });

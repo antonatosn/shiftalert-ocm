@@ -1,5 +1,11 @@
-import { useMemo, useState } from 'react';
-import type { DiagnosticsResult, ExtensionConfig } from '../../shared/types.js';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { deriveIncidentWebUrlTemplate, inferUserFromApiKey } from '../../shared/schemas.js';
+import type {
+  CachedGroups,
+  CachedUsers,
+  DiagnosticsResult,
+  ExtensionConfig,
+} from '../../shared/types.js';
 import { sendExtensionRequest } from '../runtime-client.js';
 import type { DraftSecretsState } from './OptionsApp.js';
 
@@ -8,9 +14,12 @@ export interface ConnectionTabProps {
   readonly draftSecrets: DraftSecretsState;
   readonly hasApiKeyPassword: boolean;
   readonly cachedAttributeCount: number;
+  readonly cachedGroups: CachedGroups;
+  readonly cachedUsers: CachedUsers;
   readonly onChangeConfig: (updater: (prev: ExtensionConfig) => ExtensionConfig) => void;
   readonly onChangeSecrets: (updater: (prev: DraftSecretsState) => DraftSecretsState) => void;
   readonly onAttributesSynced: () => void;
+  readonly onUsersSynced: (cachedUsers: CachedUsers) => void;
 }
 
 const POLL_INTERVAL_OPTIONS: readonly { readonly seconds: number; readonly label: string }[] = [
@@ -31,13 +40,21 @@ const LOOKBACK_WINDOW_OPTIONS: readonly { readonly hours: number; readonly label
   { hours: 720, label: '720h (30 days, max)' },
 ];
 
-function isValidHttpUrl(value: string): boolean {
+function deriveOriginPattern(value: string): string | null {
   try {
     const parsed = new URL(value.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return `${parsed.origin}/*`;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function getChromePermissions(): typeof chrome.permissions | undefined {
+  const maybeChrome = (globalThis as { readonly chrome?: Partial<typeof chrome> }).chrome;
+  return maybeChrome?.permissions;
 }
 
 /**
@@ -48,16 +65,105 @@ export function ConnectionTab({
   draftSecrets,
   hasApiKeyPassword,
   cachedAttributeCount,
+  cachedGroups,
+  cachedUsers,
   onChangeConfig,
   onChangeSecrets,
   onAttributesSynced,
+  onUsersSynced,
 }: ConnectionTabProps) {
   const [showApiPassword, setShowApiPassword] = useState<boolean>(false);
   const [isTestingConnection, setIsTestingConnection] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<DiagnosticsResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  const [isSyncingUsers, setIsSyncingUsers] = useState<boolean>(false);
+  const [connUsersFeedback, setConnUsersFeedback] = useState<{
+    readonly ok: boolean;
+    readonly warn?: boolean;
+    readonly message: string;
+  } | null>(null);
+  const [isWebUrlLinked, setIsWebUrlLinked] = useState<boolean>(() => {
+    const tpl = config.incidentWebUrlTemplate.trim();
+    return tpl.length === 0 || tpl === deriveIncidentWebUrlTemplate(config.apiBaseUrl);
+  });
+  const isWebUrlLinkedRef = useRef<boolean>(isWebUrlLinked);
+  const [apiPermissionRecord, setApiPermissionRecord] = useState<{
+    readonly origin: string;
+    readonly state: 'granted' | 'missing' | 'denied' | 'unavailable';
+  } | null>(null);
 
-  const apiUrlValid = useMemo(() => isValidHttpUrl(config.apiBaseUrl), [config.apiBaseUrl]);
+  const updateWebUrlLinked = (next: boolean): void => {
+    isWebUrlLinkedRef.current = next;
+    setIsWebUrlLinked(next);
+  };
+
+  const apiUrlBlank = config.apiBaseUrl.trim().length === 0;
+  const apiOriginPattern = useMemo(
+    () => deriveOriginPattern(config.apiBaseUrl),
+    [config.apiBaseUrl],
+  );
+  const apiUrlValid = apiOriginPattern !== null;
+
+  useEffect(() => {
+    if (apiOriginPattern === null) {
+      return;
+    }
+    const permissions = getChromePermissions();
+    if (permissions === undefined || typeof permissions.contains !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    void permissions
+      .contains({ origins: [apiOriginPattern] })
+      .then((granted) => {
+        if (!cancelled) {
+          setApiPermissionRecord({
+            origin: apiOriginPattern,
+            state: granted ? 'granted' : 'missing',
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setApiPermissionRecord({
+            origin: apiOriginPattern,
+            state: 'unavailable',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiOriginPattern]);
+
+  const apiPermissionState: 'unknown' | 'granted' | 'missing' | 'denied' | 'unavailable' =
+    apiOriginPattern === null
+      ? 'unknown'
+      : apiPermissionRecord?.origin === apiOriginPattern
+        ? apiPermissionRecord.state
+        : getChromePermissions()?.contains === undefined
+          ? 'unavailable'
+          : 'unknown';
+
+  const handleRequestApiPermission = async (): Promise<void> => {
+    if (apiOriginPattern === null) {
+      return;
+    }
+    const permissions = getChromePermissions();
+    if (permissions === undefined || typeof permissions.request !== 'function') {
+      setApiPermissionRecord({ origin: apiOriginPattern, state: 'unavailable' });
+      return;
+    }
+    try {
+      const granted = await permissions.request({ origins: [apiOriginPattern] });
+      setApiPermissionRecord({
+        origin: apiOriginPattern,
+        state: granted ? 'granted' : 'denied',
+      });
+    } catch {
+      setApiPermissionRecord({ origin: apiOriginPattern, state: 'denied' });
+    }
+  };
 
   const pollOptions = useMemo(() => {
     const hasCurrent = POLL_INTERVAL_OPTIONS.some((o) => o.seconds === config.pollIntervalSeconds);
@@ -86,6 +192,63 @@ export function ConnectionTab({
       },
     ];
   }, [config.lookbackHours]);
+
+  const inferredUser = useMemo(
+    () => inferUserFromApiKey(config.apiKeyName, cachedUsers.users, cachedGroups.groups),
+    [config.apiKeyName, cachedUsers.users, cachedGroups.groups],
+  );
+
+  const handleSyncUsers = async (): Promise<void> => {
+    setIsSyncingUsers(true);
+    setConnUsersFeedback(null);
+    try {
+      const res = await sendExtensionRequest({ type: 'SYNC_USERS' });
+      if (!res.ok) {
+        setConnUsersFeedback({ ok: false, message: `Error: ${res.error}` });
+        return;
+      }
+      if (res.type === 'SYNC_USERS') {
+        onUsersSynced(res.cachedUsers);
+        const nextInferred = inferUserFromApiKey(
+          config.apiKeyName,
+          res.cachedUsers.users,
+          cachedGroups.groups,
+        );
+        if (nextInferred !== null) {
+          onChangeConfig((prev) =>
+            prev.currentUserId.trim() === ''
+              ? { ...prev, currentUserId: nextInferred.userId }
+              : prev,
+          );
+        }
+
+        if (res.cachedUsers.status === 'ok') {
+          setConnUsersFeedback({
+            ok: true,
+            message: `Synced ${String(res.cachedUsers.users.length)} users (${String(res.latencyMs)}ms)`,
+          });
+        } else if (res.cachedUsers.status === 'forbidden') {
+          const detail = res.cachedUsers.errorMessage;
+          setConnUsersFeedback({
+            ok: false,
+            warn: true,
+            message:
+              detail !== undefined && detail !== null && detail.length > 0
+                ? detail
+                : '403: API key lacks public.users / an.all scope.',
+          });
+        } else {
+          const detail = res.cachedUsers.errorMessage;
+          setConnUsersFeedback({
+            ok: false,
+            message: `Error: ${detail !== undefined && detail !== null && detail.length > 0 ? detail : 'User sync failed'}`,
+          });
+        }
+      }
+    } finally {
+      setIsSyncingUsers(false);
+    }
+  };
 
   const handleTestConnection = async (): Promise<void> => {
     setIsTestingConnection(true);
@@ -147,32 +310,149 @@ export function ConnectionTab({
         </p>
       </div>
 
-      {/* API Base URL */}
-      <div className="space-y-1">
-        <label htmlFor="conn-api-base-url" className="block text-xs font-medium">
-          API Base URL
-        </label>
-        <input
-          id="conn-api-base-url"
-          type="url"
-          value={config.apiBaseUrl}
-          onChange={(e) => {
-            const apiBaseUrl = e.target.value;
-            onChangeConfig((prev) => ({ ...prev, apiBaseUrl }));
-          }}
-          placeholder="https://oncallmanager.ibm.com/api"
-          className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
-          style={{
-            background: 'var(--ext-input)',
-            borderColor: apiUrlValid ? 'var(--ext-hairline-strong)' : 'var(--ext-urgent)',
-            color: 'var(--ext-fg)',
-          }}
-        />
-        {!apiUrlValid && (
-          <p className="text-xs font-mono-ops" style={{ color: 'var(--ext-urgent)' }}>
-            Enter a valid http:// or https:// API base URL.
-          </p>
+      {/* API Base URL & Linked Incident Web UI URL Template */}
+      <div className="space-y-3">
+        <div className="space-y-1">
+          <label htmlFor="conn-api-base-url" className="block text-xs font-medium">
+            API Base URL
+          </label>
+          <input
+            id="conn-api-base-url"
+            type="url"
+            value={config.apiBaseUrl}
+            onChange={(e) => {
+              const apiBaseUrl = e.target.value;
+              const linked = isWebUrlLinkedRef.current;
+              onChangeConfig((prev) => ({
+                ...prev,
+                apiBaseUrl,
+                ...(linked
+                  ? { incidentWebUrlTemplate: deriveIncidentWebUrlTemplate(apiBaseUrl) }
+                  : {}),
+              }));
+            }}
+            placeholder="https://your-ocm-host.example.com/api"
+            className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
+            style={{
+              background: 'var(--ext-input)',
+              borderColor:
+                !apiUrlBlank && !apiUrlValid ? 'var(--ext-urgent)' : 'var(--ext-hairline-strong)',
+              color: 'var(--ext-fg)',
+            }}
+          />
+          {apiUrlBlank ? (
+            <p className="text-xs font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+              Enter your IBM On-Call Manager API Base URL to connect.
+            </p>
+          ) : (
+            !apiUrlValid && (
+              <p className="text-xs font-mono-ops" style={{ color: 'var(--ext-urgent)' }}>
+                Enter a valid http:// or https:// API base URL.
+              </p>
+            )
+          )}
+        </div>
+
+        {/* Dynamic Host Permission Strip */}
+        {apiOriginPattern !== null && (
+          <div
+            data-testid="conn-host-permission-status"
+            className="px-3 py-2 rounded-[4px] border flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{ background: 'var(--ext-surface)', borderColor: 'var(--ext-hairline)' }}
+          >
+            <span
+              className="font-mono-ops"
+              style={{
+                color:
+                  apiPermissionState === 'granted'
+                    ? 'var(--ext-ok)'
+                    : apiPermissionState === 'denied'
+                      ? 'var(--ext-urgent)'
+                      : 'var(--ext-warn)',
+              }}
+            >
+              {apiPermissionState === 'granted'
+                ? `Host access granted (${apiOriginPattern})`
+                : apiPermissionState === 'denied'
+                  ? `Host access denied for ${apiOriginPattern}`
+                  : apiPermissionState === 'unavailable'
+                    ? `Host access check unavailable for ${apiOriginPattern}`
+                    : `Host access required for ${apiOriginPattern}`}
+            </span>
+
+            {apiPermissionState !== 'granted' && (
+              <button
+                type="button"
+                data-testid="conn-grant-host-permission"
+                onClick={() => {
+                  void handleRequestApiPermission();
+                }}
+                className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer"
+                style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg)' }}
+              >
+                Grant Host Access
+              </button>
+            )}
+          </div>
         )}
+
+        {/* Incident Web UI Template */}
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="conn-incident-url-template" className="block text-xs font-medium">
+              Incident Web UI URL Template (<code className="font-mono-ops">{'{id}'}</code>{' '}
+              placeholder)
+            </label>
+            <div className="flex items-center gap-2">
+              <span
+                data-testid="web-url-link-badge"
+                className="px-1.5 py-0.5 rounded-[4px] border text-[11px] font-mono-ops"
+                style={{
+                  borderColor: 'var(--ext-hairline-strong)',
+                  color: isWebUrlLinked ? 'var(--ext-ok)' : 'var(--ext-muted)',
+                }}
+              >
+                {isWebUrlLinked ? 'Linked to API Base URL' : 'Unlinked (custom)'}
+              </span>
+              <button
+                type="button"
+                data-testid="toggle-web-url-link"
+                onClick={() => {
+                  if (isWebUrlLinked) {
+                    updateWebUrlLinked(false);
+                    return;
+                  }
+                  updateWebUrlLinked(true);
+                  onChangeConfig((prev) => ({
+                    ...prev,
+                    incidentWebUrlTemplate: deriveIncidentWebUrlTemplate(prev.apiBaseUrl),
+                  }));
+                }}
+                className="px-2 py-0.5 rounded-[4px] border text-xs cursor-pointer"
+                style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg-2)' }}
+              >
+                {isWebUrlLinked ? 'Unlink' : 'Link to API Base URL'}
+              </button>
+            </div>
+          </div>
+          <input
+            id="conn-incident-url-template"
+            type="text"
+            value={config.incidentWebUrlTemplate}
+            onChange={(e) => {
+              const incidentWebUrlTemplate = e.target.value;
+              updateWebUrlLinked(false);
+              onChangeConfig((prev) => ({ ...prev, incidentWebUrlTemplate }));
+            }}
+            placeholder="https://your-ocm-host.example.com/incidents/{id}"
+            className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
+            style={{
+              background: 'var(--ext-input)',
+              borderColor: 'var(--ext-hairline-strong)',
+              color: 'var(--ext-fg)',
+            }}
+          />
+        </div>
       </div>
 
       {/* API Credentials */}
@@ -265,6 +545,130 @@ export function ConnectionTab({
         </div>
       </div>
 
+      {/* Current User (My IBM User) */}
+      <div
+        data-testid="conn-current-user-section"
+        className="p-3 rounded-[4px] border space-y-2.5 text-xs"
+        style={{ background: 'var(--ext-surface)', borderColor: 'var(--ext-hairline-strong)' }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-semibold">Current User (My IBM User)</h3>
+            <p className="text-[11px] mt-0.5" style={{ color: 'var(--ext-muted)' }}>
+              Used by &quot;Assign to current user&quot; in Alerts &amp; Audio -&gt; Acknowledge
+              Button Behavior.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {config.currentUserId.trim() === '' && inferredUser !== null && (
+              <button
+                type="button"
+                data-testid="conn-use-inferred-user"
+                onClick={() => {
+                  onChangeConfig((prev) => ({ ...prev, currentUserId: inferredUser.userId }));
+                }}
+                className="px-2.5 py-1 rounded-[4px] border text-xs font-mono-ops cursor-pointer"
+                style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-ok)' }}
+              >
+                Use {inferredUser.userId}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="conn-sync-users"
+              disabled={isSyncingUsers || !apiUrlValid}
+              onClick={() => {
+                void handleSyncUsers();
+              }}
+              className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer disabled:opacity-50"
+              style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg)' }}
+            >
+              {isSyncingUsers ? 'Syncing…' : 'Sync Users'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <label htmlFor="conn-current-user-select" className="block font-medium">
+              Synced IBM user
+            </label>
+            <select
+              id="conn-current-user-select"
+              data-testid="conn-current-user-select"
+              value={
+                cachedUsers.users.some((u) => u.id === config.currentUserId)
+                  ? config.currentUserId
+                  : ''
+              }
+              onChange={(e) => {
+                const currentUserId = e.target.value;
+                onChangeConfig((prev) => ({ ...prev, currentUserId }));
+              }}
+              className="w-full px-2.5 py-1.5 rounded-[4px] text-xs border outline-none"
+              style={{
+                background: 'var(--ext-input)',
+                borderColor: 'var(--ext-hairline-strong)',
+                color: 'var(--ext-fg)',
+              }}
+            >
+              <option value="">Select a synced user…</option>
+              {cachedUsers.users.map((u) => {
+                const cleanName = u.fullName.trim();
+                const label =
+                  cleanName.length > 0 && cleanName !== u.id ? `${cleanName} (${u.id})` : u.id;
+                return (
+                  <option key={u.id} value={u.id}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="conn-current-user" className="block font-medium">
+              Current user ID
+            </label>
+            <input
+              id="conn-current-user"
+              type="text"
+              data-testid="conn-current-user-input"
+              value={config.currentUserId}
+              placeholder="john.doe@example.com"
+              onChange={(e) => {
+                const currentUserId = e.target.value;
+                onChangeConfig((prev) => ({ ...prev, currentUserId }));
+              }}
+              className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
+              style={{
+                background: 'var(--ext-input)',
+                borderColor: 'var(--ext-hairline-strong)',
+                color: 'var(--ext-fg)',
+              }}
+            />
+          </div>
+        </div>
+
+        {connUsersFeedback !== null && (
+          <div
+            data-testid="conn-sync-users-status"
+            role="status"
+            className="text-xs font-mono-ops"
+            style={{
+              color: connUsersFeedback.ok
+                ? 'var(--ext-ok)'
+                : connUsersFeedback.warn === true
+                  ? 'var(--ext-warn)'
+                  : 'var(--ext-urgent)',
+            }}
+          >
+            {connUsersFeedback.message}
+          </div>
+        )}
+      </div>
+
       {/* Session-Only Secrets Toggle */}
       <div
         className="p-3 rounded-[4px] border flex items-start gap-2.5 text-xs"
@@ -290,29 +694,6 @@ export function ConnectionTab({
             <code className="font-mono-ops">storage.sync</code>.
           </div>
         </label>
-      </div>
-
-      {/* Incident Web UI Template */}
-      <div className="space-y-1">
-        <label htmlFor="conn-incident-url-template" className="block text-xs font-medium">
-          Incident Web UI URL Template (<code className="font-mono-ops">{'{id}'}</code> placeholder)
-        </label>
-        <input
-          id="conn-incident-url-template"
-          type="text"
-          value={config.incidentWebUrlTemplate}
-          onChange={(e) => {
-            const incidentWebUrlTemplate = e.target.value;
-            onChangeConfig((prev) => ({ ...prev, incidentWebUrlTemplate }));
-          }}
-          placeholder="https://oncallmanager.ibm.com/incidents/{id}"
-          className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
-          style={{
-            background: 'var(--ext-input)',
-            borderColor: 'var(--ext-hairline-strong)',
-            color: 'var(--ext-fg)',
-          }}
-        />
       </div>
 
       {/* Polling & Lookback */}
@@ -432,7 +813,7 @@ export function ConnectionTab({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={isTestingConnection}
+            disabled={isTestingConnection || !apiUrlValid}
             onClick={() => {
               void handleTestConnection();
             }}
@@ -473,6 +854,18 @@ export function ConnectionTab({
           Cached attributes: {String(cachedAttributeCount)}
         </span>
       </div>
+
+      {testResult !== null &&
+        !testResult.ok &&
+        (apiPermissionState === 'missing' || apiPermissionState === 'denied') && (
+          <p
+            data-testid="conn-host-permission-tip"
+            className="text-xs font-mono-ops"
+            style={{ color: 'var(--ext-warn)' }}
+          >
+            Tip: Click Grant Host Access above to authorize requests to {apiOriginPattern}.
+          </p>
+        )}
     </section>
   );
 }

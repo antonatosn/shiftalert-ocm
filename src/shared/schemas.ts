@@ -476,12 +476,136 @@ export const RuleGroupSchema: z.ZodType<RuleGroup> = z.lazy(() =>
 
 export const AlertProfileSchema = z.enum([
   'p1_siren',
+  'siren_klaxon',
+  'siren_european',
+  'siren_wail',
+  'siren_pager_beep',
+  'siren_radar_pulse',
+  'siren_airhorn',
   'p2_urgent',
   'p3_chime',
   'p4_ping',
   'p5_subtle',
   'none',
 ]);
+
+export type PlayableAlertProfile = Exclude<z.infer<typeof AlertProfileSchema>, 'none'>;
+
+export interface SoundProfileMetadata {
+  readonly id: PlayableAlertProfile;
+  readonly label: string;
+  readonly category: 'siren' | 'chime';
+  readonly description: string;
+  readonly defaultLoop: boolean;
+}
+
+export const SOUND_PROFILE_CATALOG: readonly SoundProfileMetadata[] = [
+  {
+    id: 'p1_siren',
+    label: 'Classic Two-Tone Siren',
+    category: 'siren',
+    description: 'Alternating high/low two-tone square-wave alarm',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_klaxon',
+    label: 'Submarine Klaxon',
+    category: 'siren',
+    description: 'Low brassy sawtooth dive-horn pulse',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_european',
+    label: 'Hi-Lo European Siren',
+    category: 'siren',
+    description: 'Crisp alternating 660Hz / 500Hz emergency tone',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_wail',
+    label: 'Rising Sweep Wail',
+    category: 'siren',
+    description: 'Continuous rising and falling frequency sweep',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_pager_beep',
+    label: 'Classic On-Call Pager',
+    category: 'siren',
+    description: 'Rapid quad high-frequency pager chirp bursts',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_radar_pulse',
+    label: 'Red-Alert Radar Pulse',
+    category: 'siren',
+    description: 'Piercing double-ping sonar pulse cadence',
+    defaultLoop: true,
+  },
+  {
+    id: 'siren_airhorn',
+    label: 'Emergency Airhorn',
+    category: 'siren',
+    description: 'Dual detuned sawtooth stadium airhorn blast',
+    defaultLoop: true,
+  },
+  {
+    id: 'p2_urgent',
+    label: 'Urgent 3-Note Chime',
+    category: 'chime',
+    description: 'Escalating three-note triangle urgency triad',
+    defaultLoop: true,
+  },
+  {
+    id: 'p3_chime',
+    label: 'Double Chime',
+    category: 'chime',
+    description: 'Gentle two-note alert reminder chime',
+    defaultLoop: false,
+  },
+  {
+    id: 'p4_ping',
+    label: 'Single Crisp Ping',
+    category: 'chime',
+    description: 'Clean single tone ping for medium/low alerts',
+    defaultLoop: false,
+  },
+  {
+    id: 'p5_subtle',
+    label: 'Subtle Low Ping',
+    category: 'chime',
+    description: 'Soft low-frequency ping for informational updates',
+    defaultLoop: false,
+  },
+];
+
+/**
+ * Returns the default playable sound profile for a priority level (1–5).
+ */
+export function defaultSoundProfileForPriority(
+  priority: z.infer<typeof PrioritySchema>,
+): PlayableAlertProfile {
+  switch (priority) {
+    case 1:
+      return 'p1_siren';
+    case 2:
+      return 'p2_urgent';
+    case 3:
+      return 'p3_chime';
+    case 4:
+      return 'p4_ping';
+    case 5:
+      return 'p5_subtle';
+  }
+}
+
+/**
+ * Returns `true` when the sound profile loops continuously until silenced.
+ */
+export function isLoopingSoundProfile(profile: z.infer<typeof AlertProfileSchema>): boolean {
+  const entry = SOUND_PROFILE_CATALOG.find((item) => item.id === profile);
+  return entry?.defaultLoop ?? false;
+}
 
 export const AlertRuleActionSchema = z.object({
   type: z.enum(['alert', 'suppress']),
@@ -517,10 +641,164 @@ export const PriorityAlertMatrixSchema = z.object({
   '5': PriorityAlertSettingSchema,
 });
 
+export const AckModeSchema = z.enum(['local_only', 'ibm_update']);
+
+export const AckFieldActionSchema = z.enum(['keep', 'assign', 'clear']);
+
+export const AckOwnerActionSchema = z.enum(['keep', 'current_user', 'assign', 'clear']);
+
+export const AckTargetStateSchema = z.enum([
+  'keep',
+  'unassigned',
+  'assignedToTeam',
+  'assignedToIndividual',
+  'inProgress',
+  'onHold',
+  'resolved',
+  'closed',
+]);
+
+export const IncidentResolutionCodeSchema = z.enum(['', 'rejected']);
+
+export const AckBehaviorConfigSchema = z.object({
+  mode: AckModeSchema.default('local_only'),
+  targetState: AckTargetStateSchema.default('inProgress'),
+  resolutionCode: IncidentResolutionCodeSchema.default(''),
+  teamAction: AckFieldActionSchema.default('keep'),
+  teamId: z.string().default(''),
+  ownerAction: AckOwnerActionSchema.default('keep'),
+  owner: z.string().default(''),
+  silenceLocallyOnApiError: z.boolean().default(false),
+});
+
+/**
+ * Builds a fresh default `AckBehaviorConfig` instance validated by `AckBehaviorConfigSchema`.
+ */
+export function createDefaultAckBehavior(): z.infer<typeof AckBehaviorConfigSchema> {
+  return AckBehaviorConfigSchema.parse({});
+}
+
+export const IncidentUpdatePayloadSchema = z
+  .object({
+    state: IncidentStateSchema.optional(),
+    resolutionCode: IncidentResolutionCodeSchema.optional(),
+    owner: z.string().optional(),
+    team: z.string().optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.state !== undefined ||
+      data.resolutionCode !== undefined ||
+      data.owner !== undefined ||
+      data.team !== undefined,
+    { error: 'Incident update payload must specify at least one property.' },
+  )
+  .refine(
+    (data) =>
+      data.resolutionCode === undefined || data.state === 'resolved' || data.state === 'closed',
+    { error: 'resolutionCode is only allowed when state is resolved or closed.' },
+  );
+
+export type IncidentUpdatePayloadBuildResult =
+  | { readonly ok: true; readonly payload: z.infer<typeof IncidentUpdatePayloadSchema> }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Compiles an `AckBehaviorConfig` into a Swagger-valid `POST /api/incimgmt/v1/{id}` payload.
+ */
+export function buildIncidentUpdatePayload(
+  ackBehavior: Readonly<z.infer<typeof AckBehaviorConfigSchema>>,
+  resolvedCurrentUserId?: string | null,
+): IncidentUpdatePayloadBuildResult {
+  const payload: {
+    state?: z.infer<typeof IncidentStateSchema>;
+    resolutionCode?: z.infer<typeof IncidentResolutionCodeSchema>;
+    team?: string;
+    owner?: string;
+  } = {};
+
+  if (ackBehavior.targetState !== 'keep') {
+    payload.state = ackBehavior.targetState;
+    if (
+      (ackBehavior.targetState === 'resolved' || ackBehavior.targetState === 'closed') &&
+      ackBehavior.resolutionCode.length > 0
+    ) {
+      payload.resolutionCode = ackBehavior.resolutionCode;
+    }
+  }
+
+  if (ackBehavior.teamAction === 'assign') {
+    const trimmedTeam = ackBehavior.teamId.trim();
+    if (trimmedTeam.length === 0) {
+      return {
+        ok: false,
+        error: 'Select or enter a target group ID when "Assign to group" is enabled.',
+      };
+    }
+    payload.team = trimmedTeam;
+  } else if (ackBehavior.teamAction === 'clear') {
+    payload.team = '-';
+  }
+
+  if (ackBehavior.ownerAction === 'current_user') {
+    const trimmedCurrentUser = resolvedCurrentUserId?.trim() ?? '';
+    if (trimmedCurrentUser.length === 0) {
+      return {
+        ok: false,
+        error:
+          'Set your Current User in Connection & Shift (or Sync Users with a matching API key) to assign to current user.',
+      };
+    }
+    payload.owner = trimmedCurrentUser;
+  } else if (ackBehavior.ownerAction === 'assign') {
+    const trimmedOwner = ackBehavior.owner.trim();
+    if (trimmedOwner.length === 0) {
+      return {
+        ok: false,
+        error: 'Select or enter a target user ID when "Assign to user" is enabled.',
+      };
+    }
+    payload.owner = trimmedOwner;
+  } else if (ackBehavior.ownerAction === 'clear') {
+    payload.owner = '-';
+  }
+
+  if (payload.state === undefined && payload.team === undefined && payload.owner === undefined) {
+    return {
+      ok: false,
+      error: 'Choose at least one field to update in IBM On-Call Manager (state, group, or user).',
+    };
+  }
+
+  return {
+    ok: true,
+    payload: IncidentUpdatePayloadSchema.parse(payload),
+  };
+}
+
+export const OptionalHttpUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => {
+      if (val.length === 0) return true;
+      try {
+        const u = new URL(val);
+        return u.protocol === 'http:' || u.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { error: 'Must be a valid http:// or https:// URL.' },
+  )
+  .default('');
+
 export const ExtensionConfigSchema = z.object({
-  apiBaseUrl: z.url().default('https://oncallmanager.ibm.com/api'),
+  apiBaseUrl: OptionalHttpUrlSchema,
   apiKeyName: z.string().default(''),
-  incidentWebUrlTemplate: z.string().default('https://oncallmanager.ibm.com/incidents/{id}'),
+  currentUserId: z.string().default(''),
+  incidentWebUrlTemplate: z.string().default(''),
   pollIntervalSeconds: z.number().int().min(5).max(300).default(30),
   lookbackHours: z.number().int().min(1).max(720).default(168),
   shiftLabel: z.string().default('Primary until shift handoff'),
@@ -573,6 +851,7 @@ export const ExtensionConfigSchema = z.object({
   volume: z.number().min(0).max(1).default(0.8),
   watchdogThreshold: z.number().int().min(1).max(20).default(3),
   sessionOnlySecrets: z.boolean().default(false),
+  ackBehavior: AckBehaviorConfigSchema.default(createDefaultAckBehavior),
 });
 
 export const ExtensionSecretsSchema = z.object({
@@ -706,6 +985,127 @@ export const CachedAttributesSchema = z.object({
   fetchedAt: z.string().nullable().default(null),
 });
 
+const OptionalNormalizedUsersSchema = z
+  .preprocess((val) => {
+    if (val === undefined) {
+      return undefined;
+    }
+    if (val === null) {
+      return [];
+    }
+    if (Array.isArray(val)) {
+      return val.filter((item): item is string => typeof item === 'string');
+    }
+    if (typeof val === 'object') {
+      return Object.keys(val);
+    }
+    return undefined;
+  }, z.array(z.string()).optional())
+  .optional();
+
+export const OcmGroupSchema = z
+  .object({
+    id: OptionalNullableStringSchema,
+    name: z.string().min(1),
+    label: OptionalNullableStringSchema,
+    notifyUnassignedShifts: OptionalCoercedBooleanSchema,
+    users: OptionalNormalizedUsersSchema,
+  })
+  .loose();
+
+export const GroupsListResponseSchema = z
+  .union([z.array(OcmGroupSchema), z.object({ groups: z.array(OcmGroupSchema) }).loose()])
+  .transform((val) => (Array.isArray(val) ? val : val.groups));
+
+export const GroupsSyncStatusSchema = z.enum(['idle', 'ok', 'forbidden', 'error']);
+
+export const CachedGroupsSchema = z.object({
+  groups: z.array(OcmGroupSchema).default([]),
+  syncedAt: z.string().nullable().default(null),
+  status: GroupsSyncStatusSchema.default('idle'),
+  errorMessage: z.string().nullable().optional(),
+});
+
+/**
+ * Builds a fresh default `CachedGroups` instance validated by `CachedGroupsSchema`.
+ */
+export function createDefaultCachedGroups(): z.infer<typeof CachedGroupsSchema> {
+  return CachedGroupsSchema.parse({});
+}
+
+/**
+ * Derives an effective team alias map from synced IBM OCM groups (`id` and `name` mapped
+ * to `label?.trim() || name`), allowing explicit `manualAliases` to override synced defaults.
+ */
+export function buildEffectiveTeamAliases(
+  cachedGroups: readonly {
+    readonly id?: string | undefined;
+    readonly name: string;
+    readonly label?: string | undefined;
+  }[],
+  manualAliases: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const effective: Record<string, string> = {};
+  for (const group of cachedGroups) {
+    const trimmedLabel = group.label?.trim();
+    const display =
+      trimmedLabel !== undefined && trimmedLabel.length > 0 ? trimmedLabel : group.name;
+    effective[group.name] = display;
+    if (group.id !== undefined && group.id.trim().length > 0) {
+      effective[group.id] = display;
+    }
+  }
+  for (const [key, alias] of Object.entries(manualAliases)) {
+    effective[key] = alias;
+  }
+  return effective;
+}
+
+export const OcmUserSummarySchema = z
+  .object({
+    id: z.string().min(1),
+    fullName: nullableStringWithDefault(''),
+    emailAddress: nullableStringWithDefault(''),
+    altEmailAddress: OptionalNullableStringSchema,
+    groups: z
+      .preprocess(
+        (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
+        z.array(z.string()),
+      )
+      .default([]),
+    roles: z
+      .preprocess(
+        (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
+        z.array(z.string()),
+      )
+      .default([]),
+    deletionRequested: OptionalCoercedBooleanSchema,
+  })
+  .loose();
+
+export const UsersListResponseSchema = z
+  .union([
+    z.array(OcmUserSummarySchema),
+    z.object({ users: z.array(OcmUserSummarySchema) }).loose(),
+  ])
+  .transform((val) => (Array.isArray(val) ? val : val.users));
+
+export const UsersSyncStatusSchema = z.enum(['idle', 'ok', 'forbidden', 'error']);
+
+export const CachedUsersSchema = z.object({
+  users: z.array(OcmUserSummarySchema).default([]),
+  syncedAt: z.string().nullable().default(null),
+  status: UsersSyncStatusSchema.default('idle'),
+  errorMessage: z.string().nullable().optional(),
+});
+
+/**
+ * Builds a fresh default `CachedUsers` instance validated by `CachedUsersSchema`.
+ */
+export function createDefaultCachedUsers(): z.infer<typeof CachedUsersSchema> {
+  return CachedUsersSchema.parse({});
+}
+
 export const ExtensionRuntimeStateSchema = z.object({
   config: ExtensionConfigSchema,
   hasSecrets: z.object({
@@ -718,7 +1118,195 @@ export const ExtensionRuntimeStateSchema = z.object({
   pollLogs: z.array(PollLogEntrySchema),
   cachedIncidentAttributes: z.array(AttributeSpecSchema),
   cachedEventAttributes: z.array(AttributeSpecSchema),
+  cachedGroups: CachedGroupsSchema.default(createDefaultCachedGroups),
+  cachedUsers: CachedUsersSchema.default(createDefaultCachedUsers),
 });
+
+export interface InferredApiKeyUser {
+  readonly userId: string;
+  readonly fullName?: string | undefined;
+  readonly source: 'api_key_exact' | 'api_key_embedded_email' | 'api_key_local_part';
+}
+
+const VALID_PURE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMBEDDED_EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+
+function extractEmailLocalPart(value: string | undefined): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  const trimmed = value.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) {
+    return null;
+  }
+  return trimmed.slice(0, atIdx).toLowerCase();
+}
+
+/**
+ * Best-effort, unambiguous user inference from `apiKeyName` using cached IBM OCM users
+ * (with fallback to cached group members when users are unavailable). Returns `null`
+ * for tenant-scoped API key IDs or ambiguous matches.
+ */
+export function inferUserFromApiKey(
+  apiKeyName: string,
+  users: readonly {
+    readonly id: string;
+    readonly fullName?: string | undefined;
+    readonly emailAddress?: string | undefined;
+    readonly altEmailAddress?: string | undefined;
+    readonly groups?: readonly string[] | undefined;
+  }[],
+  groups: readonly {
+    readonly id?: string | undefined;
+    readonly name: string;
+    readonly users?: readonly string[] | undefined;
+  }[] = [],
+): InferredApiKeyUser | null {
+  const trimmedKey = apiKeyName.trim();
+  if (trimmedKey.length === 0) {
+    return null;
+  }
+  const lowerKey = trimmedKey.toLowerCase();
+
+  const formatUserMatch = (
+    user: { readonly id: string; readonly fullName?: string | undefined },
+    source: InferredApiKeyUser['source'],
+  ): InferredApiKeyUser => {
+    const cleanName = user.fullName?.trim();
+    return {
+      userId: user.id,
+      ...(cleanName !== undefined && cleanName.length > 0 ? { fullName: cleanName } : {}),
+      source,
+    };
+  };
+
+  const uniqueGroupMembers: string[] = [];
+  const seenMembers = new Set<string>();
+  for (const group of groups) {
+    for (const member of group.users ?? []) {
+      const clean = member.trim();
+      const lower = clean.toLowerCase();
+      if (clean.length > 0 && !seenMembers.has(lower)) {
+        seenMembers.add(lower);
+        uniqueGroupMembers.push(clean);
+      }
+    }
+  }
+
+  // 1. Exact match against users (id, emailAddress, altEmailAddress), or group members if users empty
+  for (const user of users) {
+    const candidates = [user.id, user.emailAddress, user.altEmailAddress];
+    if (candidates.some((c) => c?.trim().toLowerCase() === lowerKey)) {
+      return formatUserMatch(user, 'api_key_exact');
+    }
+  }
+  if (users.length === 0) {
+    const exactMember = uniqueGroupMembers.find((m) => m.toLowerCase() === lowerKey);
+    if (exactMember !== undefined) {
+      return { userId: exactMember, source: 'api_key_exact' };
+    }
+  }
+
+  // 2. Embedded email match or standalone email fallback when neither directory is populated
+  const embeddedMatch = EMBEDDED_EMAIL_REGEX.exec(trimmedKey);
+  if (embeddedMatch !== null) {
+    const embeddedLower = embeddedMatch[0].toLowerCase();
+    for (const user of users) {
+      const candidates = [user.id, user.emailAddress, user.altEmailAddress];
+      if (candidates.some((c) => c?.trim().toLowerCase() === embeddedLower)) {
+        return formatUserMatch(user, 'api_key_embedded_email');
+      }
+    }
+    if (users.length === 0) {
+      const memberMatch = uniqueGroupMembers.find((m) => m.toLowerCase() === embeddedLower);
+      if (memberMatch !== undefined) {
+        return { userId: memberMatch, source: 'api_key_embedded_email' };
+      }
+      if (VALID_PURE_EMAIL_REGEX.test(trimmedKey)) {
+        return { userId: trimmedKey, source: 'api_key_exact' };
+      }
+    }
+    return null;
+  }
+
+  // 3. Unique local-part match (trimmedKey or segment after '/')
+  const slashIdx = trimmedKey.lastIndexOf('/');
+  const localCandidate = (slashIdx >= 0 ? trimmedKey.slice(slashIdx + 1) : trimmedKey).trim();
+  if (localCandidate.length === 0 || localCandidate.includes('@')) {
+    return null;
+  }
+  const lowerCandidate = localCandidate.toLowerCase();
+
+  if (users.length > 0) {
+    const localMatches = users.filter((user) => {
+      const parts = [
+        extractEmailLocalPart(user.id),
+        extractEmailLocalPart(user.emailAddress),
+        extractEmailLocalPart(user.altEmailAddress),
+      ];
+      return parts.some((part) => part === lowerCandidate);
+    });
+    if (localMatches.length === 1 && localMatches[0] !== undefined) {
+      return formatUserMatch(localMatches[0], 'api_key_local_part');
+    }
+    return null;
+  }
+
+  const memberLocalMatches = uniqueGroupMembers.filter((member) => {
+    const local = extractEmailLocalPart(member) ?? member.toLowerCase();
+    return local === lowerCandidate;
+  });
+  if (memberLocalMatches.length === 1 && memberLocalMatches[0] !== undefined) {
+    return { userId: memberLocalMatches[0], source: 'api_key_local_part' };
+  }
+
+  return null;
+}
+
+export interface ResolvedCurrentUser {
+  readonly userId: string;
+  readonly fullName?: string | undefined;
+  readonly source: 'configured' | 'api_key_exact' | 'api_key_embedded_email' | 'api_key_local_part';
+}
+
+/**
+ * Resolves the active IBM user ID for "Current User" assignment, checking explicit
+ * `config.currentUserId` first (attaching `fullName` from synced users if matched)
+ * and falling back to `inferUserFromApiKey(config.apiKeyName, users, groups)`.
+ */
+export function resolveCurrentUserId(
+  config: { readonly currentUserId?: string | undefined; readonly apiKeyName: string },
+  users: readonly {
+    readonly id: string;
+    readonly fullName?: string | undefined;
+    readonly emailAddress?: string | undefined;
+    readonly altEmailAddress?: string | undefined;
+    readonly groups?: readonly string[] | undefined;
+  }[] = [],
+  groups: readonly {
+    readonly id?: string | undefined;
+    readonly name: string;
+    readonly users?: readonly string[] | undefined;
+  }[] = [],
+): ResolvedCurrentUser | null {
+  const configured = config.currentUserId?.trim() ?? '';
+  if (configured.length > 0) {
+    const lowerConfigured = configured.toLowerCase();
+    const matchedUser = users.find((user) =>
+      [user.id, user.emailAddress, user.altEmailAddress].some(
+        (c) => c?.trim().toLowerCase() === lowerConfigured,
+      ),
+    );
+    const cleanName = matchedUser?.fullName?.trim() ?? '';
+    return {
+      userId: configured,
+      ...(cleanName.length > 0 ? { fullName: cleanName } : {}),
+      source: 'configured',
+    };
+  }
+  return inferUserFromApiKey(config.apiKeyName, users, groups);
+}
 
 export const ExtensionRequestSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('GET_STATE') }),
@@ -759,6 +1347,7 @@ export const ExtensionRequestSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('PLAY_SIREN'),
     priority: PrioritySchema,
+    soundProfile: AlertProfileSchema.optional(),
     volume: z.number().min(0).max(1),
     loop: z.boolean().optional(),
   }),
@@ -779,6 +1368,13 @@ export const ExtensionRequestSchema = z.discriminatedUnion('type', [
     eventFilters: z.array(z.string()).max(5).optional(),
     lookbackHours: z.number().int().min(1).max(720).optional(),
   }),
+  z.object({ type: z.literal('SYNC_GROUPS') }),
+  z.object({
+    type: z.literal('RESOLVE_GROUP'),
+    query: z.string().min(1),
+    byId: z.boolean().optional(),
+  }),
+  z.object({ type: z.literal('SYNC_USERS') }),
 ]);
 
 export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
@@ -809,6 +1405,9 @@ export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
       'FAST_POLL_TICK',
       'SET_FAST_POLL',
       'VALIDATE_FILTER',
+      'SYNC_GROUPS',
+      'RESOLVE_GROUP',
+      'SYNC_USERS',
     ]),
     state: ExtensionRuntimeStateSchema.optional(),
     incidentId: z.string().optional(),
@@ -831,6 +1430,12 @@ export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
     latencyMs: z.number().min(0).optional(),
     httpStatus: z.number().int().optional(),
     message: z.string().optional(),
+    cachedGroups: CachedGroupsSchema.optional(),
+    cachedUsers: CachedUsersSchema.optional(),
+    found: z.boolean().optional(),
+    group: OcmGroupSchema.optional(),
+    ibmUpdated: z.boolean().optional(),
+    warning: z.string().optional(),
   }),
   z.object({
     ok: z.literal(false),
@@ -911,4 +1516,99 @@ export function createDefaultWatchdogState(): z.infer<typeof WatchdogStateSchema
  */
 export function createDefaultNotificationHealth(): z.infer<typeof NotificationHealthSchema> {
   return NotificationHealthSchema.parse({});
+}
+
+function sanitizeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function expandIncidentUrlTemplate(
+  template: string,
+  incident: { readonly id: string; readonly displayId?: string | undefined },
+): string {
+  const trimmedDisplay = incident.displayId?.trim() ?? '';
+  const displayValue =
+    trimmedDisplay.length > 0 ? (incident.displayId ?? incident.id) : incident.id;
+  return template
+    .trim()
+    .replaceAll('{id}', encodeURIComponent(incident.id))
+    .replaceAll('{displayId}', encodeURIComponent(displayValue));
+}
+
+/**
+ * Derives an incident web UI URL template from an IBM OCM API base URL by stripping
+ * trailing slashes and any trailing `/api` path segment (case-insensitive).
+ */
+export function deriveIncidentWebUrlTemplate(apiBaseUrl: string): string {
+  const trimmed = apiBaseUrl.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return '';
+  }
+  let basePath = parsed.pathname.replace(/\/+$/, '');
+  if (/\/api$/i.test(basePath)) {
+    basePath = basePath.slice(0, -4);
+  }
+  return `${parsed.origin}${basePath}/incidents/{id}`;
+}
+
+/**
+ * Resolves a validated `http:` or `https:` incident web URL using precedence:
+ * explicit `incidentWebUrlTemplate` -> `incident.incidentURL` -> derived from `apiBaseUrl` -> `null`.
+ */
+export function resolveIncidentWebUrl(
+  incident: {
+    readonly id: string;
+    readonly displayId?: string | undefined;
+    readonly incidentURL?: string | undefined;
+  },
+  incidentWebUrlTemplate: string,
+  apiBaseUrl?: string,
+): string | null {
+  const trimmedTemplate = incidentWebUrlTemplate.trim();
+  if (trimmedTemplate.length > 0) {
+    const expanded = sanitizeHttpUrl(expandIncidentUrlTemplate(trimmedTemplate, incident));
+    if (expanded !== null) {
+      return expanded;
+    }
+  }
+
+  if (incident.incidentURL !== undefined) {
+    const sanitizedIncidentUrl = sanitizeHttpUrl(incident.incidentURL);
+    if (sanitizedIncidentUrl !== null) {
+      return sanitizedIncidentUrl;
+    }
+  }
+
+  if (apiBaseUrl !== undefined) {
+    const derivedTemplate = deriveIncidentWebUrlTemplate(apiBaseUrl);
+    if (derivedTemplate.length > 0) {
+      const expandedDerived = sanitizeHttpUrl(expandIncidentUrlTemplate(derivedTemplate, incident));
+      if (expandedDerived !== null) {
+        return expandedDerived;
+      }
+    }
+  }
+
+  return null;
 }

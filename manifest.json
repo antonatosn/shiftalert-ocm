@@ -19,7 +19,6 @@
     "webRequestAuthProvider"
   ],
   "optional_permissions": ["tabs"],
-  "host_permissions": ["https://oncallmanager.ibm.com/*"],
   "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
   "icons": {
     "16": "icons/icon-16.png",

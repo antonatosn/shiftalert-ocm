@@ -166,6 +166,12 @@ export function ProxyTab({
     if (proxy.mode !== 'scoped') {
       return null;
     }
+    if (config.apiBaseUrl.trim().length === 0) {
+      return {
+        ok: false as const,
+        error: 'Set API Base URL in Connection & Shift to generate a host-scoped PAC script.',
+      };
+    }
     try {
       const targetHost = extractTargetHostFromUrl(config.apiBaseUrl);
       const generated = generateScopedPacScript({
@@ -232,7 +238,7 @@ export function ProxyTab({
         case 'reverse':
           nextProxy = {
             mode: 'reverse',
-            customBaseUrl: prev.apiBaseUrl,
+            ...(prev.apiBaseUrl.trim().length > 0 ? { customBaseUrl: prev.apiBaseUrl } : {}),
             customHeaderNames: [],
           };
           break;
@@ -335,8 +341,8 @@ export function ProxyTab({
           Proxy Manager
         </h2>
         <p className="text-xs mt-0.5" style={{ color: 'var(--ext-muted)' }}>
-          Route <code className="font-mono-ops">oncallmanager.ibm.com</code> via System Default,
-          host-scoped PAC proxy, corporate PAC URL, or Reverse Proxy relay.
+          Route your configured IBM On-Call Manager host via System Default, host-scoped PAC proxy,
+          corporate PAC URL, or Reverse Proxy relay.
         </p>
       </div>
 
@@ -504,7 +510,7 @@ export function ProxyTab({
                 id="proxy-username"
                 type="text"
                 value={proxy.username ?? ''}
-                placeholder="corp\anton.k"
+                placeholder="corp\john.doe"
                 onChange={(e) => {
                   const val = e.target.value;
                   onChangeConfig((prev) => {

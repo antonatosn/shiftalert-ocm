@@ -32,6 +32,7 @@ function makeIncident(overrides: Partial<Incident> = {}): Incident {
 function makeConfig(overrides: Partial<ExtensionConfig> = {}): ExtensionConfig {
   return {
     ...createDefaultConfig(),
+    apiBaseUrl: 'https://ocm.example.com/api',
     apiKeyName: 'key-user',
     ...overrides,
   };
@@ -77,8 +78,8 @@ describe('api-client', () => {
 
   it('preserves IBM Authorization over reverseProxyHeaders unless explicitly overridden', () => {
     const cfg = makeConfig({
-      apiBaseUrl: 'https://oncallmanager.ibm.com/api',
-      apiKeyName: 'ibm-user',
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
       proxyConfig: {
         mode: 'reverse',
         customBaseUrl: 'https://relay.internal/api/',
@@ -100,7 +101,7 @@ describe('api-client', () => {
     const defaultHeaders = buildRequestHeaders(cfg, secrets);
     expect(defaultHeaders['X-Gateway-Token']).toBe('gw-123');
     expect(defaultHeaders['Authorization']).toBe(
-      encodeBasicAuthHeader('ibm-user', 'ibm-secret-password'),
+      encodeBasicAuthHeader('ops-user', 'ibm-secret-password'),
     );
 
     const overriddenHeaders = buildRequestHeaders(cfg, secrets, {
@@ -491,5 +492,287 @@ describe('api-client', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('fetches IBM OCM groups list, resolves group by ID or name, handles 404, and extracts nested error bodies', async () => {
+    const groupA = {
+      id: 'aaaa1111-2222-3333-4444-555566667777',
+      name: 'payments_sre',
+      label: 'Payments SRE',
+      notifyUnassignedShifts: 'true',
+      users: ['john.doe@example.com', 'jane.doe@example.com'],
+    };
+    const groupB = {
+      id: 'bbbb1111-2222-3333-4444-555566667777',
+      name: 'Edge SRE',
+      users: ['oncall@example.com'],
+    };
+
+    let listFormat: 'array' | 'wrapped' = 'array';
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.endsWith('/groups/v1')) {
+        const body = listFormat === 'array' ? [groupA] : { groups: [groupA, groupB] };
+        return Promise.resolve(jsonResponse(body, 200));
+      }
+      if (url.includes(`/groups/v1/${groupA.id}?groupId=true`)) {
+        return Promise.resolve(jsonResponse(groupA, 200));
+      }
+      if (url.includes('/groups/v1/DevOps%20%2F%20SRE?groupId=false')) {
+        return Promise.resolve(jsonResponse(groupB, 200));
+      }
+      if (url.includes('/groups/v1/unknown-team')) {
+        return Promise.resolve(
+          jsonResponse({ error: { statusCode: 404, message: 'Not Found' } }, 404),
+        );
+      }
+      if (url.includes('/groups/v1/forbidden-team')) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              error: {
+                statusCode: 403,
+                name: 'ForbiddenError',
+                message: 'Missing public.groups permission',
+                code: 'AUTHORIZATION_REQUIRED',
+              },
+            },
+            403,
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse({ error: { code: 'SERVER_ERR' } }, 500));
+    });
+
+    const client = createOcmApiClient({ fetch: fetchMock });
+    const cfg = makeConfig({
+      proxyConfig: {
+        mode: 'reverse',
+        customBaseUrl: 'https://relay.internal/api',
+        customHeaderNames: ['X-Proxy-Token'],
+      },
+    });
+    const secrets = makeSecrets({
+      reverseProxyHeaders: { 'X-Proxy-Token': 'tok-123' },
+    });
+
+    const listFromArray = await client.fetchGroups(cfg, secrets);
+    expect(listFromArray).toHaveLength(1);
+    expect(listFromArray[0]?.notifyUnassignedShifts).toBe(true);
+    expect(listFromArray[0]?.label).toBe('Payments SRE');
+
+    const firstInit = fetchMock.mock.calls[0]?.[1];
+    expect(firstInit?.credentials).toBe('omit');
+    expect((firstInit?.headers as Record<string, string>)['Authorization']).toMatch(/^Basic /);
+    expect((firstInit?.headers as Record<string, string>)['X-Proxy-Token']).toBe('tok-123');
+
+    listFormat = 'wrapped';
+    const listFromWrapped = await client.fetchGroups(cfg, secrets);
+    expect(listFromWrapped).toHaveLength(2);
+
+    const byId = await client.fetchGroupByIdentifier(cfg, secrets, groupA.id, true);
+    expect(byId?.name).toBe('payments_sre');
+
+    const byNameEncoded = await client.fetchGroupByIdentifier(
+      cfg,
+      secrets,
+      ' DevOps / SRE ',
+      false,
+    );
+    expect(byNameEncoded?.id).toBe(groupB.id);
+
+    const missing = await client.fetchGroupByIdentifier(cfg, secrets, 'unknown-team', false);
+    expect(missing).toBeNull();
+
+    await expect(
+      client.fetchGroupByIdentifier(cfg, secrets, 'forbidden-team', false),
+    ).rejects.toMatchObject({
+      category: 'auth',
+      httpStatus: 403,
+      message: 'Missing public.groups permission',
+    });
+
+    await expect(
+      client.fetchGroupByIdentifier(cfg, secrets, 'err-team', false),
+    ).rejects.toMatchObject({
+      category: 'server',
+      httpStatus: 500,
+      message: 'SERVER_ERR',
+    });
+
+    await expect(client.fetchGroupByIdentifier(cfg, secrets, '   ', false)).rejects.toMatchObject({
+      category: 'schema',
+      httpStatus: null,
+    });
+  });
+
+  it('posts /incimgmt/v1/{id} updates with 200/303/403/409 handling and fetches /users/v1', async () => {
+    const updatedInc = makeIncident({
+      state: 'inProgress',
+      owner: 'john.doe@example.com',
+      team: 'aaaa1111-2222-3333-4444-555566667777',
+    });
+    let postMode: '200-inc' | '200-empty' | '303' | '400' | '403' | '409' = '200-inc';
+    let usersMode: 'array' | 'wrapped' | '403' = 'array';
+
+    const fetchMock = vi.fn<HttpClient['fetch']>((url, init) => {
+      if (url.includes('/incimgmt/v1/')) {
+        if (postMode === '303') {
+          return Promise.resolve(new Response(null, { status: 303 }));
+        }
+        if (postMode === '200-empty') {
+          return Promise.resolve(new Response('', { status: 200 }));
+        }
+        if (postMode === '400') {
+          return Promise.resolve(jsonResponse({ message: 'Invalid field transition' }, 400));
+        }
+        if (postMode === '403') {
+          return Promise.resolve(jsonResponse({ error: 'Forbidden' }, 403));
+        }
+        if (postMode === '409') {
+          return Promise.resolve(jsonResponse({ message: 'Conflict on incident state' }, 409));
+        }
+        return Promise.resolve(jsonResponse(updatedInc, 200));
+      }
+
+      if (url.includes('/users/v1')) {
+        if (usersMode === '403') {
+          return Promise.resolve(jsonResponse({ error: 'Forbidden: public.users' }, 403));
+        }
+        const user1 = {
+          id: 'john.doe@example.com',
+          fullName: 'John Doe',
+          emailAddress: 'john.doe@example.com',
+          groups: ['aaaa1111-2222-3333-4444-555566667777'],
+          roles: ['operator'],
+        };
+        const payload = usersMode === 'array' ? [user1] : { users: [user1] };
+        return Promise.resolve(jsonResponse(payload, 200));
+      }
+
+      expect(init?.method).toBeDefined();
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const client = createOcmApiClient({ fetch: fetchMock });
+    const cfg = makeConfig({
+      proxyConfig: {
+        mode: 'reverse',
+        customBaseUrl: 'https://relay.internal/api',
+        customHeaderNames: ['X-Proxy-Token'],
+      },
+    });
+    const secrets = makeSecrets({ reverseProxyHeaders: { 'X-Proxy-Token': 'relay-tok' } });
+
+    const res200 = await client.updateIncident(cfg, secrets, VALID_UUID, {
+      state: 'inProgress',
+      owner: 'john.doe@example.com',
+    });
+    expect(res200?.state).toBe('inProgress');
+    expect(res200?.owner).toBe('john.doe@example.com');
+    const postInit = fetchMock.mock.calls[0]?.[1];
+    expect(postInit?.method).toBe('POST');
+    expect(postInit?.credentials).toBe('omit');
+    expect((postInit?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect((postInit?.headers as Record<string, string>)['Accept']).toBe('application/json');
+    expect((postInit?.headers as Record<string, string>)['X-Proxy-Token']).toBe('relay-tok');
+    expect((postInit?.headers as Record<string, string>)['Authorization']).toMatch(/^Basic /);
+
+    postMode = '200-empty';
+    expect(
+      await client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).toBeNull();
+
+    postMode = '303';
+    expect(
+      await client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).toBeNull();
+
+    postMode = '403';
+    await expect(
+      client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).rejects.toMatchObject({
+      category: 'auth',
+      httpStatus: 403,
+      message: expect.stringContaining('cem.incidents.edit_incidents') as unknown as string,
+    });
+
+    postMode = '409';
+    await expect(
+      client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).rejects.toMatchObject({
+      httpStatus: 409,
+      message: expect.stringContaining('Bad state transition') as unknown as string,
+    });
+
+    postMode = '400';
+    await expect(
+      client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).rejects.toMatchObject({
+      category: 'filter_syntax',
+      httpStatus: 400,
+    });
+
+    await expect(
+      client.updateIncident(cfg, secrets, 'not-a-uuid', { state: 'inProgress' }),
+    ).rejects.toMatchObject({
+      category: 'schema',
+      httpStatus: null,
+    });
+
+    await expect(client.updateIncident(cfg, secrets, VALID_UUID, {})).rejects.toMatchObject({
+      category: 'schema',
+      httpStatus: null,
+    });
+
+    const usersArr = await client.fetchUsers(cfg, secrets);
+    expect(usersArr).toHaveLength(1);
+    expect(usersArr[0]?.id).toBe('john.doe@example.com');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('/users/v1?groupId=true');
+
+    usersMode = 'wrapped';
+    const usersWrapped = await client.fetchUsers(cfg, secrets, false);
+    expect(usersWrapped).toHaveLength(1);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('/users/v1?groupId=false');
+
+    usersMode = '403';
+    await expect(client.fetchUsers(cfg, secrets)).rejects.toMatchObject({
+      category: 'auth',
+      httpStatus: 403,
+    });
+  });
+
+  it('rejects cleanly without calling fetch when API Base URL is blank', async () => {
+    const noFetch = vi.fn<HttpClient['fetch']>(() => {
+      throw new Error('fetch should not be called');
+    });
+    const client = createOcmApiClient({ fetch: noFetch });
+    const blankCfg = makeConfig({ apiBaseUrl: '' });
+    const secrets = makeSecrets();
+
+    await expect(client.queryIncidents(blankCfg, secrets)).rejects.toMatchObject({
+      category: 'unknown',
+      httpStatus: null,
+      message:
+        'API Base URL is not configured. Set your API Base URL in Options -> Connection & Shift.',
+    });
+    await expect(client.fetchGroups(blankCfg, secrets)).rejects.toMatchObject({
+      category: 'unknown',
+      httpStatus: null,
+    });
+    await expect(client.fetchUsers(blankCfg, secrets)).rejects.toMatchObject({
+      category: 'unknown',
+      httpStatus: null,
+    });
+    await expect(
+      client.updateIncident(blankCfg, secrets, VALID_UUID, { state: 'inProgress' }),
+    ).rejects.toMatchObject({
+      category: 'unknown',
+      httpStatus: null,
+    });
+    const diag = await client.testConnection(blankCfg, secrets);
+    expect(diag.diagnostics.ok).toBe(false);
+    expect(diag.diagnostics.errorCategory).toBe('unknown');
+    expect(diag.diagnostics.message).toContain('API Base URL is not configured');
+    expect(noFetch).not.toHaveBeenCalled();
   });
 });

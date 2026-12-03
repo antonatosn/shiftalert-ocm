@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { buildEffectiveTeamAliases } from '../../shared/schemas.js';
 import type {
   Event,
   ExtensionRequest,
@@ -14,8 +15,9 @@ import {
   openExternalUrl,
   sanitizeExternalUrl,
   toSearchableIncidents,
+  type SearchableIncidentRecord,
 } from '../components/IncidentRow.js';
-import { NotificationBanner } from '../components/NotificationBanner.js';
+import { AckFeedbackBanner, NotificationBanner } from '../components/NotificationBanner.js';
 import {
   applyThemePreference,
   sendExtensionRequest,
@@ -97,6 +99,32 @@ function computeElapsedSeconds(record: LocalIncidentRecord, nowMs: number): numb
   return Math.max(0, Math.floor((nowMs - startMs) / 1000));
 }
 
+function computeCriticalItems(
+  state: ExtensionRuntimeState,
+  effectiveTeamAliases: Readonly<Record<string, string>>,
+  focusIncidentId: string | undefined,
+): readonly SearchableIncidentRecord[] {
+  const alarmIds = new Set(state.watchdog.activeAlarmIncidentIds);
+  const items = toSearchableIncidents(state.incidentsById, effectiveTeamAliases).filter(
+    (item) =>
+      item.record.triageBucket === 'triggered' &&
+      (item.priority <= 2 || alarmIds.has(item.id) || item.id === focusIncidentId),
+  );
+
+  if (focusIncidentId !== undefined) {
+    items.sort((a, b) => {
+      if (a.id === focusIncidentId && b.id !== focusIncidentId) {
+        return -1;
+      }
+      if (b.id === focusIncidentId && a.id !== focusIncidentId) {
+        return 1;
+      }
+      return 0;
+    });
+  }
+  return items;
+}
+
 /**
  * Focused utilitarian Critical Alert Window for unacknowledged P1/P2 pages.
  * Renders live elapsed time, live escalation countdown, top correlated event & runbooks,
@@ -128,6 +156,8 @@ export function AlertApp({
     }
   }
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [silencing, setSilencing] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -195,33 +225,23 @@ export function AlertApp({
     };
   }, []);
 
+  const effectiveTeamAliases = useMemo(
+    () =>
+      runtimeState === null
+        ? {}
+        : buildEffectiveTeamAliases(
+            runtimeState.cachedGroups.groups,
+            runtimeState.config.teamAliases,
+          ),
+    [runtimeState],
+  );
+
   const criticalItems = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
-    const alarmIds = new Set(runtimeState.watchdog.activeAlarmIncidentIds);
-    const items = toSearchableIncidents(
-      runtimeState.incidentsById,
-      runtimeState.config.teamAliases,
-    ).filter(
-      (item) =>
-        item.record.triageBucket === 'triggered' &&
-        (item.priority <= 2 || alarmIds.has(item.id) || item.id === focusIncidentId),
-    );
-
-    if (focusIncidentId !== undefined) {
-      items.sort((a, b) => {
-        if (a.id === focusIncidentId && b.id !== focusIncidentId) {
-          return -1;
-        }
-        if (b.id === focusIncidentId && a.id !== focusIncidentId) {
-          return 1;
-        }
-        return 0;
-      });
-    }
-    return items;
-  }, [runtimeState, focusIncidentId]);
+    return computeCriticalItems(runtimeState, effectiveTeamAliases, focusIncidentId);
+  }, [runtimeState, focusIncidentId, effectiveTeamAliases]);
 
   useEffect(() => {
     for (const item of criticalItems) {
@@ -239,13 +259,26 @@ export function AlertApp({
 
   const handleAck = async (incidentId: string): Promise<void> => {
     setBusyId(incidentId);
+    setAckError(null);
+    setAckWarning(null);
     const response = await sendReq({ type: 'ACK_INCIDENT', incidentId });
     setBusyId(null);
     if (response.ok && response.type === 'ACK_INCIDENT') {
       setRuntimeState(response.state);
       setErrorMessage(null);
+      if (response.warning !== undefined) {
+        setAckWarning(response.warning);
+        return;
+      }
+      const nextAliases = buildEffectiveTeamAliases(
+        response.state.cachedGroups.groups,
+        response.state.config.teamAliases,
+      );
+      if (computeCriticalItems(response.state, nextAliases, focusIncidentId).length === 0) {
+        handleClose();
+      }
     } else if (!response.ok) {
-      setErrorMessage(response.error);
+      setAckError(response.error);
     }
   };
 
@@ -265,7 +298,11 @@ export function AlertApp({
     if (runtimeState === null) {
       return;
     }
-    const url = buildIncidentWebUrl(record.incident, runtimeState.config.incidentWebUrlTemplate);
+    const url = buildIncidentWebUrl(
+      record.incident,
+      runtimeState.config.incidentWebUrlTemplate,
+      runtimeState.config.apiBaseUrl,
+    );
     if (url === undefined) {
       return;
     }
@@ -357,6 +394,17 @@ export function AlertApp({
           }}
         />
       )}
+
+      <AckFeedbackBanner
+        error={ackError}
+        warning={ackWarning}
+        onDismissError={() => {
+          setAckError(null);
+        }}
+        onDismissWarning={() => {
+          setAckWarning(null);
+        }}
+      />
 
       <main aria-label="Critical alert incidents" className="flex-1 overflow-y-auto ext-scroll">
         {isLoading && runtimeState === null ? (

@@ -1,10 +1,17 @@
 import type { z } from 'zod';
 import type {
+  AckBehaviorConfigSchema,
+  AckFieldActionSchema,
+  AckModeSchema,
+  AckOwnerActionSchema,
+  AckTargetStateSchema,
   AlertProfileSchema,
   AlertRuleActionSchema,
   AlertRuleSchema,
   AttributeSpecSchema,
   CachedAttributesSchema,
+  CachedGroupsSchema,
+  CachedUsersSchema,
   DesktopDeliveryStatusSchema,
   DiagnosticsResultSchema,
   ErrorCategorySchema,
@@ -16,16 +23,23 @@ import type {
   ExtensionRequestSchema,
   ExtensionRuntimeStateSchema,
   ExtensionSecretsSchema,
+  GroupsSyncStatusSchema,
   HttpCacheEntrySchema,
   IncidentNoteSchema,
+  IncidentResolutionCodeSchema,
   IncidentSchema,
   IncidentStateSchema,
+  IncidentUpdatePayloadSchema,
   IncidentV1ResponseSchema,
   IncidentV2ResponseSchema,
+  InferredApiKeyUser,
   LocalIncidentRecordSchema,
   NotificationHealthSchema,
   NotificationPermissionLevelSchema,
+  OcmGroupSchema,
+  OcmUserSummarySchema,
   OsPlatformSchema,
+  PlayableAlertProfile,
   PollLogEntrySchema,
   PriorityAlertMatrixSchema,
   PriorityAlertSettingSchema,
@@ -34,6 +48,7 @@ import type {
   ProxyControlLevelSchema,
   ProxyModeSchema,
   ProxySchemeSchema,
+  ResolvedCurrentUser,
   ResourceSchema,
   RuleCombinator,
   RuleCondition,
@@ -42,12 +57,14 @@ import type {
   RuleOperator,
   RuleValue,
   RunbookRefSchema,
+  SoundProfileMetadata,
   ThemePreferenceSchema,
   TimelineEntrySchema,
   TimelineEntryTypeSchema,
   TriageBucketSchema,
   TypeSchema,
   UrlAndDescriptionSchema,
+  UsersSyncStatusSchema,
   WatchdogStateSchema,
   WatchdogStatusSchema,
 } from './schemas.js';
@@ -89,10 +106,23 @@ export type EventCombiner = z.infer<typeof EventCombinerSchema>;
 export type { RuleCombinator, RuleCondition, RuleField, RuleGroup, RuleOperator, RuleValue };
 
 export type AlertProfile = z.infer<typeof AlertProfileSchema>;
+export type { PlayableAlertProfile, SoundProfileMetadata };
+export {
+  defaultSoundProfileForPriority,
+  isLoopingSoundProfile,
+  SOUND_PROFILE_CATALOG,
+} from './schemas.js';
 export type AlertRuleAction = DeepReadonly<z.infer<typeof AlertRuleActionSchema>>;
 export type AlertRule = DeepReadonly<z.infer<typeof AlertRuleSchema>>;
 export type PriorityAlertSetting = DeepReadonly<z.infer<typeof PriorityAlertSettingSchema>>;
 export type PriorityAlertMatrix = DeepReadonly<z.infer<typeof PriorityAlertMatrixSchema>>;
+export type AckMode = z.infer<typeof AckModeSchema>;
+export type AckFieldAction = z.infer<typeof AckFieldActionSchema>;
+export type AckOwnerAction = z.infer<typeof AckOwnerActionSchema>;
+export type AckTargetState = z.infer<typeof AckTargetStateSchema>;
+export type IncidentResolutionCode = z.infer<typeof IncidentResolutionCodeSchema>;
+export type AckBehaviorConfig = DeepReadonly<z.infer<typeof AckBehaviorConfigSchema>>;
+export type IncidentUpdatePayload = DeepReadonly<z.infer<typeof IncidentUpdatePayloadSchema>>;
 export type ExtensionConfig = DeepReadonly<z.infer<typeof ExtensionConfigSchema>>;
 export type ExtensionSecrets = DeepReadonly<z.infer<typeof ExtensionSecretsSchema>>;
 
@@ -112,6 +142,13 @@ export type DesktopDeliveryStatus = z.infer<typeof DesktopDeliveryStatusSchema>;
 export type NotificationHealth = DeepReadonly<z.infer<typeof NotificationHealthSchema>>;
 export type DiagnosticsResult = DeepReadonly<z.infer<typeof DiagnosticsResultSchema>>;
 export type CachedAttributes = DeepReadonly<z.infer<typeof CachedAttributesSchema>>;
+export type OcmGroup = DeepReadonly<z.infer<typeof OcmGroupSchema>>;
+export type GroupsSyncStatus = z.infer<typeof GroupsSyncStatusSchema>;
+export type CachedGroups = DeepReadonly<z.infer<typeof CachedGroupsSchema>>;
+export type OcmUserSummary = DeepReadonly<z.infer<typeof OcmUserSummarySchema>>;
+export type UsersSyncStatus = z.infer<typeof UsersSyncStatusSchema>;
+export type CachedUsers = DeepReadonly<z.infer<typeof CachedUsersSchema>>;
+export type { InferredApiKeyUser, ResolvedCurrentUser };
 export type ExtensionRuntimeState = DeepReadonly<z.infer<typeof ExtensionRuntimeStateSchema>>;
 
 export type ExtensionRequest = DeepReadonly<z.infer<typeof ExtensionRequestSchema>>;
@@ -128,6 +165,8 @@ export type ExtensionResponse =
       readonly type: 'ACK_INCIDENT';
       readonly incidentId: string;
       readonly state: ExtensionRuntimeState;
+      readonly ibmUpdated?: boolean | undefined;
+      readonly warning?: string | undefined;
     }
   | {
       readonly ok: true;
@@ -211,6 +250,27 @@ export type ExtensionResponse =
       readonly latencyMs: number;
       readonly httpStatus?: number | undefined;
       readonly message: string;
+    }
+  | {
+      readonly ok: true;
+      readonly type: 'SYNC_GROUPS';
+      readonly cachedGroups: CachedGroups;
+      readonly latencyMs: number;
+    }
+  | {
+      readonly ok: true;
+      readonly type: 'RESOLVE_GROUP';
+      readonly found: boolean;
+      readonly group?: OcmGroup | undefined;
+      readonly latencyMs: number;
+      readonly httpStatus: number;
+      readonly message: string;
+    }
+  | {
+      readonly ok: true;
+      readonly type: 'SYNC_USERS';
+      readonly cachedUsers: CachedUsers;
+      readonly latencyMs: number;
     }
   | {
       readonly ok: false;

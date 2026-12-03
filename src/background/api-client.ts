@@ -9,11 +9,15 @@ import {
   AttributeListResponseSchema,
   ErrorResponseSchema,
   EventsResponseSchema,
+  GroupsListResponseSchema,
   IncidentIdSchema,
   IncidentSchema,
+  IncidentUpdatePayloadSchema,
+  OcmGroupSchema,
   parseIncidentV1Response,
   parseIncidentV2Response,
   TimelineResponseSchema,
+  UsersListResponseSchema,
 } from '../shared/schemas.js';
 import type {
   AttributeSpec,
@@ -24,6 +28,9 @@ import type {
   ExtensionConfig,
   ExtensionSecrets,
   Incident,
+  IncidentUpdatePayload,
+  OcmGroup,
+  OcmUserSummary,
   ProxyControlLevel,
   ProxyMode,
   TimelineEntry,
@@ -32,6 +39,8 @@ import type {
 export const MAX_V2_PAGES = 10;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const V1_INCIDENT_CEILING = 500;
+export const MISSING_API_BASE_URL_MESSAGE =
+  'API Base URL is not configured. Set your API Base URL in Options -> Connection & Shift.';
 
 export interface OcmApiErrorInit {
   readonly message: string;
@@ -157,6 +166,35 @@ export interface OcmApiClient {
     signal?: AbortSignal,
     options?: RequestHeaderOptions,
   ): Promise<readonly TimelineEntry[]>;
+  fetchGroups(
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<readonly OcmGroup[]>;
+  fetchGroupByIdentifier(
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    query: string,
+    byId: boolean,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<OcmGroup | null>;
+  updateIncident(
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    incidentId: string,
+    payload: IncidentUpdatePayload,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<Incident | null>;
+  fetchUsers(
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    groupId?: boolean,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<readonly OcmUserSummary[]>;
   testConnection(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
@@ -234,6 +272,45 @@ export function buildRequestHeaders(
 
 const HTTP_400_AUTH_PATTERN = /authoriz|authenticat|credential|api[\s_-]?key/i;
 
+function toPlainRecord(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, unknown>;
+}
+
+function extractNestedErrorText(rawError: unknown): string | undefined {
+  if (typeof rawError === 'string') {
+    const trimmed = rawError.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 500) : undefined;
+  }
+  const obj = toPlainRecord(rawError);
+  if (obj === undefined) {
+    return undefined;
+  }
+  const candidates = [
+    obj['message'],
+    obj['error'],
+    obj['detail'],
+    obj['description'],
+    obj['reason'],
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim().slice(0, 500);
+    }
+  }
+  if (typeof obj['code'] === 'string' && obj['code'].trim().length > 0) {
+    return obj['code'].trim().slice(0, 500);
+  }
+  try {
+    const serialized = JSON.stringify(obj);
+    return serialized.length > 2 ? serialized.slice(0, 500) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseErrorResponseBody(bodyText: string): {
   readonly errorResponse?: ErrorResponse | undefined;
   readonly plainTextMessage?: string | undefined;
@@ -248,8 +325,30 @@ function parseErrorResponseBody(bodyText: string): {
       const msg = parsedJson.trim();
       return msg.length > 0 ? { plainTextMessage: msg.slice(0, 500) } : {};
     }
-    const result = ErrorResponseSchema.safeParse(parsedJson);
-    return result.success ? { errorResponse: result.data } : {};
+    const parsedRecord = toPlainRecord(parsedJson);
+    let normalizedPayload: unknown = parsedJson;
+    let fallbackMessage: string | undefined;
+    if (parsedRecord?.['error'] !== undefined && typeof parsedRecord['error'] !== 'string') {
+      fallbackMessage = extractNestedErrorText(parsedRecord['error']);
+      const withoutObjectError: Record<string, unknown> = {};
+      for (const key of Object.keys(parsedRecord)) {
+        if (key !== 'error') {
+          withoutObjectError[key] = parsedRecord[key];
+        }
+      }
+      if (fallbackMessage !== undefined) {
+        withoutObjectError['error'] = fallbackMessage;
+      }
+      normalizedPayload = withoutObjectError;
+    }
+    const result = ErrorResponseSchema.safeParse(normalizedPayload);
+    if (result.success) {
+      return {
+        errorResponse: result.data,
+        ...(fallbackMessage !== undefined ? { plainTextMessage: fallbackMessage } : {}),
+      };
+    }
+    return fallbackMessage !== undefined ? { plainTextMessage: fallbackMessage } : {};
   } catch {
     return { plainTextMessage: trimmed.replace(/\s+/g, ' ').slice(0, 500) };
   }
@@ -509,21 +608,54 @@ export function createOcmApiClient(
 
   interface HttpGetOutcome {
     readonly notModified: boolean;
+    readonly notFound?: boolean | undefined;
     readonly etag?: string | undefined;
     readonly lastModified?: string | undefined;
     readonly json?: unknown;
   }
 
-  const executeHttpGet = async (
-    config: ExtensionConfig,
-    secrets: ExtensionSecrets,
-    endpointPath: string,
-    queryParams?: ServerQueryParams,
-    signal?: AbortSignal,
-    headerOptions?: RequestHeaderOptions,
-    validators?: QueryValidators,
-  ): Promise<HttpGetOutcome> => {
+  interface HttpGetExtraOptions {
+    readonly extraSearchParams?: Readonly<Record<string, string>> | undefined;
+    readonly allowNotFound?: boolean | undefined;
+  }
+
+  interface HttpRequestParams {
+    readonly method: 'GET' | 'POST';
+    readonly config: ExtensionConfig;
+    readonly secrets: ExtensionSecrets;
+    readonly endpointPath: string;
+    readonly queryParams?: ServerQueryParams | undefined;
+    readonly extraSearchParams?: Readonly<Record<string, string>> | undefined;
+    readonly headerOptions?: RequestHeaderOptions | undefined;
+    readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
+    readonly body?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+
+  const executeHttpRequest = async (
+    params: HttpRequestParams,
+  ): Promise<{ readonly response: Response; readonly extraSecrets: string[] }> => {
+    const {
+      method,
+      config,
+      secrets,
+      endpointPath,
+      queryParams,
+      extraSearchParams,
+      headerOptions,
+      extraHeaders,
+      body,
+      signal,
+    } = params;
     const baseUrl = resolveEffectiveApiBaseUrl(config);
+    if (baseUrl.length === 0) {
+      throw new OcmApiError({
+        message: MISSING_API_BASE_URL_MESSAGE,
+        category: 'unknown',
+        httpStatus: null,
+        endpoint: endpointPath,
+      });
+    }
     let requestUrl: URL;
     try {
       requestUrl = new URL(`${baseUrl}${endpointPath}`);
@@ -540,14 +672,18 @@ export function createOcmApiClient(
     if (queryParams !== undefined) {
       appendQueryParams(requestUrl, queryParams);
     }
+    if (extraSearchParams !== undefined) {
+      for (const [key, value] of Object.entries(extraSearchParams)) {
+        requestUrl.searchParams.set(key, value);
+      }
+    }
 
     const extraSecrets = collectExtraSecrets(secrets);
     const headers = buildRequestHeaders(config, secrets, headerOptions);
-    if (validators?.etag !== undefined && validators.etag.trim().length > 0) {
-      headers['If-None-Match'] = validators.etag;
-    }
-    if (validators?.lastModified !== undefined && validators.lastModified.trim().length > 0) {
-      headers['If-Modified-Since'] = validators.lastModified;
+    if (extraHeaders !== undefined) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        headers[key] = value;
+      }
     }
 
     const controller = new AbortController();
@@ -570,14 +706,15 @@ export function createOcmApiClient(
       controller.abort();
     }, timeoutMs);
 
-    let response: Response;
     try {
-      response = await http.fetch(requestUrl.toString(), {
-        method: 'GET',
+      const response = await http.fetch(requestUrl.toString(), {
+        method,
         headers,
         credentials: 'omit',
+        ...(body !== undefined ? { body } : {}),
         signal: controller.signal,
       });
+      return { response, extraSecrets };
     } catch (err: unknown) {
       throw classifyFetchException(
         err,
@@ -592,6 +729,37 @@ export function createOcmApiClient(
         signal.removeEventListener('abort', onExternalAbort);
       }
     }
+  };
+
+  const executeHttpGet = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    endpointPath: string,
+    queryParams?: ServerQueryParams,
+    signal?: AbortSignal,
+    headerOptions?: RequestHeaderOptions,
+    validators?: QueryValidators,
+    extraOptions?: HttpGetExtraOptions,
+  ): Promise<HttpGetOutcome> => {
+    const validatorHeaders: Record<string, string> = {};
+    if (validators?.etag !== undefined && validators.etag.trim().length > 0) {
+      validatorHeaders['If-None-Match'] = validators.etag;
+    }
+    if (validators?.lastModified !== undefined && validators.lastModified.trim().length > 0) {
+      validatorHeaders['If-Modified-Since'] = validators.lastModified;
+    }
+
+    const { response, extraSecrets } = await executeHttpRequest({
+      method: 'GET',
+      config,
+      secrets,
+      endpointPath,
+      queryParams,
+      extraSearchParams: extraOptions?.extraSearchParams,
+      headerOptions,
+      extraHeaders: validatorHeaders,
+      signal,
+    });
 
     const rawEtag = response.headers.get('etag');
     const rawLastMod = response.headers.get('last-modified');
@@ -604,6 +772,13 @@ export function createOcmApiClient(
         notModified: true,
         etag: respEtag ?? validators?.etag,
         lastModified: respLastModified ?? validators?.lastModified,
+      };
+    }
+
+    if (extraOptions?.allowNotFound === true && response.status === 404) {
+      return {
+        notModified: false,
+        notFound: true,
       };
     }
 
@@ -628,6 +803,79 @@ export function createOcmApiClient(
         lastModified: respLastModified,
         json: JSON.parse(bodyText) as unknown,
       };
+    } catch (err: unknown) {
+      throw new OcmApiError({
+        message: `Malformed JSON response from ${endpointPath}`,
+        category: 'schema',
+        httpStatus: response.status,
+        endpoint: endpointPath,
+        cause: err,
+      });
+    }
+  };
+
+  const executeHttpPost = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    endpointPath: string,
+    bodyPayload: unknown,
+    signal?: AbortSignal,
+    headerOptions?: RequestHeaderOptions,
+  ): Promise<unknown> => {
+    const { response, extraSecrets } = await executeHttpRequest({
+      method: 'POST',
+      config,
+      secrets,
+      endpointPath,
+      headerOptions,
+      extraHeaders: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyPayload),
+      signal,
+    });
+
+    if (response.status === 303) {
+      return null;
+    }
+
+    const bodyText = await response.text();
+    if (!response.ok) {
+      const apiErr = classifyHttpError(response.status, bodyText, endpointPath, extraSecrets);
+      if (response.status === 409 && !/bad state transition/i.test(apiErr.message)) {
+        throw new OcmApiError({
+          message: `Bad state transition: ${apiErr.message}`,
+          category: apiErr.category,
+          httpStatus: 409,
+          endpoint: apiErr.endpoint,
+          errorResponse: apiErr.errorResponse,
+          errors: apiErr.errors,
+          cause: apiErr,
+        });
+      }
+      if (
+        response.status === 403 &&
+        endpointPath.startsWith('/incimgmt/v1/') &&
+        !/cem\.incidents\.edit_incidents|edit_incidents/i.test(apiErr.message)
+      ) {
+        throw new OcmApiError({
+          message: `${apiErr.message} (API key requires cem.incidents.edit_incidents)`,
+          category: apiErr.category,
+          httpStatus: 403,
+          endpoint: apiErr.endpoint,
+          errorResponse: apiErr.errorResponse,
+          errors: apiErr.errors,
+          cause: apiErr,
+        });
+      }
+      throw apiErr;
+    }
+
+    const trimmed = bodyText.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+
+    try {
+      return JSON.parse(trimmed) as unknown;
     } catch (err: unknown) {
       throw new OcmApiError({
         message: `Malformed JSON response from ${endpointPath}`,
@@ -929,6 +1177,114 @@ export function createOcmApiClient(
     return parseWithSchema(endpoint, (payload) => TimelineResponseSchema.parse(payload), json);
   };
 
+  const fetchGroups = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<readonly OcmGroup[]> => {
+    const endpoint = '/groups/v1';
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    return parseWithSchema(endpoint, (payload) => GroupsListResponseSchema.parse(payload), json);
+  };
+
+  const fetchGroupByIdentifier = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    query: string,
+    byId: boolean,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<OcmGroup | null> => {
+    const trimmedQuery = query.trim();
+    if (trimmedQuery.length === 0) {
+      throw new OcmApiError({
+        message: 'Group identifier query must not be empty.',
+        category: 'schema',
+        httpStatus: null,
+        endpoint: '/groups/v1/{query}',
+      });
+    }
+    const endpoint = `/groups/v1/${encodeURIComponent(trimmedQuery)}`;
+    const res = await executeHttpGet(
+      config,
+      secrets,
+      endpoint,
+      undefined,
+      signal,
+      options,
+      undefined,
+      {
+        extraSearchParams: { groupId: byId ? 'true' : 'false' },
+        allowNotFound: true,
+      },
+    );
+    if (res.notFound === true) {
+      return null;
+    }
+    return parseWithSchema(endpoint, (payload) => OcmGroupSchema.parse(payload), res.json);
+  };
+
+  const updateIncident = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    incidentId: string,
+    payload: IncidentUpdatePayload,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<Incident | null> => {
+    const endpointPattern = '/incimgmt/v1/{id}';
+    const validId = validateIncidentIdOrThrow(incidentId, endpointPattern);
+    const parsedPayload = IncidentUpdatePayloadSchema.safeParse(payload);
+    if (!parsedPayload.success) {
+      throw new OcmApiError({
+        message:
+          parsedPayload.error.issues[0]?.message ??
+          `Schema validation failed for ${endpointPattern}`,
+        category: 'schema',
+        httpStatus: null,
+        endpoint: endpointPattern,
+        errors: parsedPayload.error.issues,
+      });
+    }
+    const endpoint = `/incimgmt/v1/${encodeURIComponent(validId)}`;
+    const json = await executeHttpPost(
+      config,
+      secrets,
+      endpoint,
+      parsedPayload.data,
+      signal,
+      options,
+    );
+    if (json === null) {
+      return null;
+    }
+    return parseWithSchema(endpoint, (raw) => IncidentSchema.parse(raw), json);
+  };
+
+  const fetchUsers = async (
+    config: ExtensionConfig,
+    secrets: ExtensionSecrets,
+    groupId = true,
+    signal?: AbortSignal,
+    options?: RequestHeaderOptions,
+  ): Promise<readonly OcmUserSummary[]> => {
+    const endpoint = '/users/v1';
+    const res = await executeHttpGet(
+      config,
+      secrets,
+      endpoint,
+      undefined,
+      signal,
+      options,
+      undefined,
+      {
+        extraSearchParams: { groupId: groupId ? 'true' : 'false' },
+      },
+    );
+    return parseWithSchema(endpoint, (payload) => UsersListResponseSchema.parse(payload), res.json);
+  };
+
   const testConnection = async (
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
@@ -1015,6 +1371,10 @@ export function createOcmApiClient(
     fetchIncidentById,
     fetchIncidentEvents,
     fetchIncidentTimeline,
+    fetchGroups,
+    fetchGroupByIdentifier,
+    updateIncident,
+    fetchUsers,
     testConnection,
   };
 }

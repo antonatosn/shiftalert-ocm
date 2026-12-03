@@ -198,15 +198,29 @@ describe('alert-manager', () => {
     expect(parseIncidentIdFromNotificationId('other-id')).toBeNull();
 
     const cfg = createDefaultConfig();
-    expect(buildIncidentWebUrl(cfg, makeIncident({ id: 'inc 1' }))).toBe(
-      'https://oncallmanager.ibm.com/incidents/inc%201',
-    );
+    expect(buildIncidentWebUrl(cfg, makeIncident({ id: 'inc 1' }))).toBeNull();
+    expect(
+      buildIncidentWebUrl(
+        { ...cfg, apiBaseUrl: 'https://ocm.example.com/api' },
+        makeIncident({ id: 'inc 1' }),
+      ),
+    ).toBe('https://ocm.example.com/incidents/inc%201');
     expect(
       buildIncidentWebUrl(
         { ...cfg, incidentWebUrlTemplate: 'javascript:alert(1)' },
         makeIncident({ id: 'x1' }),
       ),
-    ).toBe('https://oncallmanager.ibm.com/incidents/x1');
+    ).toBeNull();
+    expect(
+      buildIncidentWebUrl(
+        {
+          ...cfg,
+          apiBaseUrl: 'https://ocm.example.com/api',
+          incidentWebUrlTemplate: 'javascript:alert(1)',
+        },
+        makeIncident({ id: 'x1' }),
+      ),
+    ).toBe('https://ocm.example.com/incidents/x1');
 
     expect(resolveEffectiveAlertPolicy(1, { ...cfg, onDuty: false })).toMatchObject({
       notify: false,
@@ -399,10 +413,14 @@ describe('alert-manager', () => {
     const simP3 = await mgr.simulateAlert(3);
     expect(simP3.watchdog.activeAlarmPriority).toBe(1);
 
-    await mgr.openIncidentInTab(createDefaultConfig(), makeIncident({ id: 'inc-open' }));
-    expect(h.spies.createTab).toHaveBeenCalledWith(
-      'https://oncallmanager.ibm.com/incidents/inc-open',
+    await mgr.openIncidentInTab(createDefaultConfig(), makeIncident({ id: 'inc-blank' }));
+    expect(h.spies.createTab).not.toHaveBeenCalled();
+
+    await mgr.openIncidentInTab(
+      { ...createDefaultConfig(), apiBaseUrl: 'https://ocm.example.com/api' },
+      makeIncident({ id: 'inc-open' }),
     );
+    expect(h.spies.createTab).toHaveBeenCalledWith('https://ocm.example.com/incidents/inc-open');
 
     const manyTriggered: Record<string, LocalIncidentRecord> = {};
     for (let i = 0; i < 105; i += 1) {
@@ -448,5 +466,91 @@ describe('alert-manager', () => {
     expect(resolveEffectiveAlertPolicy(1, cfg, { type: 'alert', profile: 'none' }).siren).toBe(
       false,
     );
+  });
+
+  it('resolves custom soundProfile policies and forwards them through dispatchAlerts, reconcileActiveAudio, and playSiren', async () => {
+    const h = createAlertHarness();
+    const mgr = createAlertManager(h.adapters, h.storage, () => 1_764_410_400_000);
+    const defaultCfg = createDefaultConfig();
+
+    // Matrix custom siren + rule custom siren resolution
+    const matrixCfg = {
+      ...defaultCfg,
+      priorityAlertMatrix: {
+        ...defaultCfg.priorityAlertMatrix,
+        1: { ...defaultCfg.priorityAlertMatrix['1'], soundProfile: 'siren_european' as const },
+        2: { ...defaultCfg.priorityAlertMatrix['2'], soundProfile: 'siren_radar_pulse' as const },
+      },
+    };
+    expect(resolveEffectiveAlertPolicy(1, matrixCfg)).toMatchObject({
+      siren: true,
+      soundProfile: 'siren_european',
+      loop: true,
+    });
+    expect(
+      resolveEffectiveAlertPolicy(3, matrixCfg, { type: 'alert', profile: 'siren_airhorn' }),
+    ).toMatchObject({
+      siren: true,
+      soundProfile: 'siren_airhorn',
+      loop: true,
+    });
+
+    // dispatchAlerts selects winning highest-priority incident's soundProfile (P1 overrides P2)
+    const incP1 = makeIncident({ id: 'inc-eu', priority: 1 });
+    const incP2 = makeIncident({ id: 'inc-radar', priority: 2 });
+    const recP1: LocalIncidentRecord = {
+      incident: incP1,
+      triageBucket: 'triggered',
+      localAckedAt: null,
+      snoozedUntil: null,
+      firstSeenAt: '2026-11-29T10:00:00.000Z',
+      lastAlertedAt: '2026-11-29T10:00:00.000Z',
+      notes: [],
+    };
+    const recP2: LocalIncidentRecord = {
+      ...recP1,
+      incident: incP2,
+    };
+
+    await mgr.dispatchAlerts(
+      [
+        { reason: 'new_incident', incident: incP2, priority: 2 },
+        { reason: 'new_incident', incident: incP1, priority: 1 },
+      ],
+      {
+        config: matrixCfg,
+        incidentsById: { 'inc-eu': recP1, 'inc-radar': recP2 },
+        watchdog: createDefaultWatchdogState(),
+        activeAlarmIncidentIds: ['inc-eu', 'inc-radar'],
+        highestActivePriority: 1,
+      },
+    );
+    expect(h.spies.sendMessage).toHaveBeenLastCalledWith({
+      type: 'PLAY_SIREN',
+      priority: 1,
+      volume: matrixCfg.volume,
+      loop: true,
+      soundProfile: 'siren_european',
+    });
+
+    // reconcileActiveAudio forwards the winning rule/matrix soundProfile
+    await mgr.reconcileActiveAudio(matrixCfg, {
+      'inc-radar': {
+        ...recP2,
+        matchedAction: { type: 'alert', profile: 'siren_klaxon' },
+      },
+    });
+    expect(h.spies.sendMessage).toHaveBeenLastCalledWith({
+      type: 'PLAY_SIREN',
+      priority: 2,
+      volume: matrixCfg.volume,
+      loop: true,
+      soundProfile: 'siren_klaxon',
+    });
+
+    // 'none' profile skips playing cleanly
+    const countBeforeNone = h.spies.sendMessage.mock.calls.length;
+    await mgr.playSiren(1, 0.9, true, 'none');
+    expect(h.spies.sendMessage.mock.calls.length).toBe(countBeforeNone);
   });
 });

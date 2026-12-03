@@ -38,23 +38,25 @@ An independent, unofficial **Chrome Manifest V3** extension for monitoring, filt
   - Conditional `ETag` / `If-Modified-Since` (`304 Not Modified`) caching and automatic exponential backoff on HTTP `429` / `5xx`.
   - Rolling lookback window (`starttime`) with client-side state diffing to catch new pages, reassignments, priority escalations, and reopens.
   - Explicit toolbar badge (`!`) and desktop alerts when authentication fails (`400`/`401`/`403`) or monitoring goes offline—no silent disconnects.
-- **Priority-Based Alerting & Audio Sirens**
-  - Configurable per-priority (P1–P5) matrix for persistent desktop notifications, Web Audio sirens via an isolated MV3 offscreen document, re-nagging intervals, and optional pop-to-front Critical Alert Windows.
+- **Priority-Based Alerting, Multi-Siren Audio Library & Configurable Acknowledge**
+  - Configurable per-priority (P1–P5) matrix for persistent desktop notifications, Web Audio synthesis via an isolated MV3 offscreen document (**7 distinct sirens** plus chimes/pings with individual **Play / Stop** preview buttons), re-nagging intervals, and optional pop-to-front Critical Alert Windows.
+  - Configurable **Acknowledge Button Behavior**: **Local only** silence by default, or opt-in IBM On-Call Manager updates (`POST /api/incimgmt/v1/{id}`) for target state, group assignment, and **Current User** (`currentUserId` / API-key matching) with live payload preview.
   - Built-in **Desktop Delivery & Do Not Disturb (DND) Readiness Check** with OS-specific setup guides for **Windows**, **macOS**, and **ChromeOS**.
 - **Keyboard-First Popup & Persistent Side Panel**
   - Compact `380×520` toolbar popup with fuzzy search, `J`/`K` navigation, `A` acknowledge, `Enter` open incident, and adaptive Light/Dark themes.
   - Persistent Chrome Side Panel workspace with correlated event inspection, incident timeline history, runbook links, local timestamped notes, and Markdown report export.
-- **Two-Stage Mix-and-Match Alert Filters**
+- **Two-Stage Mix-and-Match Alert Filters, Directory Sync & Bulk Alias Import**
   - Stage 1 server-side filter syntax linter (`incident_filter` and `event_filter_1..5`) for the IBM Cloud Event Management Swagger 2.0 API.
-  - Stage 2 client-side nested `ALL`/`ANY` rule builder matching priority, service, owner, team (with friendly UUID alias mapping), summary, and event fields—plus a live match preview.
+  - Stage 2 client-side nested `ALL`/`ANY` rule builder matching priority, service, owner, team (with friendly UUID alias mapping, IBM **Groups & Users API** sync, and **Bulk Group Alias Import** supporting `uuid = alias` + `#` comments), summary, and event fields—plus a live match preview.
 - **Corporate Proxy Support**
   - **System Default** browser proxy
   - **Scoped PAC** (HTTP, HTTPS, SOCKS4, SOCKS5) with optional HTTP `407` proxy authentication—strictly scoped to your configured OCM hostname(s) while routing all other browsing `DIRECT`
   - **PAC URL**
   - **Reverse Proxy** (custom API base URL and custom request headers)
-- **Local-Only Privacy & Security**
-  - Credentials and incident payloads stay strictly on-device in `chrome.storage.local` (or optional `chrome.storage.session` cleared on browser exit). Never uses `chrome.storage.sync`, external analytics, or remote code.
-  - Diagnostics export automatically redacts passwords, Basic/Bearer tokens, and reverse-proxy header values. See [PRIVACY.md](./PRIVACY.md).
+- **Local-Only Privacy, Dynamic Host Permissions & Credential-Free Backup**
+  - Zero static `host_permissions` bundled—host access is granted dynamically per user-entered URL via **Grant Host Access**.
+  - Credentials and incident/directory snapshots stay strictly on-device in `chrome.storage.local` (or optional `chrome.storage.session` cleared on browser exit). Never uses `chrome.storage.sync`, external analytics, or remote code.
+  - **Credential-Free Config Import / Export** strips API keys, passwords, proxy usernames, and custom proxy headers (with a pre-download notice), and diagnostics export automatically redacts secrets. See [PRIVACY.md](./PRIVACY.md).
 
 ---
 
@@ -83,14 +85,14 @@ See [CHROME_WEB_STORE.md](./CHROME_WEB_STORE.md) for the store listing copy, per
 
 1. Click the **ShiftAlert** toolbar icon and open **Options Studio** (or right-click the icon → **Options**).
 2. Under **Connection & Shift**:
-   - Confirm your **API Base URL** (defaults to `https://oncallmanager.ibm.com/api`).
-   - Enter your IBM On-Call Manager **API Key Name** and **API Key Password** (read-only Incident Query permissions).
+   - Enter your **API Base URL** (for example `https://your-ocm-host.example.com/api`) and click **Grant Host Access** so Chrome permits requests only to your chosen origin. The paired **Incident Web UI URL Template** stays linked to your API Base URL automatically unless you customize it.
+   - Enter your IBM On-Call Manager **API Key Name** and **API Key Password** (Incident Query permissions for monitoring; optional `public.groups` / `public.users` scopes for directory pickers, and optional `cem.incidents.edit_incidents` scope if opting into IBM incident updates on acknowledge), plus optional **Current User**.
    - Keep the **30s** default poll interval (or optionally switch to `5s (Fast Poll)` if your rate limits allow).
    - Click **Test Connection & Sync Attributes** and **Save Changes**.
 3. Under **Alerts & Audio**:
-   - Run **Test Desktop Delivery** to verify OS notifications aren't silenced by Focus Assist / Do Not Disturb.
-4. Under **Alert Filters** and **Proxy Manager** (optional):
-   - Add team UUID aliases, mix-and-match alert rules, or corporate proxy routing.
+   - Run **Test Desktop Delivery** to verify OS notifications aren't silenced by Focus Assist / Do Not Disturb, audition all **7 sirens** and chimes in **Siren & Sound Library**, and choose **Local only** or **Update incident in IBM On-Call Manager** for Acknowledge Button Behavior.
+4. Under **Alert Filters**, **Proxy Manager**, and **Privacy & Diagnostics** (optional):
+   - Sync groups/users or bulk-import team UUID aliases (`uuid = label`), configure mix-and-match alert rules or corporate proxy routing, and export/import credential-free configuration backups.
 
 ---
 

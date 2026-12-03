@@ -4,6 +4,7 @@ import type {
   HighlightRange,
   SearchableIncidentLike,
 } from '../../shared/fuzzy-search.js';
+import { resolveIncidentWebUrl } from '../../shared/schemas.js';
 import type { Incident, LocalIncidentRecord, ProxyConfig } from '../../shared/types.js';
 import { HighlightText } from './HighlightText.js';
 
@@ -206,7 +207,7 @@ export function formatEscalationLabel(record: LocalIncidentRecord, nowMs: number
 }
 
 /**
- * Formats concrete operational acknowledgement metadata (`Ack'd 4m ago by @nikos`).
+ * Formats concrete operational acknowledgement metadata (`Ack'd 4m ago by @john.doe`).
  */
 export function formatAckMetadata(record: LocalIncidentRecord, nowMs: number): string {
   const ackTimestamp =
@@ -266,26 +267,15 @@ export function sanitizeExternalUrl(rawUrl: string | undefined): string | undefi
 }
 
 /**
- * Resolves the IBM OCM web console URL for an incident using `incidentWebUrlTemplate`
- * or `incident.incidentURL`.
+ * Resolves the IBM OCM web console URL for an incident using `incidentWebUrlTemplate`,
+ * `incident.incidentURL`, or a template derived from `apiBaseUrl`.
  */
-export function buildIncidentWebUrl(incident: Incident, template: string): string | undefined {
-  const defaultTemplate = 'https://oncallmanager.ibm.com/incidents/{id}';
-  const trimmedTemplate = template.trim();
-  const directUrl = sanitizeExternalUrl(incident.incidentURL);
-  if (
-    directUrl !== undefined &&
-    (trimmedTemplate.length === 0 || trimmedTemplate === defaultTemplate)
-  ) {
-    return directUrl;
-  }
-
-  const effectiveTemplate = trimmedTemplate.length > 0 ? trimmedTemplate : defaultTemplate;
-  const displayValue = incident.displayId.trim().length > 0 ? incident.displayId : incident.id;
-  const expanded = effectiveTemplate
-    .replaceAll('{id}', encodeURIComponent(incident.id))
-    .replaceAll('{displayId}', encodeURIComponent(displayValue));
-  return sanitizeExternalUrl(expanded) ?? directUrl;
+export function buildIncidentWebUrl(
+  incident: Incident,
+  template: string,
+  apiBaseUrl?: string,
+): string | undefined {
+  return resolveIncidentWebUrl(incident, template, apiBaseUrl) ?? undefined;
 }
 
 /**

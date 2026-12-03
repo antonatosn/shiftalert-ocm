@@ -137,7 +137,7 @@ describe('diff-engine', () => {
       id: 'inc-1',
       priority: 3,
       state: 'assignedToIndividual',
-      owner: 'anton.k',
+      owner: 'john.doe',
     });
     const stepReassigned = evaluateIncidentDiff({
       incomingIncidents: [incReassigned],
@@ -152,7 +152,7 @@ describe('diff-engine', () => {
       id: 'inc-1',
       priority: 1,
       state: 'assignedToIndividual',
-      owner: 'anton.k',
+      owner: 'john.doe',
     });
     const stepEscalated = evaluateIncidentDiff({
       incomingIncidents: [incEscalated],
@@ -169,7 +169,7 @@ describe('diff-engine', () => {
       id: 'inc-1',
       priority: 1,
       state: 'inProgress',
-      owner: 'anton.k',
+      owner: 'john.doe',
     });
     const stepInProgress = evaluateIncidentDiff({
       incomingIncidents: [incInProgress],
@@ -187,7 +187,7 @@ describe('diff-engine', () => {
       id: 'inc-1',
       priority: 1,
       state: 'resolved',
-      owner: 'anton.k',
+      owner: 'john.doe',
     });
     const stepResolved = evaluateIncidentDiff({
       incomingIncidents: [incResolved],
@@ -282,7 +282,7 @@ describe('diff-engine', () => {
         ...requireRecord(res1.nextIncidentsById, 'inc-pay'),
         triageBucket: 'acknowledged',
         localAckedAt: '2026-11-29T12:01:00.000Z',
-        localAckedBy: 'anton',
+        localAckedBy: 'john.doe',
       },
     };
     const resAcked = evaluateIncidentDiff({

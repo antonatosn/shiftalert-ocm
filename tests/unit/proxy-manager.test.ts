@@ -21,6 +21,7 @@ function createMockProxyHarness(
   let currentLevel: ProxyControlLevel = 'controllable_by_this_extension';
   let currentConfig: ExtensionConfig = {
     ...createDefaultConfig(),
+    apiBaseUrl: 'https://ocm.example.com/api',
     apiKeyName: 'user',
     ...initialConfig,
   };
@@ -101,8 +102,8 @@ describe('proxy-manager', () => {
 
     const scopedCfg: ExtensionConfig = {
       ...createDefaultConfig(),
-      apiBaseUrl: 'https://oncallmanager.ibm.com/api',
-      incidentWebUrlTemplate: 'https://console.ibm.com/incidents/{id}',
+      apiBaseUrl: 'https://ocm.example.com/api',
+      incidentWebUrlTemplate: 'https://console.example.com/incidents/{id}',
       proxyConfig: {
         mode: 'scoped',
         scheme: 'SOCKS5',
@@ -114,8 +115,8 @@ describe('proxy-manager', () => {
     const scopedRes = await mgr.applyProxyConfig(scopedCfg);
     expect(scopedRes.applied).toBe(true);
     expect(scopedRes.pacScript).toContain('SOCKS5 127.0.0.1:1080');
-    expect(scopedRes.pacScript).toContain('oncallmanager.ibm.com');
-    expect(scopedRes.pacScript).toContain('console.ibm.com');
+    expect(scopedRes.pacScript).toContain('ocm.example.com');
+    expect(scopedRes.pacScript).toContain('console.example.com');
     expect(h.spies.setPacScript).toHaveBeenCalledTimes(1);
 
     const pacUrlCfg: ExtensionConfig = {
@@ -331,5 +332,32 @@ describe('proxy-manager', () => {
     const errDiag = await mgr.testProxy(throwingApiClient);
     expect(errDiag.ok).toBe(false);
     expect(errDiag.errorCategory).toBe('proxy_unreachable');
+
+    // Blank apiBaseUrl guards across modes
+    const blankConfig = createDefaultConfig();
+    expect((await mgr.applyProxyConfig(blankConfig)).applied).toBe(true);
+    expect(
+      (
+        await mgr.applyProxyConfig({
+          ...blankConfig,
+          proxyConfig: { mode: 'pac_url', pacUrl: 'https://corp.internal/proxy.pac' },
+        })
+      ).applied,
+    ).toBe(true);
+    const blankRevRes = await mgr.applyProxyConfig({
+      ...blankConfig,
+      proxyConfig: { mode: 'reverse' },
+    });
+    expect(blankRevRes.applied).toBe(false);
+    expect(blankRevRes.message).toContain('Configure API Base URL');
+
+    const blankScopedRes = await mgr.applyProxyConfig({
+      ...blankConfig,
+      proxyConfig: { mode: 'scoped', scheme: 'HTTP', host: '127.0.0.1', port: 8888 },
+    });
+    expect(blankScopedRes.applied).toBe(false);
+    expect(blankScopedRes.message).toBe(
+      'Configure API Base URL in Connection & Shift before enabling Scoped PAC.',
+    );
   });
 });

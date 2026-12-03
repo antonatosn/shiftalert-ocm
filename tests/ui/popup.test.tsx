@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import {
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultWatchdogState,
@@ -34,6 +36,8 @@ function createRuntimeState(overrides?: {
   config?: Partial<ExtensionRuntimeState['config']>;
   watchdog?: Partial<ExtensionRuntimeState['watchdog']>;
   notificationHealth?: Partial<ExtensionRuntimeState['notificationHealth']>;
+  cachedGroups?: ExtensionRuntimeState['cachedGroups'];
+  cachedUsers?: ExtensionRuntimeState['cachedUsers'];
   incidentsById?: Record<string, LocalIncidentRecord>;
 }): ExtensionRuntimeState {
   const baseConfig = createDefaultConfig();
@@ -59,6 +63,8 @@ function createRuntimeState(overrides?: {
     pollLogs: [],
     cachedIncidentAttributes: [],
     cachedEventAttributes: [],
+    cachedGroups: overrides?.cachedGroups ?? createDefaultCachedGroups(),
+    cachedUsers: overrides?.cachedUsers ?? createDefaultCachedUsers(),
   };
 }
 
@@ -94,7 +100,7 @@ function createSampleRecords(): Record<string, LocalIncidentRecord> {
         summary: 'Kafka consumer lag on billing-settlement-eu exceeding 45,000 messages',
         priority: 2,
         state: 'assignedToIndividual',
-        owner: 'anton.k',
+        owner: 'john.doe',
         team: 'Core Platform',
         createdTime: new Date(now - 600_000).toISOString(),
         escalationTime: new Date(now + 530_000).toISOString(),
@@ -115,7 +121,7 @@ function createSampleRecords(): Record<string, LocalIncidentRecord> {
         summary: 'TLS certificate expiring in 48h for webhook-relay.example.com',
         priority: 2,
         state: 'inProgress',
-        owner: 'nikos',
+        owner: 'jane.doe',
         team: 'Core Platform',
         createdTime: new Date(now - 900_000).toISOString(),
         eventSources: ['Cert-Manager'],
@@ -123,7 +129,7 @@ function createSampleRecords(): Record<string, LocalIncidentRecord> {
       },
       triageBucket: 'acknowledged',
       localAckedAt: new Date(now - 240_000).toISOString(),
-      localAckedBy: 'nikos',
+      localAckedBy: 'jane.doe',
       snoozedUntil: null,
       firstSeenAt: new Date(now - 900_000).toISOString(),
       lastAlertedAt: null,
@@ -136,7 +142,7 @@ function createSampleRecords(): Record<string, LocalIncidentRecord> {
         summary: 'Already resolved incident',
         priority: 3,
         state: 'resolved',
-        owner: 'nikos',
+        owner: 'jane.doe',
         team: 'Core Platform',
         createdTime: new Date(now - 3_600_000).toISOString(),
         eventSources: ['Datadog'],
@@ -252,11 +258,11 @@ describe('PopupApp & shared triage components', () => {
           {
             ...ack1,
             localAckedAt: '2026-11-29T16:59:45.000Z',
-            localAckedBy: 'nikos',
+            localAckedBy: 'jane.doe',
           },
           now,
         ),
-      ).toBe("Ack'd just now by @nikos");
+      ).toBe("Ack'd just now by @jane.doe");
       expect(
         formatAckMetadata(
           {
@@ -275,21 +281,38 @@ describe('PopupApp & shared triage components', () => {
     expect(formatProxyModeTag({ mode: 'reverse' })).toBe('RELAY');
     expect(sanitizeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(sanitizeExternalUrl('not a url')).toBeUndefined();
-    expect(sanitizeExternalUrl('https://oncallmanager.ibm.com/inc/1')).toBe(
-      'https://oncallmanager.ibm.com/inc/1',
+    expect(sanitizeExternalUrl('https://ocm.example.com/inc/1')).toBe(
+      'https://ocm.example.com/inc/1',
     );
     if (trig1 !== undefined) {
       expect(
         buildIncidentWebUrl(trig1.incident, 'https://relay.internal/view/{displayId}/{id}'),
       ).toBe('https://relay.internal/view/INC-94821/inc-trig-1');
+      // Zero hardcoded vendor URL fallback when template, incidentURL, and apiBaseUrl are blank
+      expect(buildIncidentWebUrl(trig1.incident, '', '')).toBeUndefined();
+      expect(buildIncidentWebUrl(trig1.incident, '')).toBeUndefined();
+      // Derives incident URL from apiBaseUrl when template and incidentURL are blank
+      expect(buildIncidentWebUrl(trig1.incident, '', 'https://ocm.example.com/api')).toBe(
+        'https://ocm.example.com/incidents/inc-trig-1',
+      );
+      expect(buildIncidentWebUrl(trig1.incident, '', 'https://ocm.example.com/tenant/api/')).toBe(
+        'https://ocm.example.com/tenant/incidents/inc-trig-1',
+      );
+      expect(
+        buildIncidentWebUrl(
+          { ...trig1.incident, incidentURL: 'https://ocm.direct.example/i/99' },
+          '',
+          'https://ocm.example.com/api',
+        ),
+      ).toBe('https://ocm.direct.example/i/99');
     }
 
     const openSpy = vi.fn();
     Object.defineProperty(window, 'open', { configurable: true, value: openSpy });
     delete (globalThis as { chrome?: unknown }).chrome;
-    openExternalUrl('https://oncallmanager.ibm.com/incidents/1');
+    openExternalUrl('https://ocm.example.com/incidents/1');
     expect(openSpy).toHaveBeenCalledWith(
-      'https://oncallmanager.ibm.com/incidents/1',
+      'https://ocm.example.com/incidents/1',
       '_blank',
       'noopener,noreferrer',
     );
@@ -298,7 +321,7 @@ describe('PopupApp & shared triage components', () => {
   it('renders triggered top and acknowledged middle sections with anti-cliche markup, click selection, and double-click open', async () => {
     const user = userEvent.setup();
     const state = createRuntimeState({
-      config: { theme: 'dark' },
+      config: { theme: 'dark', apiBaseUrl: 'https://ocm.example.com/api' },
       incidentsById: createSampleRecords(),
     });
     const onOpenUrl = vi.fn();
@@ -319,7 +342,7 @@ describe('PopupApp & shared triage components', () => {
 
     const ackedSection = screen.getByRole('region', { name: 'Acknowledged incidents section' });
     expect(within(ackedSection).getByText('INC-94811')).toBeInTheDocument();
-    expect(within(ackedSection).getByText("Ack'd 4m ago by @nikos")).toBeInTheDocument();
+    expect(within(ackedSection).getByText("Ack'd 4m ago by @jane.doe")).toBeInTheDocument();
 
     expect(screen.getByText('On-call • Primary until Tue 09:00 UTC')).toBeInTheDocument();
 
@@ -343,7 +366,7 @@ describe('PopupApp & shared triage components', () => {
     expect(trigRowBtn).not.toBeNull();
     if (trigRowBtn !== null) {
       await user.dblClick(trigRowBtn);
-      expect(onOpenUrl).toHaveBeenCalledWith('https://oncallmanager.ibm.com/incidents/inc-trig-1');
+      expect(onOpenUrl).toHaveBeenCalledWith('https://ocm.example.com/incidents/inc-trig-1');
     }
 
     expect(await axe(container)).toHaveNoViolations();
@@ -366,7 +389,7 @@ describe('PopupApp & shared triage components', () => {
                 ...target,
                 triageBucket: 'acknowledged',
                 localAckedAt: new Date().toISOString(),
-                localAckedBy: 'anton.k',
+                localAckedBy: 'john.doe',
               },
             },
           };
@@ -450,7 +473,10 @@ describe('PopupApp & shared triage components', () => {
 
   it('supports full keyboard triage (/, fuzzy search + <mark>, Clear button, ArrowDown out of search, Esc, J/K/Arrow, A, R, Enter)', async () => {
     const user = userEvent.setup();
-    let currentState = createRuntimeState({ incidentsById: createSampleRecords() });
+    let currentState = createRuntimeState({
+      config: { incidentWebUrlTemplate: 'https://ocm.example.com/incidents/{id}' },
+      incidentsById: createSampleRecords(),
+    });
     const onOpenUrl = vi.fn();
 
     const requestHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
@@ -551,7 +577,7 @@ describe('PopupApp & shared triage components', () => {
 
     // Enter opens focused incident URL
     await user.keyboard('{Enter}');
-    expect(onOpenUrl).toHaveBeenCalledWith('https://oncallmanager.ibm.com/incidents/inc-trig-1');
+    expect(onOpenUrl).toHaveBeenCalledWith('https://ocm.example.com/incidents/inc-trig-1');
 
     // 'a' acknowledges focused triggered row
     await user.keyboard('a');
@@ -779,5 +805,163 @@ describe('PopupApp & shared triage components', () => {
     });
     const afterCountdown = screen.getByText(/Escalates in 03:/).textContent;
     expect(afterCountdown).not.toBe(beforeCountdown);
+  });
+
+  it('resolves raw group UUIDs from cachedGroups for display & fuzzy search and lets manual teamAliases override', async () => {
+    const user = userEvent.setup();
+    const guidTeam = 'a4f98e10-771b-11ef-9c21-0242ac12c210';
+    const overrideGuid = 'b5a09f20-771b-11ef-9c21-0242ac12d321';
+    const now = Date.now();
+    const incidents: Record<string, LocalIncidentRecord> = {
+      'inc-guid-1': {
+        incident: {
+          id: 'inc-guid-1',
+          displayId: 'INC-95001',
+          summary: 'Checkout latency elevated',
+          priority: 1,
+          state: 'assignedToTeam',
+          owner: '-',
+          team: guidTeam,
+          createdTime: new Date(now - 60_000).toISOString(),
+          eventSources: ['Prometheus'],
+          resource: { name: 'checkout-api' },
+        },
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: new Date(now - 60_000).toISOString(),
+        lastAlertedAt: null,
+        notes: [],
+      },
+      'inc-guid-2': {
+        incident: {
+          id: 'inc-guid-2',
+          displayId: 'INC-95002',
+          summary: 'Edge firewall rule sync lag',
+          priority: 2,
+          state: 'assignedToTeam',
+          owner: '-',
+          team: overrideGuid,
+          createdTime: new Date(now - 120_000).toISOString(),
+          eventSources: ['Alertmanager'],
+          resource: { name: 'edge-fw' },
+        },
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: new Date(now - 120_000).toISOString(),
+        lastAlertedAt: null,
+        notes: [],
+      },
+    };
+
+    const state = createRuntimeState({
+      config: {
+        teamAliases: {
+          [overrideGuid]: 'Custom NetSec Override',
+        },
+      },
+      cachedGroups: {
+        groups: [
+          {
+            id: guidTeam,
+            name: 'payments-sre',
+            label: 'Payments SRE',
+            users: ['john.doe'],
+          },
+          {
+            id: overrideGuid,
+            name: 'netsec',
+            label: 'Network & Security',
+            users: ['jane.doe'],
+          },
+        ],
+        syncedAt: '2026-12-03T11:40:00.000Z',
+        status: 'ok',
+      },
+      incidentsById: incidents,
+    });
+
+    const { container } = render(<PopupApp initialState={state} requestHandler={vi.fn()} />);
+
+    expect(screen.getByText(/Payments SRE/)).toBeInTheDocument();
+    expect(screen.getByText(/Custom NetSec Override/)).toBeInTheDocument();
+    expect(screen.queryByText(/Network & Security/)).not.toBeInTheDocument();
+
+    // Fuzzy search matches resolved cached group label ("Payments")
+    await user.keyboard('/');
+    await user.type(screen.getByLabelText('Fuzzy search incidents'), 'Payments');
+    expect(screen.getByText('INC-95001')).toBeInTheDocument();
+    expect(screen.queryByText('INC-95002')).not.toBeInTheDocument();
+    expect(container.querySelectorAll('mark.fuzzy-hl').length).toBeGreaterThan(0);
+
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('surfaces inline ack-error-banner and ack-warning-banner with dismiss controls and 0 axe violations', async () => {
+    const user = userEvent.setup();
+    const records = createSampleRecords();
+    const trig1Rec = records['inc-trig-1'];
+    expect(trig1Rec).toBeDefined();
+    if (trig1Rec === undefined) {
+      return;
+    }
+    const state = createRuntimeState({ incidentsById: records });
+    const reqHandler = vi
+      .fn<(req: ExtensionRequest) => Promise<ExtensionResponse>>()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'IBM OCM rejected update (403 Forbidden: missing cem.incidents.edit_incidents)',
+        code: 'auth',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        type: 'ACK_INCIDENT',
+        incidentId: 'inc-trig-1',
+        ibmUpdated: false,
+        warning: 'IBM OCM write failed (500); alarm silenced locally as fallback.',
+        state: {
+          ...state,
+          incidentsById: {
+            ...state.incidentsById,
+            'inc-trig-1': {
+              ...trig1Rec,
+              triageBucket: 'acknowledged',
+              localAckedAt: new Date().toISOString(),
+            },
+          },
+        },
+      });
+
+    const onOpenUrlWhenBlank = vi.fn();
+    const { container } = render(
+      <PopupApp initialState={state} requestHandler={reqHandler} onOpenUrl={onOpenUrlWhenBlank} />,
+    );
+
+    // Double-clicking a row with blank apiBaseUrl/template/incidentURL must not open any URL
+    const trigRowBtn = container.querySelector('[data-row-select="inc-trig-1"]');
+    expect(trigRowBtn).not.toBeNull();
+    if (trigRowBtn !== null) {
+      await user.dblClick(trigRowBtn);
+      expect(onOpenUrlWhenBlank).not.toHaveBeenCalled();
+    }
+
+    // 1. Failed ACK -> ack-error-banner rendered and dismissible
+    await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    const errBanner = screen.getByTestId('ack-error-banner');
+    expect(errBanner).toHaveTextContent('cem.incidents.edit_incidents');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge error' }));
+    expect(screen.queryByTestId('ack-error-banner')).not.toBeInTheDocument();
+
+    // 2. Warning ACK -> ack-warning-banner rendered and dismissible
+    await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    const warnBanner = screen.getByTestId('ack-warning-banner');
+    expect(warnBanner).toHaveTextContent('alarm silenced locally as fallback');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
+    expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
   });
 });

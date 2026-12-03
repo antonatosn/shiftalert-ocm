@@ -33,6 +33,79 @@ export function shouldShowNotificationBanner(health: NotificationHealth): boolea
   );
 }
 
+export interface AckFeedbackBannerProps {
+  readonly error: string | null;
+  readonly warning: string | null;
+  readonly onDismissError: () => void;
+  readonly onDismissWarning: () => void;
+}
+
+/**
+ * Restrained inline banner surfacing IBM On-Call Manager write ACK errors or fallback warnings.
+ */
+export function AckFeedbackBanner({
+  error,
+  warning,
+  onDismissError,
+  onDismissWarning,
+}: AckFeedbackBannerProps): ReactNode {
+  return (
+    <>
+      {error !== null && (
+        <div
+          role="alert"
+          data-testid="ack-error-banner"
+          className="px-3 py-2 border-b flex items-center justify-between gap-2 text-xs shrink-0"
+          style={{
+            backgroundColor: 'var(--ext-urgent-wash)',
+            borderColor: 'var(--ext-hairline)',
+          }}
+        >
+          <span
+            className="font-mono-ops break-words min-w-0"
+            style={{ color: 'var(--ext-urgent)' }}
+          >
+            {error}
+          </span>
+          <button
+            type="button"
+            onClick={onDismissError}
+            aria-label="Dismiss acknowledge error"
+            className="text-xs underline shrink-0 cursor-pointer bg-transparent border-0 p-0"
+            style={{ color: 'var(--ext-fg)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      {warning !== null && (
+        <div
+          role="status"
+          data-testid="ack-warning-banner"
+          className="px-3 py-2 border-b flex items-center justify-between gap-2 text-xs shrink-0"
+          style={{
+            backgroundColor: 'var(--ext-warn-wash)',
+            borderColor: 'var(--ext-hairline)',
+          }}
+        >
+          <span className="font-mono-ops break-words min-w-0" style={{ color: 'var(--ext-warn)' }}>
+            {warning}
+          </span>
+          <button
+            type="button"
+            onClick={onDismissWarning}
+            aria-label="Dismiss acknowledge warning"
+            className="text-xs underline shrink-0 cursor-pointer bg-transparent border-0 p-0"
+            style={{ color: 'var(--ext-fg)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 /**
  * Restrained single-line banner surfacing Chrome notification permission denials
  * or suspected OS Do-Not-Disturb suppression, linking straight to Options -> Alerts & Audio.

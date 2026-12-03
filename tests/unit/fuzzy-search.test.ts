@@ -14,7 +14,7 @@ const SAMPLE_INCIDENTS: readonly SearchableIncidentLike[] = [
     service: 'checkout-db',
     summary: 'EU region connection pool exhausted',
     team: 'team-pay',
-    owner: 'nikos.m',
+    owner: 'jane.doe',
     state: 'assignedToTeam',
     priority: 1,
     eventSources: ['prometheus'],
@@ -24,7 +24,7 @@ const SAMPLE_INCIDENTS: readonly SearchableIncidentLike[] = [
     displayId: 'INC-77104',
     summary: 'Consumer lag spiking across brokers',
     team: 'team-stream',
-    owner: 'anton.k',
+    owner: 'john.doe',
     state: 'assignedToIndividual',
     priority: 2,
     eventSources: ['datadog'],
@@ -43,7 +43,7 @@ const SAMPLE_INCIDENTS: readonly SearchableIncidentLike[] = [
     service: 'billing-gateway',
     summary: 'Elevated 502 responses on webhook endpoint [prod] (critical)*',
     team: 'team-pay',
-    owner: 'elena.v',
+    owner: 'jane.doe',
     state: 'inProgress',
     priority: 3,
     eventSources: ['cloudwatch', 'sentry'],
@@ -94,7 +94,7 @@ describe('searchIncidents', () => {
     expect(byPriority[0]?.highlights.priority).toEqual([{ start: 0, end: 2 }]);
   });
 
-  it('matches multi-token abbreviated and cross-field queries ("chk db eu", "kfk ant")', () => {
+  it('matches multi-token abbreviated and cross-field queries ("chk db eu", "kfk jhn")', () => {
     const chk = searchIncidents(SAMPLE_INCIDENTS, 'chk db eu', { teamAliases: TEAM_ALIASES });
     expect(chk).toHaveLength(1);
     expect(chk[0]?.item.id).toBe('inc-1');
@@ -108,7 +108,7 @@ describe('searchIncidents', () => {
       expect(r.end).toBeGreaterThan(r.start);
     }
 
-    const kfk = searchIncidents(SAMPLE_INCIDENTS, 'kfk ant', { teamAliases: TEAM_ALIASES });
+    const kfk = searchIncidents(SAMPLE_INCIDENTS, 'kfk jhn', { teamAliases: TEAM_ALIASES });
     expect(kfk).toHaveLength(1);
     expect(kfk[0]?.item.id).toBe('inc-2');
     expect(kfk[0]?.matchedFields).toContain('service');
@@ -207,7 +207,7 @@ describe('searchIncidents', () => {
         service: i === 420 ? 'checkout-db-primary' : `service-node-${String(i % 40)}`,
         summary: `Automated alert payload for cluster shard ${String(i)} in us-east`,
         team: `team-${String(i % 10)}`,
-        owner: i === 420 ? 'anton.k' : `user.${String(i % 25)}`,
+        owner: i === 420 ? 'john.doe' : `user.${String(i % 25)}`,
         state: 'assignedToTeam',
         priority: (i % 5) + 1,
         eventSources: ['prometheus'],
@@ -215,7 +215,7 @@ describe('searchIncidents', () => {
     }
 
     const start = performance.now();
-    const res = searchIncidents(dataset, 'chkout ant');
+    const res = searchIncidents(dataset, 'chkout jhn');
     const elapsedMs = performance.now() - start;
 
     expect(res[0]?.item.id).toBe('inc-420');

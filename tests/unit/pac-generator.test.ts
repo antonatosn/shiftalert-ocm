@@ -56,27 +56,23 @@ describe('pac-generator validation & sanitization', () => {
   });
 
   it('validates target host patterns and rejects overly broad wildcards', () => {
-    expect(validateHostPattern('oncallmanager.ibm.com')).toBe('oncallmanager.ibm.com');
-    expect(validateHostPattern('*.OnCallManager.IBM.com')).toBe('*.oncallmanager.ibm.com');
+    expect(validateHostPattern('ocm.example.com')).toBe('ocm.example.com');
+    expect(validateHostPattern('*.OCM.Example.com')).toBe('*.ocm.example.com');
     expect(validateHostPattern('[::1]')).toBe('::1');
 
     expect(() => validateHostPattern('*')).toThrow(PacValidationError);
     expect(() => validateHostPattern('*.*')).toThrow(PacValidationError);
-    expect(() => validateHostPattern('foo.*.ibm.com')).toThrow(PacValidationError);
+    expect(() => validateHostPattern('foo.*.example.com')).toThrow(PacValidationError);
     expect(() => validateHostPattern('999.1.1.1')).toThrow(PacValidationError);
     expect(() => validateHostPattern('bad host!')).toThrow(PacValidationError);
     expect(() => validateHostPattern('')).toThrow(PacValidationError);
   });
 
   it('extracts and validates target hostname from HTTP/HTTPS URLs', () => {
-    expect(extractTargetHostFromUrl('https://OncallManager.IBM.com/api')).toBe(
-      'oncallmanager.ibm.com',
-    );
+    expect(extractTargetHostFromUrl('https://OCM.Example.com/api')).toBe('ocm.example.com');
     expect(() => extractTargetHostFromUrl('')).toThrow(PacValidationError);
     expect(() => extractTargetHostFromUrl('not-a-url')).toThrow(PacValidationError);
-    expect(() => extractTargetHostFromUrl('ftp://oncallmanager.ibm.com')).toThrow(
-      PacValidationError,
-    );
+    expect(() => extractTargetHostFromUrl('ftp://ocm.example.com')).toThrow(PacValidationError);
   });
 
   it('escapes quotes, line terminators, HTML chars, and control bytes in JS string literals', () => {
@@ -101,25 +97,25 @@ describe('generateScopedPacScript', () => {
         scheme,
         proxyHost: 'proxy.corp.internal',
         proxyPort: 8080,
-        targetHosts: ['oncallmanager.ibm.com', '*.ocm.ibm.com'],
-        bypassHosts: ['bypass.ocm.ibm.com'],
+        targetHosts: ['ocm.example.com', '*.ocm.example.com'],
+        bypassHosts: ['bypass.ocm.example.com'],
       });
 
       expect(generated.proxyDirective).toBe(expectedDirective);
       const findProxy = createPacEvaluator(generated.script);
 
-      expect(findProxy('https://oncallmanager.ibm.com/api/v2', 'oncallmanager.ibm.com')).toBe(
+      expect(findProxy('https://ocm.example.com/api/v2', 'ocm.example.com')).toBe(
         expectedDirective,
       );
-      expect(findProxy('https://eu.ocm.ibm.com/api', 'eu.ocm.ibm.com')).toBe(expectedDirective);
-      expect(findProxy('https://bypass.ocm.ibm.com/', 'bypass.ocm.ibm.com')).toBe('DIRECT');
+      expect(findProxy('https://eu.ocm.example.com/api', 'eu.ocm.example.com')).toBe(
+        expectedDirective,
+      );
+      expect(findProxy('https://bypass.ocm.example.com/', 'bypass.ocm.example.com')).toBe('DIRECT');
       expect(findProxy('https://www.google.com/', 'www.google.com')).toBe('DIRECT');
-      expect(findProxy('https://evil-oncallmanager.ibm.com/', 'evil-oncallmanager.ibm.com')).toBe(
+      expect(findProxy('https://evil-ocm.example.com/', 'evil-ocm.example.com')).toBe('DIRECT');
+      expect(findProxy('https://ocm.example.com.evil.com/', 'ocm.example.com.evil.com')).toBe(
         'DIRECT',
       );
-      expect(
-        findProxy('https://oncallmanager.ibm.com.evil.com/', 'oncallmanager.ibm.com.evil.com'),
-      ).toBe('DIRECT');
     }
   });
 
@@ -142,10 +138,10 @@ describe('generateScopedPacScript', () => {
       scheme: 'HTTP',
       proxyHost: 'proxy.local',
       proxyPort: 3128,
-      targetHosts: ['oncallmanager.ibm.com', 'OnCallManager.IBM.com'],
+      targetHosts: ['ocm.example.com', 'OCM.Example.com'],
       bypassHosts: ['  ', 'localhost', 'localhost'],
     });
-    expect(aliased.targetHosts).toEqual(['oncallmanager.ibm.com']);
+    expect(aliased.targetHosts).toEqual(['ocm.example.com']);
     expect(aliased.bypassHosts).toEqual(['localhost']);
   });
 
@@ -164,7 +160,7 @@ describe('generateScopedPacScript', () => {
         scheme: 'FTP' as 'HTTP',
         proxyHost: '127.0.0.1',
         proxyPort: 8080,
-        targetHosts: ['oncallmanager.ibm.com'],
+        targetHosts: ['ocm.example.com'],
       }),
     ).toThrow(PacValidationError);
   });

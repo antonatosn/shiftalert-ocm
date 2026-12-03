@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { searchIncidents } from '../../shared/fuzzy-search.js';
+import { buildEffectiveTeamAliases } from '../../shared/schemas.js';
 import type {
   ErrorCategory,
   ExtensionRequest,
@@ -25,7 +26,7 @@ import {
   openExternalUrl,
   toSearchableIncidents,
 } from '../components/IncidentRow.js';
-import { NotificationBanner } from '../components/NotificationBanner.js';
+import { AckFeedbackBanner, NotificationBanner } from '../components/NotificationBanner.js';
 import {
   applyThemePreference,
   sendExtensionRequest,
@@ -157,6 +158,8 @@ export function PopupApp({
     }
   }
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [focusedIndex, setFocusedIndex] = useState<number>(0);
@@ -227,24 +230,34 @@ export function PopupApp({
     };
   }, []);
 
+  const effectiveTeamAliases = useMemo(
+    () =>
+      runtimeState === null
+        ? {}
+        : buildEffectiveTeamAliases(
+            runtimeState.cachedGroups.groups,
+            runtimeState.config.teamAliases,
+          ),
+    [runtimeState],
+  );
+
   const allSearchableOpen = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
-    return toSearchableIncidents(
-      runtimeState.incidentsById,
-      runtimeState.config.teamAliases,
-    ).filter((item) => item.record.triageBucket !== 'resolved');
-  }, [runtimeState]);
+    return toSearchableIncidents(runtimeState.incidentsById, effectiveTeamAliases).filter(
+      (item) => item.record.triageBucket !== 'resolved',
+    );
+  }, [runtimeState, effectiveTeamAliases]);
 
   const searchHits = useMemo(() => {
     if (runtimeState === null) {
       return [];
     }
     return searchIncidents(allSearchableOpen, searchQuery, {
-      teamAliases: runtimeState.config.teamAliases,
+      teamAliases: effectiveTeamAliases,
     });
-  }, [allSearchableOpen, searchQuery, runtimeState]);
+  }, [allSearchableOpen, searchQuery, runtimeState, effectiveTeamAliases]);
 
   const triggeredHits = useMemo(
     () => searchHits.filter((hit) => hit.item.record.triageBucket === 'triggered'),
@@ -287,7 +300,11 @@ export function PopupApp({
       if (record === undefined) {
         return;
       }
-      const url = buildIncidentWebUrl(record.incident, runtimeState.config.incidentWebUrlTemplate);
+      const url = buildIncidentWebUrl(
+        record.incident,
+        runtimeState.config.incidentWebUrlTemplate,
+        runtimeState.config.apiBaseUrl,
+      );
       if (url === undefined) {
         return;
       }
@@ -303,6 +320,8 @@ export function PopupApp({
   const handleAck = useCallback(
     async (incidentId: string) => {
       setActionBusyId(incidentId);
+      setAckError(null);
+      setAckWarning(null);
       const response = await sendReq({ type: 'ACK_INCIDENT', incidentId });
       setActionBusyId(null);
       if (response.ok && response.type === 'ACK_INCIDENT') {
@@ -310,8 +329,11 @@ export function PopupApp({
         const ackedRecord = response.state.incidentsById[incidentId];
         const label = ackedRecord?.incident.displayId ?? incidentId;
         setAnnouncement(`Acknowledged ${label}`);
+        if (response.warning !== undefined) {
+          setAckWarning(response.warning);
+        }
       } else if (!response.ok) {
-        setLoadError(response.error);
+        setAckError(response.error);
       }
     },
     [sendReq],
@@ -686,6 +708,18 @@ export function PopupApp({
           }}
         />
       )}
+
+      {/* IBM ACK Error / Fallback Warning Strip */}
+      <AckFeedbackBanner
+        error={ackError}
+        warning={ackWarning}
+        onDismissError={() => {
+          setAckError(null);
+        }}
+        onDismissWarning={() => {
+          setAckWarning(null);
+        }}
+      />
 
       {/* Accessible Live Region for Screen Readers */}
       <div className="sr-only" aria-live="assertive">

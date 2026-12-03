@@ -1,4 +1,9 @@
 import type { ChromeAdapters } from '../shared/chrome-adapters.js';
+import {
+  AlertProfileSchema,
+  isLoopingSoundProfile,
+  resolveIncidentWebUrl,
+} from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
 import {
   getPriorityAlertSetting,
@@ -53,6 +58,7 @@ export interface EffectiveAlertPolicy {
   readonly siren: boolean;
   readonly focusWindow: boolean;
   readonly soundPriority: Priority;
+  readonly soundProfile: AlertProfile;
   readonly loop: boolean;
 }
 
@@ -75,7 +81,12 @@ export interface AlertManager {
     incidentsById: Readonly<Record<string, LocalIncidentRecord>>,
     nowMs?: number,
   ): Promise<boolean>;
-  playSiren(priority: Priority, volume: number, loop?: boolean): Promise<void>;
+  playSiren(
+    priority: Priority,
+    volume: number,
+    loop?: boolean,
+    soundProfile?: AlertProfile,
+  ): Promise<void>;
   stopSiren(): Promise<void>;
   syncFastPollTimer(intervalMs: number | null): Promise<void>;
   openOrFocusAlertWindow(): Promise<void>;
@@ -107,23 +118,10 @@ export function parseIncidentIdFromNotificationId(notificationId: string): strin
 }
 
 /**
- * Resolves the web console URL for an incident using the configured URL template.
+ * Resolves the web console URL for an incident using `resolveIncidentWebUrl` (`null` if unavailable).
  */
-export function buildIncidentWebUrl(config: ExtensionConfig, incident: Incident): string {
-  const template = config.incidentWebUrlTemplate.trim();
-  const candidate =
-    template.length > 0
-      ? template.replace(/\{id\}/g, encodeURIComponent(incident.id))
-      : (incident.incidentURL ?? '');
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-  } catch {
-    // Fall back to default OCM origin below.
-  }
-  return `https://oncallmanager.ibm.com/incidents/${encodeURIComponent(incident.id)}`;
+export function buildIncidentWebUrl(config: ExtensionConfig, incident: Incident): string | null {
+  return resolveIncidentWebUrl(incident, config.incidentWebUrlTemplate, config.apiBaseUrl);
 }
 
 function profileToPriority(profile: string | undefined, fallback: Priority): Priority {
@@ -158,6 +156,7 @@ export function resolveEffectiveAlertPolicy(
       siren: false,
       focusWindow: false,
       soundPriority: priority,
+      soundProfile: 'none',
       loop: false,
     };
   }
@@ -168,6 +167,7 @@ export function resolveEffectiveAlertPolicy(
       siren: false,
       focusWindow: false,
       soundPriority: priority,
+      soundProfile: 'none',
       loop: false,
     };
   }
@@ -178,27 +178,37 @@ export function resolveEffectiveAlertPolicy(
       siren: false,
       focusWindow: false,
       soundPriority: priority,
+      soundProfile: 'none',
       loop: false,
     };
   }
 
   const base = getPriorityAlertSetting(config.priorityAlertMatrix, priority);
-  const profile = matchedAction?.profile;
-  const profileDisablesSound = profile === 'none';
+  const parsedActionProfile =
+    matchedAction?.profile !== undefined
+      ? AlertProfileSchema.safeParse(matchedAction.profile)
+      : undefined;
+  const soundProfile: AlertProfile =
+    parsedActionProfile?.success === true ? parsedActionProfile.data : base.soundProfile;
+  const profileDisablesSound = soundProfile === 'none';
 
   const notify = matchedAction?.notify ?? base.notification;
   const siren =
     matchedAction?.sound ??
-    (profileDisablesSound ? false : profile !== undefined ? true : base.siren);
+    (profileDisablesSound ? false : parsedActionProfile?.success === true ? true : base.siren);
   const focusWindow = matchedAction?.focusWindow ?? base.focusWindow;
-  const soundPriority = profileToPriority(profile, priority);
-  const loop = soundPriority <= 2;
+  const soundPriority = profileToPriority(
+    parsedActionProfile?.success === true ? soundProfile : undefined,
+    priority,
+  );
+  const loop = siren ? isLoopingSoundProfile(soundProfile) : false;
 
   return {
     notify,
     siren,
     focusWindow,
     soundPriority,
+    soundProfile,
     loop,
   };
 }
@@ -316,9 +326,14 @@ export function createAlertManager(
     }
   };
 
-  const playSiren = async (priority: Priority, volume: number, loop?: boolean): Promise<void> => {
+  const playSiren = async (
+    priority: Priority,
+    volume: number,
+    loop?: boolean,
+    soundProfile?: AlertProfile,
+  ): Promise<void> => {
     const safeVolume = Math.min(1, Math.max(0, volume));
-    if (safeVolume <= 0) {
+    if (safeVolume <= 0 || soundProfile === 'none') {
       return;
     }
     await ensureOffscreenDocument();
@@ -328,6 +343,7 @@ export function createAlertManager(
       priority,
       volume: safeVolume,
       ...(loop !== undefined ? { loop } : {}),
+      ...(soundProfile !== undefined ? { soundProfile } : {}),
     });
   };
 
@@ -514,6 +530,7 @@ export function createAlertManager(
     }
 
     let bestSoundPriority: Priority | null = null;
+    let bestSoundProfile: AlertProfile | null = null;
     let shouldLoop = false;
 
     for (const record of Object.values(incidentsById)) {
@@ -528,11 +545,14 @@ export function createAlertManager(
       if (!policy.siren) {
         continue;
       }
-      if (bestSoundPriority === null || policy.soundPriority < bestSoundPriority) {
+      if (
+        bestSoundPriority === null ||
+        policy.soundPriority < bestSoundPriority ||
+        (policy.soundPriority === bestSoundPriority && policy.loop && !shouldLoop)
+      ) {
         bestSoundPriority = policy.soundPriority;
-      }
-      if (policy.loop) {
-        shouldLoop = true;
+        bestSoundProfile = policy.soundProfile;
+        shouldLoop = policy.loop;
       }
     }
 
@@ -541,7 +561,7 @@ export function createAlertManager(
       return false;
     }
 
-    await playSiren(bestSoundPriority, config.volume, shouldLoop);
+    await playSiren(bestSoundPriority, config.volume, shouldLoop, bestSoundProfile ?? undefined);
     return true;
   };
 
@@ -557,6 +577,7 @@ export function createAlertManager(
 
     let shouldOpenFocusWindow = false;
     let highestEventSoundPriority: Priority | null = null;
+    let highestEventSoundProfile: AlertProfile | null = null;
     let shouldLoopEventSound = false;
 
     for (const event of events) {
@@ -584,12 +605,14 @@ export function createAlertManager(
       if (policy.siren) {
         if (
           highestEventSoundPriority === null ||
-          policy.soundPriority < highestEventSoundPriority
+          policy.soundPriority < highestEventSoundPriority ||
+          (policy.soundPriority === highestEventSoundPriority &&
+            policy.loop &&
+            !shouldLoopEventSound)
         ) {
           highestEventSoundPriority = policy.soundPriority;
-        }
-        if (policy.loop) {
-          shouldLoopEventSound = true;
+          highestEventSoundProfile = policy.soundProfile;
+          shouldLoopEventSound = policy.loop;
         }
       }
 
@@ -605,7 +628,12 @@ export function createAlertManager(
     let sirenPlaying: boolean;
     if (config.onDuty && context.activeAlarmIncidentIds.length > 0) {
       if (highestEventSoundPriority !== null && config.volume > 0) {
-        await playSiren(highestEventSoundPriority, config.volume, shouldLoopEventSound);
+        await playSiren(
+          highestEventSoundPriority,
+          config.volume,
+          shouldLoopEventSound,
+          highestEventSoundProfile ?? undefined,
+        );
         sirenPlaying = true;
       } else {
         sirenPlaying = await reconcileActiveAudio(config, incidentsById);
@@ -621,7 +649,9 @@ export function createAlertManager(
 
   const openIncidentInTab = async (config: ExtensionConfig, incident: Incident): Promise<void> => {
     const url = buildIncidentWebUrl(config, incident);
-    await adapters.tabs.createTab(url);
+    if (url !== null) {
+      await adapters.tabs.createTab(url);
+    }
   };
 
   const simulateAlert = async (

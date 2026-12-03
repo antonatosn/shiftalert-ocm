@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import {
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultWatchdogState,
@@ -17,8 +19,13 @@ import { AlertApp } from '../../src/ui/alert/AlertApp.js';
 
 function createAlertState(overrides?: {
   sirenPlaying?: boolean;
+  apiBaseUrl?: string;
+  incidentWebUrlTemplate?: string;
   incidentsById?: Record<string, LocalIncidentRecord>;
   notificationHealth?: Partial<ExtensionRuntimeState['notificationHealth']>;
+  teamAliases?: Record<string, string>;
+  cachedGroups?: ExtensionRuntimeState['cachedGroups'];
+  cachedUsers?: ExtensionRuntimeState['cachedUsers'];
 }): ExtensionRuntimeState {
   const now = Date.now();
   const defaultIncidents: Record<string, LocalIncidentRecord> = {
@@ -86,7 +93,11 @@ function createAlertState(overrides?: {
   return {
     config: {
       ...createDefaultConfig(),
-      teamAliases: { 'team-pay': 'Payments SRE' },
+      ...(overrides?.apiBaseUrl !== undefined ? { apiBaseUrl: overrides.apiBaseUrl } : {}),
+      ...(overrides?.incidentWebUrlTemplate !== undefined
+        ? { incidentWebUrlTemplate: overrides.incidentWebUrlTemplate }
+        : {}),
+      teamAliases: overrides?.teamAliases ?? { 'team-pay': 'Payments SRE' },
     },
     hasSecrets: { apiKeyPassword: true, proxyPassword: false },
     incidentsById: overrides?.incidentsById ?? defaultIncidents,
@@ -103,6 +114,8 @@ function createAlertState(overrides?: {
     pollLogs: [],
     cachedIncidentAttributes: [],
     cachedEventAttributes: [],
+    cachedGroups: overrides?.cachedGroups ?? createDefaultCachedGroups(),
+    cachedUsers: overrides?.cachedUsers ?? createDefaultCachedUsers(),
   };
 }
 
@@ -122,7 +135,10 @@ describe('AlertApp', () => {
 
   it('renders unacknowledged P1/P2 alerts, fetches correlated events/runbooks, and handles Acknowledge / Open / Silence Siren', async () => {
     const user = userEvent.setup();
-    let currentState = createAlertState({ sirenPlaying: true });
+    let currentState = createAlertState({
+      sirenPlaying: true,
+      apiBaseUrl: 'https://ocm.example.com/api',
+    });
     const onOpenUrl = vi.fn();
     const onCloseWindow = vi.fn();
 
@@ -225,17 +241,19 @@ describe('AlertApp', () => {
 
     // Open Incident button
     await user.click(screen.getByRole('button', { name: 'Open Incident INC-94821' }));
-    expect(onOpenUrl).toHaveBeenCalledWith('https://oncallmanager.ibm.com/incidents/inc-p1');
+    expect(onOpenUrl).toHaveBeenCalledWith('https://ocm.example.com/incidents/inc-p1');
 
-    // Acknowledge both critical pages -> Cleared state
+    // Acknowledge both critical pages -> Cleared state auto-closes when last page is clean
     await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    expect(onCloseWindow).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94819' }));
+    expect(onCloseWindow).toHaveBeenCalledTimes(1);
 
     expect(screen.getByText('All critical pages acknowledged')).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
 
     await user.click(screen.getByRole('button', { name: 'Close Window' }));
-    expect(onCloseWindow).toHaveBeenCalledTimes(1);
+    expect(onCloseWindow).toHaveBeenCalledTimes(2);
   });
 
   it('handles NotificationBanner default options link, action errors, and live elapsed timer ticks', async () => {
@@ -286,7 +304,7 @@ describe('AlertApp', () => {
     expect(screen.getByText('Silence failed')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
-    expect(screen.getByText('Ack failed')).toBeInTheDocument();
+    expect(screen.getByTestId('ack-error-banner')).toHaveTextContent('Ack failed');
   });
 
   it('ticks live elapsed timers every second and handles initial load failure', async () => {
@@ -311,5 +329,169 @@ describe('AlertApp', () => {
     });
     const nextElapsed = screen.getAllByText(/Elapsed 02:0/)[0]?.textContent;
     expect(nextElapsed).not.toBe(initialElapsed);
+  });
+
+  it('resolves raw UUID teams from cachedGroups and applies manual teamAliases overrides cleanly', async () => {
+    const guidTeam = 'a4f98e10-771b-11ef-9c21-0242ac12c210';
+    const overrideGuid = 'b5a09f20-771b-11ef-9c21-0242ac12d321';
+    const now = Date.now();
+    const state = createAlertState({
+      teamAliases: { [overrideGuid]: 'Custom NetSec' },
+      cachedGroups: {
+        groups: [
+          { id: guidTeam, name: 'payments-sre', label: 'Payments SRE', users: ['john.doe'] },
+          { id: overrideGuid, name: 'netsec', label: 'Network & Security', users: ['jane.doe'] },
+        ],
+        syncedAt: '2026-12-03T11:40:00.000Z',
+        status: 'ok',
+      },
+      incidentsById: {
+        'inc-guid-1': {
+          incident: {
+            id: 'inc-guid-1',
+            displayId: 'INC-95201',
+            summary: 'Checkout DB connection spike',
+            priority: 1,
+            state: 'assignedToTeam',
+            owner: '-',
+            team: guidTeam,
+            createdTime: new Date(now - 60_000).toISOString(),
+            eventSources: ['Prometheus'],
+            resource: { name: 'checkout-db' },
+          },
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 60_000).toISOString(),
+          lastAlertedAt: null,
+          cachedEvents: [],
+          notes: [],
+        },
+        'inc-guid-2': {
+          incident: {
+            id: 'inc-guid-2',
+            displayId: 'INC-95202',
+            summary: 'Edge firewall sync delay',
+            priority: 2,
+            state: 'assignedToTeam',
+            owner: '-',
+            team: overrideGuid,
+            createdTime: new Date(now - 90_000).toISOString(),
+            eventSources: ['Alertmanager'],
+            resource: { name: 'edge-fw' },
+          },
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: new Date(now - 90_000).toISOString(),
+          lastAlertedAt: null,
+          cachedEvents: [],
+          notes: [],
+        },
+      },
+    });
+
+    const { container } = render(<AlertApp initialState={state} requestHandler={vi.fn()} />);
+
+    expect(screen.getByText(/Payments SRE/)).toBeInTheDocument();
+    expect(screen.getByText(/Custom NetSec/)).toBeInTheDocument();
+    expect(screen.queryByText(/Network & Security/)).not.toBeInTheDocument();
+
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('keeps alert window open on ACK error or warning and renders ack banners accessibly', async () => {
+    const user = userEvent.setup();
+    const baseState = createAlertState();
+    const p1Rec = baseState.incidentsById['inc-p1'];
+    expect(p1Rec).toBeDefined();
+    if (p1Rec === undefined) {
+      return;
+    }
+
+    const singleP1State = createAlertState({
+      incidentsById: { 'inc-p1': p1Rec },
+    });
+    const onCloseWindow = vi.fn();
+    const onOpenUrlWhenBlank = vi.fn();
+
+    let ackCall = 0;
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: [],
+          timeline: [],
+        });
+      }
+      if (req.type === 'ACK_INCIDENT') {
+        ackCall += 1;
+        if (ackCall === 1) {
+          return Promise.resolve({
+            ok: false,
+            error: 'IBM write failed (403 Forbidden)',
+            code: 'auth',
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          type: 'ACK_INCIDENT',
+          incidentId: req.incidentId,
+          ibmUpdated: false,
+          warning: 'Local alarm silenced; IBM OCM update failed (500).',
+          state: {
+            ...singleP1State,
+            watchdog: {
+              ...singleP1State.watchdog,
+              sirenPlaying: false,
+              activeAlarmIncidentIds: [],
+            },
+            incidentsById: {
+              'inc-p1': {
+                ...p1Rec,
+                triageBucket: 'acknowledged',
+                localAckedAt: new Date().toISOString(),
+              },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state: singleP1State });
+    });
+
+    const { container } = render(
+      <AlertApp
+        initialState={singleP1State}
+        requestHandler={reqHandler}
+        onOpenUrl={onOpenUrlWhenBlank}
+        onCloseWindow={onCloseWindow}
+      />,
+    );
+
+    // 0. Open Incident with blank apiBaseUrl/template/incidentURL does not call onOpenUrl
+    await user.click(screen.getByRole('button', { name: 'Open Incident INC-94821' }));
+    expect(onOpenUrlWhenBlank).not.toHaveBeenCalled();
+
+    // 1. Failed ACK -> stays open, renders ack-error-banner
+    await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    expect(screen.getByTestId('ack-error-banner')).toHaveTextContent('403 Forbidden');
+    expect(onCloseWindow).not.toHaveBeenCalled();
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge error' }));
+    expect(screen.queryByTestId('ack-error-banner')).not.toBeInTheDocument();
+
+    // 2. Fallback warning ACK (even with 0 remaining critical items) -> stays open, renders ack-warning-banner
+    await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    expect(screen.getByTestId('ack-warning-banner')).toHaveTextContent(
+      'IBM OCM update failed (500)',
+    );
+    expect(onCloseWindow).not.toHaveBeenCalled();
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
+    expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
   });
 });

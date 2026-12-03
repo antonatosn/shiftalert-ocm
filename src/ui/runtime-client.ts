@@ -23,14 +23,26 @@ function coerceTypedResponse(parsed: ParsedResponse): ExtensionResponse {
       }
       return { ok: true, type: parsed.type, state: parsed.state };
     }
-    case 'ACK_INCIDENT':
+    case 'ACK_INCIDENT': {
+      if (parsed.incidentId === undefined || parsed.state === undefined) {
+        return { ok: false, error: `Missing payload for ${parsed.type}` };
+      }
+      return {
+        ok: true,
+        type: 'ACK_INCIDENT',
+        incidentId: parsed.incidentId,
+        state: parsed.state,
+        ...(parsed.ibmUpdated !== undefined ? { ibmUpdated: parsed.ibmUpdated } : {}),
+        ...(parsed.warning !== undefined ? { warning: parsed.warning } : {}),
+      };
+    }
     case 'RESOLVE_INCIDENT': {
       if (parsed.incidentId === undefined || parsed.state === undefined) {
         return { ok: false, error: `Missing payload for ${parsed.type}` };
       }
       return {
         ok: true,
-        type: parsed.type,
+        type: 'RESOLVE_INCIDENT',
         incidentId: parsed.incidentId,
         state: parsed.state,
       };
@@ -167,6 +179,47 @@ function coerceTypedResponse(parsed: ParsedResponse): ExtensionResponse {
         latencyMs: parsed.latencyMs,
         ...(parsed.httpStatus !== undefined ? { httpStatus: parsed.httpStatus } : {}),
         message: parsed.message,
+      };
+    }
+    case 'SYNC_GROUPS': {
+      if (parsed.cachedGroups === undefined || parsed.latencyMs === undefined) {
+        return { ok: false, error: 'Missing payload for SYNC_GROUPS' };
+      }
+      return {
+        ok: true,
+        type: 'SYNC_GROUPS',
+        cachedGroups: parsed.cachedGroups,
+        latencyMs: parsed.latencyMs,
+      };
+    }
+    case 'RESOLVE_GROUP': {
+      if (
+        parsed.found === undefined ||
+        parsed.latencyMs === undefined ||
+        parsed.httpStatus === undefined ||
+        parsed.message === undefined
+      ) {
+        return { ok: false, error: 'Missing payload for RESOLVE_GROUP' };
+      }
+      return {
+        ok: true,
+        type: 'RESOLVE_GROUP',
+        found: parsed.found,
+        ...(parsed.group !== undefined ? { group: parsed.group } : {}),
+        latencyMs: parsed.latencyMs,
+        httpStatus: parsed.httpStatus,
+        message: parsed.message,
+      };
+    }
+    case 'SYNC_USERS': {
+      if (parsed.cachedUsers === undefined || parsed.latencyMs === undefined) {
+        return { ok: false, error: 'Missing payload for SYNC_USERS' };
+      }
+      return {
+        ok: true,
+        type: 'SYNC_USERS',
+        cachedUsers: parsed.cachedUsers,
+        latencyMs: parsed.latencyMs,
       };
     }
     default:

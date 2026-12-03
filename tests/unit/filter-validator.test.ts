@@ -129,7 +129,9 @@ describe('validateFilterExpression', () => {
   });
 
   it('rejects mixing AND and OR in the same expression', () => {
-    const res = validateFilterExpression("state != 'closed' and priority <= 2 or owner == 'alice'");
+    const res = validateFilterExpression(
+      "state != 'closed' and priority <= 2 or owner == 'jane.doe'",
+    );
     expect(res.valid).toBe(false);
     expect(res.errors.some((e) => e.code === 'MIXED_COMBINERS')).toBe(true);
   });
@@ -189,7 +191,7 @@ describe('validateFilterExpression', () => {
     expect(badOp.valid).toBe(false);
     expect(badOp.errors[0]?.code).toBe('UNSUPPORTED_OPERATOR');
 
-    const noRestrictedOps = validateFilterExpression("owner == 'anton.k'", {
+    const noRestrictedOps = validateFilterExpression("owner == 'john.doe'", {
       attributes: INCIDENT_SPECS,
     });
     expect(noRestrictedOps.valid).toBe(true);

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultWatchdogState,
@@ -21,6 +23,8 @@ function createSampleRuntimeState(): ExtensionRuntimeState {
     pollLogs: [],
     cachedIncidentAttributes: [],
     cachedEventAttributes: [],
+    cachedGroups: createDefaultCachedGroups(),
+    cachedUsers: createDefaultCachedUsers(),
   };
 }
 
@@ -221,6 +225,53 @@ describe('runtime-client', () => {
       message: 'Valid',
     });
 
+    const cachedGroups = createDefaultCachedGroups();
+    sendMessage.mockResolvedValueOnce({
+      ok: true,
+      type: 'SYNC_GROUPS',
+      cachedGroups,
+      latencyMs: 31,
+    });
+    expect(await sendExtensionRequest({ type: 'SYNC_GROUPS' })).toEqual({
+      ok: true,
+      type: 'SYNC_GROUPS',
+      cachedGroups,
+      latencyMs: 31,
+    });
+
+    sendMessage.mockResolvedValueOnce({
+      ok: true,
+      type: 'RESOLVE_GROUP',
+      found: true,
+      group: { id: 'g1', name: 'payments-sre', label: 'Payments SRE' },
+      latencyMs: 19,
+      httpStatus: 200,
+      message: 'Found',
+    });
+    expect(await sendExtensionRequest({ type: 'RESOLVE_GROUP', query: 'g1', byId: true })).toEqual({
+      ok: true,
+      type: 'RESOLVE_GROUP',
+      found: true,
+      group: { id: 'g1', name: 'payments-sre', label: 'Payments SRE' },
+      latencyMs: 19,
+      httpStatus: 200,
+      message: 'Found',
+    });
+
+    const cachedUsers = createDefaultCachedUsers();
+    sendMessage.mockResolvedValueOnce({
+      ok: true,
+      type: 'SYNC_USERS',
+      cachedUsers,
+      latencyMs: 22,
+    });
+    expect(await sendExtensionRequest({ type: 'SYNC_USERS' })).toEqual({
+      ok: true,
+      type: 'SYNC_USERS',
+      cachedUsers,
+      latencyMs: 22,
+    });
+
     sendMessage.mockResolvedValueOnce({
       ok: false,
       error: 'Proxy auth failed',
@@ -247,6 +298,9 @@ describe('runtime-client', () => {
       ['RUN_DELIVERY_TEST', { type: 'RUN_DELIVERY_TEST' }],
       ['SET_FAST_POLL', { type: 'SET_FAST_POLL', intervalMs: 5000 }],
       ['VALIDATE_FILTER', { type: 'VALIDATE_FILTER', incidentFilter: "state != 'closed'" }],
+      ['SYNC_GROUPS', { type: 'SYNC_GROUPS' }],
+      ['RESOLVE_GROUP', { type: 'RESOLVE_GROUP', query: 'payments-sre' }],
+      ['SYNC_USERS', { type: 'SYNC_USERS' }],
     ] as const) {
       sendMessage.mockResolvedValueOnce({ ok: true, type: badType });
       expect((await sendExtensionRequest(req)).ok).toBe(false);

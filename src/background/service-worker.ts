@@ -8,7 +8,12 @@ import {
   WATCHDOG_NOTIFICATION_ID,
   type AlertManager,
 } from './alert-manager.js';
-import { createOcmApiClient, OcmApiError, type OcmApiClient } from './api-client.js';
+import {
+  createOcmApiClient,
+  OcmApiError,
+  resolveEffectiveApiBaseUrl,
+  type OcmApiClient,
+} from './api-client.js';
 import {
   createNotificationHealthMonitor,
   type NotificationHealthMonitor,
@@ -69,7 +74,7 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
     await notificationHealthMonitor.checkNotificationHealth();
     if (runInitialPoll) {
       const config = await storage.getConfig();
-      if (config.apiKeyName.trim().length > 0) {
+      if (config.apiKeyName.trim().length > 0 && resolveEffectiveApiBaseUrl(config).length > 0) {
         await poller.pollNow();
       }
     }
@@ -97,8 +102,15 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
           return { ok: true, type: 'POLL_NOW', state };
         }
         case 'ACK_INCIDENT': {
-          const state = await poller.ackIncident(req.incidentId);
-          return { ok: true, type: 'ACK_INCIDENT', incidentId: req.incidentId, state };
+          const result = await poller.ackIncident(req.incidentId);
+          return {
+            ok: true,
+            type: 'ACK_INCIDENT',
+            incidentId: req.incidentId,
+            state: result.state,
+            ibmUpdated: result.ibmUpdated,
+            ...(result.warning !== undefined ? { warning: result.warning } : {}),
+          };
         }
         case 'RESOLVE_INCIDENT': {
           const state = await poller.resolveIncident(req.incidentId);
@@ -175,7 +187,7 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
           return { ok: true, type: 'SIMULATE_ALERT', incidentId: res.incidentId };
         }
         case 'PLAY_SIREN': {
-          await alertManager.playSiren(req.priority, req.volume, req.loop);
+          await alertManager.playSiren(req.priority, req.volume, req.loop, req.soundProfile);
           return { ok: true, type: 'PLAY_SIREN' };
         }
         case 'STOP_SIREN': {
@@ -221,6 +233,30 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
           return {
             ok: true,
             type: 'VALIDATE_FILTER',
+            ...result,
+          };
+        }
+        case 'SYNC_GROUPS': {
+          const result = await poller.syncGroups();
+          return {
+            ok: true,
+            type: 'SYNC_GROUPS',
+            ...result,
+          };
+        }
+        case 'RESOLVE_GROUP': {
+          const result = await poller.resolveGroup(req.query, req.byId);
+          return {
+            ok: true,
+            type: 'RESOLVE_GROUP',
+            ...result,
+          };
+        }
+        case 'SYNC_USERS': {
+          const result = await poller.syncUsers();
+          return {
+            ok: true,
+            type: 'SYNC_USERS',
             ...result,
           };
         }
@@ -284,7 +320,11 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
     }
 
     if (buttonIndex === 0) {
-      await poller.ackIncident(incidentId);
+      try {
+        await poller.ackIncident(incidentId);
+      } catch {
+        // Keep alarm & notification visible when strict IBM update fails
+      }
       return;
     }
 
@@ -323,11 +363,104 @@ export function registerServiceWorkerListeners(
   chromeApi: typeof chrome,
   app: ServiceWorkerApp,
 ): void {
+  const permsApi = chromeApi.permissions as typeof chrome.permissions | undefined;
+  const webReqApi = chromeApi.webRequest as typeof chrome.webRequest | undefined;
+
+  const handleAuthRequired = (
+    details: chrome.webRequest.OnAuthRequiredDetails,
+    callback?: (response: chrome.webRequest.BlockingResponse) => void,
+  ): chrome.webRequest.BlockingResponse | undefined => {
+    if (callback === undefined) {
+      return {};
+    }
+    void app.proxyManager
+      .handleAuthRequired({
+        requestId: details.requestId,
+        isProxy: details.isProxy,
+        challenger: details.challenger,
+        url: details.url,
+        statusCode: details.statusCode,
+      })
+      .then((res) => {
+        callback(res);
+      })
+      .catch(() => {
+        callback({});
+      });
+    return undefined;
+  };
+
+  const handleCompleted = (details: { readonly requestId: string }): void => {
+    app.proxyManager.clearAuthAttempt(details.requestId);
+  };
+
+  const handleErrorOccurred = (details: { readonly requestId: string }): void => {
+    app.proxyManager.clearAuthAttempt(details.requestId);
+  };
+
+  const detachWebRequestListeners = (): void => {
+    if (webReqApi === undefined) {
+      return;
+    }
+    if (webReqApi.onAuthRequired.hasListener(handleAuthRequired)) {
+      webReqApi.onAuthRequired.removeListener(handleAuthRequired);
+    }
+    if (webReqApi.onCompleted.hasListener(handleCompleted)) {
+      webReqApi.onCompleted.removeListener(handleCompleted);
+    }
+    if (webReqApi.onErrorOccurred.hasListener(handleErrorOccurred)) {
+      webReqApi.onErrorOccurred.removeListener(handleErrorOccurred);
+    }
+  };
+
+  let webRequestSyncQueue: Promise<void> = Promise.resolve();
+
+  const runWebRequestSync = async (): Promise<void> => {
+    if (webReqApi === undefined) {
+      return;
+    }
+    if (permsApi === undefined || typeof (permsApi as { getAll?: unknown }).getAll !== 'function') {
+      detachWebRequestListeners();
+      return;
+    }
+
+    let grantedOrigins: string[];
+    try {
+      const current = await permsApi.getAll();
+      grantedOrigins = (current.origins ?? [])
+        .map((origin) => origin.trim())
+        .filter((origin) => origin.length > 0);
+    } catch {
+      return;
+    }
+
+    detachWebRequestListeners();
+    if (grantedOrigins.length === 0) {
+      return;
+    }
+
+    const filter: chrome.webRequest.RequestFilter = { urls: grantedOrigins };
+    try {
+      webReqApi.onAuthRequired.addListener(handleAuthRequired, filter, ['asyncBlocking']);
+      webReqApi.onCompleted.addListener(handleCompleted, filter);
+      webReqApi.onErrorOccurred.addListener(handleErrorOccurred, filter);
+    } catch {
+      detachWebRequestListeners();
+    }
+  };
+
+  const syncWebRequestListeners = (): Promise<void> => {
+    webRequestSyncQueue = webRequestSyncQueue.then(runWebRequestSync, runWebRequestSync);
+    return webRequestSyncQueue;
+  };
+
   chromeApi.runtime.onInstalled.addListener(() => {
+    void syncWebRequestListeners();
     void app.initializeOnLifecycleEvent(true);
   });
 
   chromeApi.runtime.onStartup.addListener(() => {
+    void syncWebRequestListeners();
     void app.initializeOnLifecycleEvent(true);
   });
 
@@ -358,44 +491,21 @@ export function registerServiceWorkerListeners(
     void app.poller.handleIdleStateChanged(newState);
   });
 
-  chromeApi.webRequest.onAuthRequired.addListener(
-    (details, callback) => {
-      if (callback === undefined) {
-        return {};
-      }
-      void app.proxyManager
-        .handleAuthRequired({
-          requestId: details.requestId,
-          isProxy: details.isProxy,
-          challenger: details.challenger,
-          url: details.url,
-          statusCode: details.statusCode,
-        })
-        .then((res) => {
-          callback(res);
-        })
-        .catch(() => {
-          callback({});
-        });
-      return undefined;
-    },
-    { urls: ['<all_urls>'] },
-    ['asyncBlocking'],
-  );
+  if (permsApi !== undefined) {
+    const rawPerms = permsApi as { readonly onAdded?: unknown; readonly onRemoved?: unknown };
+    if (typeof rawPerms.onAdded === 'object' && rawPerms.onAdded !== null) {
+      permsApi.onAdded.addListener(() => {
+        void syncWebRequestListeners();
+      });
+    }
+    if (typeof rawPerms.onRemoved === 'object' && rawPerms.onRemoved !== null) {
+      permsApi.onRemoved.addListener(() => {
+        void syncWebRequestListeners();
+      });
+    }
+  }
 
-  chromeApi.webRequest.onCompleted.addListener(
-    (details) => {
-      app.proxyManager.clearAuthAttempt(details.requestId);
-    },
-    { urls: ['<all_urls>'] },
-  );
-
-  chromeApi.webRequest.onErrorOccurred.addListener(
-    (details) => {
-      app.proxyManager.clearAuthAttempt(details.requestId);
-    },
-    { urls: ['<all_urls>'] },
-  );
+  void syncWebRequestListeners();
 
   chromeApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const precheck = ExtensionRequestSchema.safeParse(message);

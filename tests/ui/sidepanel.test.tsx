@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import {
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultWatchdogState,
@@ -19,12 +21,23 @@ import { SidePanelApp } from '../../src/ui/sidepanel/SidePanelApp.js';
 
 function createRuntimeState(
   incidentsById: Record<string, LocalIncidentRecord>,
+  overrides?: {
+    apiBaseUrl?: string;
+    incidentWebUrlTemplate?: string;
+    teamAliases?: Record<string, string>;
+    cachedGroups?: ExtensionRuntimeState['cachedGroups'];
+    cachedUsers?: ExtensionRuntimeState['cachedUsers'];
+  },
 ): ExtensionRuntimeState {
   return {
     config: {
       ...createDefaultConfig(),
+      ...(overrides?.apiBaseUrl !== undefined ? { apiBaseUrl: overrides.apiBaseUrl } : {}),
+      ...(overrides?.incidentWebUrlTemplate !== undefined
+        ? { incidentWebUrlTemplate: overrides.incidentWebUrlTemplate }
+        : {}),
       proxyConfig: { mode: 'scoped', scheme: 'SOCKS5', host: 'proxy.corp.internal', port: 1080 },
-      teamAliases: { 'team-pay': 'Payments SRE' },
+      teamAliases: overrides?.teamAliases ?? { 'team-pay': 'Payments SRE' },
     },
     hasSecrets: { apiKeyPassword: true, proxyPassword: false },
     incidentsById,
@@ -40,6 +53,8 @@ function createRuntimeState(
     pollLogs: [],
     cachedIncidentAttributes: [],
     cachedEventAttributes: [],
+    cachedGroups: overrides?.cachedGroups ?? createDefaultCachedGroups(),
+    cachedUsers: overrides?.cachedUsers ?? createDefaultCachedUsers(),
   };
 }
 
@@ -86,7 +101,7 @@ function createIncidents(): Record<string, LocalIncidentRecord> {
         summary: 'Kafka consumer lag on billing-settlement-eu exceeding 45k',
         priority: 2,
         state: 'inProgress',
-        owner: 'anton.k',
+        owner: 'john.doe',
         team: 'Core Platform',
         createdTime: new Date(now - 600_000).toISOString(),
         eventSources: ['Alertmanager'],
@@ -94,7 +109,7 @@ function createIncidents(): Record<string, LocalIncidentRecord> {
       },
       triageBucket: 'acknowledged',
       localAckedAt: new Date(now - 120_000).toISOString(),
-      localAckedBy: 'anton.k',
+      localAckedBy: 'john.doe',
       snoozedUntil: null,
       firstSeenAt: new Date(now - 600_000).toISOString(),
       lastAlertedAt: null,
@@ -128,7 +143,7 @@ const CHECKOUT_TIMELINE: readonly TimelineEntry[] = [
     type: 'ownerchange',
     timestamp: '2026-11-29T16:32:18.000Z',
     team: 'Payments SRE',
-    owner: 'anton.k',
+    owner: 'john.doe',
   },
 ];
 
@@ -150,7 +165,7 @@ const KAFKA_TIMELINE: readonly TimelineEntry[] = [
     id: 'tl-k1',
     type: 'comment',
     timestamp: '2026-11-29T16:28:00.000Z',
-    commentBy: 'anton.k',
+    commentBy: 'john.doe',
     comment: 'Scaling consumer pods to 12',
   },
   {
@@ -288,7 +303,7 @@ describe('SidePanelApp', () => {
     // Switch to second incident and verify lazy timeline + RunbookRef[] rendering
     await user.click(screen.getByRole('button', { name: /INC-94819/i }));
     await waitFor(() => {
-      expect(screen.getByText('@anton.k: Scaling consumer pods to 12')).toBeInTheDocument();
+      expect(screen.getByText('@john.doe: Scaling consumer pods to 12')).toBeInTheDocument();
     });
     expect(screen.getByText('State -> inProgress')).toBeInTheDocument();
     expect(
@@ -318,7 +333,9 @@ describe('SidePanelApp', () => {
 
   it('filters incidents with fuzzy search, adds local notes, copies Markdown, and dispatches Ack & Resolve', async () => {
     const user = userEvent.setup();
-    let currentState = createRuntimeState(createIncidents());
+    let currentState = createRuntimeState(createIncidents(), {
+      apiBaseUrl: 'https://ocm.example.com/api',
+    });
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -444,7 +461,7 @@ describe('SidePanelApp', () => {
 
     // Triage actions & external navigation
     await user.click(screen.getByRole('button', { name: 'Open Incident ↗' }));
-    expect(onOpenUrl).toHaveBeenCalledWith('https://oncallmanager.ibm.com/incidents/inc-checkout');
+    expect(onOpenUrl).toHaveBeenCalledWith('https://ocm.example.com/incidents/inc-checkout');
 
     await user.click(screen.getByRole('button', { name: 'Acknowledge' }));
     expect(reqHandler).toHaveBeenCalledWith({
@@ -482,5 +499,204 @@ describe('SidePanelApp', () => {
       await Promise.resolve();
     });
     expect(screen.getByText('No active incidents in queue.')).toBeInTheDocument();
+  });
+
+  it('resolves raw UUID teams via cachedGroups in header, timeline, fuzzy search, and Markdown export with manual override', async () => {
+    const user = userEvent.setup();
+    const guidTeam = 'a4f98e10-771b-11ef-9c21-0242ac12c210';
+    const overrideGuid = 'b5a09f20-771b-11ef-9c21-0242ac12d321';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const now = Date.now();
+    const incidents: Record<string, LocalIncidentRecord> = {
+      'inc-guid': {
+        incident: {
+          id: 'inc-guid',
+          displayId: 'INC-95100',
+          summary: 'Payment worker deadlock',
+          priority: 1,
+          state: 'assignedToTeam',
+          owner: '-',
+          team: guidTeam,
+          createdTime: new Date(now - 120_000).toISOString(),
+          eventSources: ['Prometheus'],
+          resource: { name: 'payment-worker' },
+        },
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: new Date(now - 120_000).toISOString(),
+        lastAlertedAt: null,
+        notes: [],
+      },
+      'inc-override': {
+        incident: {
+          id: 'inc-override',
+          displayId: 'INC-95101',
+          summary: 'BGP flap detected',
+          priority: 2,
+          state: 'assignedToTeam',
+          owner: '-',
+          team: overrideGuid,
+          createdTime: new Date(now - 180_000).toISOString(),
+          eventSources: ['Alertmanager'],
+          resource: { name: 'edge-router' },
+        },
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: new Date(now - 180_000).toISOString(),
+        lastAlertedAt: null,
+        notes: [],
+      },
+    };
+
+    const state = createRuntimeState(incidents, {
+      teamAliases: { [overrideGuid]: 'Custom Core Net' },
+      cachedGroups: {
+        groups: [
+          { id: guidTeam, name: 'payments-sre', label: 'Payments SRE', users: ['john.doe'] },
+          { id: overrideGuid, name: 'netsec', label: 'Network & Security', users: ['jane.doe'] },
+        ],
+        syncedAt: '2026-12-03T11:40:00.000Z',
+        status: 'ok',
+      },
+    });
+
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: [],
+          timeline: [
+            {
+              id: 'tl-guid',
+              type: 'ownerchange',
+              timestamp: '2026-12-03T11:39:00.000Z',
+              team: guidTeam,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state });
+    });
+
+    const { container } = render(
+      <SidePanelApp
+        initialState={state}
+        requestHandler={reqHandler}
+        initialTabsPermission={false}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Assigned to Payments SRE')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('Payments SRE').length).toBeGreaterThanOrEqual(2);
+
+    // Copy Markdown includes resolved group label for header and timeline
+    await user.click(screen.getByRole('button', { name: 'Copy Markdown' }));
+    const copiedMd = String(writeText.mock.calls[0]?.[0] ?? '');
+    expect(copiedMd).toContain('**Team / Owner:** Payments SRE');
+    expect(copiedMd).toContain('Assigned to Payments SRE');
+
+    // Fuzzy search matches manual override alias and displays overridden label
+    await user.type(screen.getByLabelText('Fuzzy search active incidents'), 'Custom Core');
+    expect(screen.getByRole('button', { name: /INC-95101/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /INC-95100/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /INC-95101/i }));
+    await waitFor(() => {
+      expect(screen.getAllByText('Custom Core Net').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText('Network & Security')).not.toBeInTheDocument();
+
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('surfaces inline ack-error-banner and ack-warning-banner with dismiss controls and 0 axe violations', async () => {
+    const user = userEvent.setup();
+    const incidents = createIncidents();
+    const state = createRuntimeState(incidents);
+    const checkoutRec = incidents['inc-checkout'];
+    expect(checkoutRec).toBeDefined();
+    if (checkoutRec === undefined) {
+      return;
+    }
+
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: [],
+          timeline: [],
+        });
+      }
+      if (req.type === 'ACK_INCIDENT') {
+        if (reqHandler.mock.calls.filter(([r]) => r.type === 'ACK_INCIDENT').length === 1) {
+          return Promise.resolve({
+            ok: false,
+            error: 'IBM write failed (409 Bad state transition)',
+            code: 'server',
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          type: 'ACK_INCIDENT',
+          incidentId: req.incidentId,
+          ibmUpdated: false,
+          warning: 'Updated locally; IBM OCM returned 503.',
+          state: {
+            ...state,
+            incidentsById: {
+              ...state.incidentsById,
+              'inc-checkout': {
+                ...checkoutRec,
+                triageBucket: 'acknowledged',
+                localAckedAt: new Date().toISOString(),
+              },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state });
+    });
+
+    const onOpenUrlWhenBlank = vi.fn();
+    const { container } = render(
+      <SidePanelApp
+        initialState={state}
+        requestHandler={reqHandler}
+        initialTabsPermission={false}
+        onOpenUrl={onOpenUrlWhenBlank}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Open Incident ↗' }));
+    expect(onOpenUrlWhenBlank).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    expect(screen.getByTestId('ack-error-banner')).toHaveTextContent('409 Bad state transition');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge error' }));
+    expect(screen.queryByTestId('ack-error-banner')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    expect(screen.getByTestId('ack-warning-banner')).toHaveTextContent(
+      'Updated locally; IBM OCM returned 503.',
+    );
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss acknowledge warning' }));
+    expect(screen.queryByTestId('ack-warning-banner')).not.toBeInTheDocument();
   });
 });

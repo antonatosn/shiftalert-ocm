@@ -12,9 +12,12 @@ import {
   type MockAttributeSpec,
   type MockErrorResponse,
   type MockEvent,
+  type MockGroup,
+  type MockGroupWireResponse,
   type MockIncident,
   type MockOcmServer,
   type MockTimelineEntry,
+  type MockUserSummary,
 } from '../../dev-harness/mock-ocm-server.js';
 import {
   createMockProxyServer,
@@ -339,7 +342,7 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
       summary: 'Billing cache warning',
       priority: 3,
       state: 'closed',
-      owner: 'anton.k',
+      owner: 'john.doe',
       team: 'billing-sre',
       createdTime: '2026-11-29T10:00:00.000Z',
       events: [
@@ -355,7 +358,7 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
       summary: 'Auth gateway latency spike',
       priority: 2,
       state: 'assignedToIndividual',
-      owner: 'nikos',
+      owner: 'jane.doe',
       team: 'edge-sre',
       createdTime: '2026-11-20T10:00:00.000Z',
       events: [
@@ -391,7 +394,7 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
 
     const mixedFilterRes = await fetch(
       `${ocm.url}/api/incidentquery/v2?incident_filter=${encodeURIComponent(
-        "priority == 1 and state != 'closed' or owner == 'nikos'",
+        "priority == 1 and state != 'closed' or owner == 'jane.doe'",
       )}`,
       { headers: { Authorization: auth } },
     );
@@ -498,11 +501,11 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
     const updated = ocm.updateIncident(created.id, {
       priority: 1,
       state: 'inProgress',
-      owner: 'anton.k',
+      owner: 'john.doe',
     });
     expect(updated.priority).toBe(1);
     expect(updated.state).toBe('inProgress');
-    expect(updated.owner).toBe('anton.k');
+    expect(updated.owner).toBe('john.doe');
 
     const timelineRes = await fetch(`${ocm.url}/api/incidentquery/v1/${created.id}/timeline`, {
       headers: { Authorization: auth },
@@ -866,5 +869,434 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
     });
     expect(afterResetRes.status).toBe(200);
     expect(afterResetRes.headers.get('etag')).not.toBe(etag3);
+  });
+
+  it('implements Groups API (/api/groups/v1 & /api/groups/v1/:name) with Basic Auth, groupId, usersObj, URL decoding, 404, and 403', async () => {
+    const ocm = await startOcm();
+    const auth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
+
+    // Basic Auth required for Groups API
+    expect((await fetch(`${ocm.url}/api/groups/v1`)).status).toBe(401);
+    expect((await fetch(`${ocm.url}/api/groups/v1/devops`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/groups/v1`, {
+          headers: { Authorization: basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, 'wrong-secret') },
+        })
+      ).status,
+    ).toBe(401);
+
+    // GET /api/groups/v1 returns seeded mock groups
+    const listRes = await fetch(`${ocm.url}/api/groups/v1`, {
+      headers: { Authorization: auth },
+    });
+    expect(listRes.status).toBe(200);
+    const groupsList = (await listRes.json()) as MockGroup[];
+    expect(groupsList.some((g) => g.id === 'a4f98e10-771b-11ef-9c21-0242ac12c210')).toBe(true);
+    expect(groupsList.some((g) => g.name === 'devops' && g.label === 'Core Platform')).toBe(true);
+    expect(groupsList.some((g) => g.name === 'Network & Security')).toBe(true);
+
+    // Lookup by UUID with groupId=true
+    const byIdRes = await fetch(
+      `${ocm.url}/api/groups/v1/a4f98e10-771b-11ef-9c21-0242ac12c210?groupId=true`,
+      { headers: { Authorization: auth } },
+    );
+    expect(byIdRes.status).toBe(200);
+    const paymentsGroup = (await byIdRes.json()) as MockGroupWireResponse;
+    expect(paymentsGroup.name).toBe('payments-sre');
+    expect(paymentsGroup.label).toBe('Payments SRE');
+    expect(paymentsGroup.notifyUnassignedShifts).toBe(true);
+    expect(paymentsGroup.users).toEqual(['john.doe@example.com', 'jane.doe@example.com']);
+
+    // Without groupId=true, searching by UUID string does not match name
+    const uuidAsNameRes = await fetch(
+      `${ocm.url}/api/groups/v1/a4f98e10-771b-11ef-9c21-0242ac12c210?groupId=false`,
+      { headers: { Authorization: auth } },
+    );
+    expect(uuidAsNameRes.status).toBe(404);
+    expect((await uuidAsNameRes.json()) as { error: string }).toEqual({ error: 'Group not found' });
+
+    // Lookup by URL-encoded special-character name Network%20%26%20Security
+    const encodedRes = await fetch(
+      `${ocm.url}/api/groups/v1/Network%20%26%20Security?groupId=false`,
+      { headers: { Authorization: auth } },
+    );
+    expect(encodedRes.status).toBe(200);
+    const netSecGroup = (await encodedRes.json()) as MockGroupWireResponse;
+    expect(netSecGroup.id).toBe('b5a09f20-771b-11ef-9c21-0242ac12d321');
+    expect(netSecGroup.name).toBe('Network & Security');
+    expect(netSecGroup.users).toEqual(['oncall-primary@example.com']);
+
+    // usersObj=true returns { [user]: {} } map
+    const usersObjRes = await fetch(
+      `${ocm.url}/api/groups/v1/a4f98e10-771b-11ef-9c21-0242ac12c210?groupId=true&usersObj=true`,
+      { headers: { Authorization: auth } },
+    );
+    expect(usersObjRes.status).toBe(200);
+    const usersObjGroup = (await usersObjRes.json()) as MockGroupWireResponse;
+    expect(usersObjGroup.users).toEqual({
+      'john.doe@example.com': {},
+      'jane.doe@example.com': {},
+    });
+
+    // Unmatched group -> 404 { error: 'Group not found' }
+    const notFoundRes = await fetch(`${ocm.url}/api/groups/v1/non-existent-team`, {
+      headers: { Authorization: auth },
+    });
+    expect(notFoundRes.status).toBe(404);
+    expect((await notFoundRes.json()) as { error: string }).toEqual({ error: 'Group not found' });
+
+    // setGroupsForbidden(true) -> 403 on both list and single lookup
+    ocm.setGroupsForbidden(true);
+    expect(
+      (await fetch(`${ocm.url}/api/groups/v1`, { headers: { Authorization: auth } })).status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${ocm.url}/api/groups/v1/devops`, { headers: { Authorization: auth } })).status,
+    ).toBe(403);
+
+    // Control route toggles groupsForbidden back off
+    const ctrlForbiddenOff = await fetch(`${ocm.url}/__control/groups-forbidden`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forbidden: false }),
+    });
+    expect(ctrlForbiddenOff.status).toBe(200);
+    expect(
+      (await fetch(`${ocm.url}/api/groups/v1/devops`, { headers: { Authorization: auth } })).status,
+    ).toBe(200);
+
+    // setGroups replaces groups dynamically and reset() restores seeded groups
+    ocm.setGroups([
+      {
+        id: 'custom-uuid-1',
+        name: 'custom-oncall',
+        label: 'Custom On-Call',
+        notifyUnassignedShifts: true,
+        users: ['sre.one'],
+      },
+    ]);
+    const customList = (await (
+      await fetch(`${ocm.url}/api/groups/v1`, { headers: { Authorization: auth } })
+    ).json()) as MockGroup[];
+    expect(customList).toHaveLength(1);
+    expect(customList[0]?.name).toBe('custom-oncall');
+
+    ocm.reset();
+    const restoredList = (await (
+      await fetch(`${ocm.url}/api/groups/v1`, { headers: { Authorization: auth } })
+    ).json()) as MockGroup[];
+    expect(restoredList.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('implements Incidents Management POST /api/incimgmt/v1/:id with strict validation, timeline/ETag updates, and error injection', async () => {
+    const ocm = await startOcm();
+    const auth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
+
+    const created = ocm.injectIncident({
+      displayId: 'INC-MGMT-1',
+      summary: 'Checkout latency spike',
+      priority: 1,
+      state: 'assignedToTeam',
+      team: 'a4f98e10-771b-11ef-9c21-0242ac12c210',
+      owner: '-',
+    });
+
+    // Capture baseline ETag before mutation
+    const v2Before = await fetch(`${ocm.url}/api/incidentquery/v2`, {
+      headers: { Authorization: auth },
+    });
+    const etagBefore = v2Before.headers.get('etag');
+    expect(etagBefore).toBeTruthy();
+
+    // Basic Auth required
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'inProgress' }),
+        })
+      ).status,
+    ).toBe(401);
+
+    // Invalid UUID v1 -> 400
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/not-a-uuid`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'inProgress' }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Validation: empty object, empty body, unknown field, invalid state, resolutionCode gating -> 400
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: '',
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'inProgress', unexpectedField: true }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'nonexistentState' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'inProgress', resolutionCode: 'rejected' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'resolved', resolutionCode: 'invalid' }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // Unknown valid UUID v1 -> 404
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${generateUuidV1()}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'inProgress' }),
+        })
+      ).status,
+    ).toBe(404);
+
+    // Valid 200 mutation -> updates state/owner, firstInProgressTime, ETag, timeline, and lastUpdateRequests
+    const ackRes = await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+      method: 'POST',
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        state: 'inProgress',
+        owner: 'john.doe@example.com',
+      }),
+    });
+    expect(ackRes.status).toBe(200);
+    const ackJson = (await ackRes.json()) as MockIncident;
+    expect(ackJson.state).toBe('inProgress');
+    expect(ackJson.owner).toBe('john.doe@example.com');
+    expect(ackJson.firstInProgressTime).not.toBe('1970-01-01T00:00:00.000Z');
+
+    // ETag must be invalidated so conditional GET returns 200 (not stale 304)
+    const v2After = await fetch(`${ocm.url}/api/incidentquery/v2`, {
+      headers: { Authorization: auth, 'If-None-Match': etagBefore ?? '' },
+    });
+    expect(v2After.status).toBe(200);
+    expect(v2After.headers.get('etag')).not.toBe(etagBefore);
+
+    // Timeline includes ownerchange & statechange
+    const timelineJson = (await (
+      await fetch(`${ocm.url}/api/incidentquery/v1/${created.id}/timeline`, {
+        headers: { Authorization: auth },
+      })
+    ).json()) as MockTimelineEntry[];
+    expect(timelineJson.map((entry) => entry.type)).toEqual([
+      'created',
+      'instance',
+      'ownerchange',
+      'statechange',
+    ]);
+
+    expect(ocm.lastUpdateRequests).toHaveLength(1);
+    expect(ocm.getUpdateRequests()[0]?.incidentId).toBe(created.id);
+    expect(ocm.getUpdateRequests()[0]?.body).toEqual({
+      state: 'inProgress',
+      owner: 'john.doe@example.com',
+    });
+
+    // Clear owner/team with '-' and resolve with resolutionCode: 'rejected'
+    const resolveRes = await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+      method: 'POST',
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        state: 'resolved',
+        resolutionCode: 'rejected',
+        team: '-',
+        owner: '-',
+      }),
+    });
+    expect(resolveRes.status).toBe(200);
+    const resolvedJson = (await resolveRes.json()) as MockIncident;
+    expect(resolvedJson.state).toBe('resolved');
+    expect(resolvedJson.team).toBe('-');
+    expect(resolvedJson.owner).toBe('-');
+
+    // Error injection via setEditIncidentsStatus(403 | 409 | 500) & control route
+    ocm.setEditIncidentsStatus(403);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'closed' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    ocm.setEditIncidentsStatus(409);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'closed' }),
+        })
+      ).status,
+    ).toBe(409);
+
+    ocm.setEditIncidentsStatus(500);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'closed' }),
+        })
+      ).status,
+    ).toBe(500);
+
+    const ctrlRestore = await fetch(`${ocm.url}/__control/edit-incidents-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 200 }),
+    });
+    expect(ctrlRestore.status).toBe(200);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/incimgmt/v1/${created.id}`, {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'closed' }),
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it('implements Users API (/api/users/v1 & /api/users/v1/:id) with Basic Auth, groupId toggle, 403, and 404', async () => {
+    const ocm = await startOcm();
+    const auth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
+
+    // Basic Auth required
+    expect((await fetch(`${ocm.url}/api/users/v1`)).status).toBe(401);
+    expect((await fetch(`${ocm.url}/api/users/v1/john.doe%40example.com`)).status).toBe(401);
+
+    // Default (groupId=false) returns group names
+    const usersByNameRes = await fetch(`${ocm.url}/api/users/v1`, {
+      headers: { Authorization: auth },
+    });
+    expect(usersByNameRes.status).toBe(200);
+    const usersByName = (await usersByNameRes.json()) as MockUserSummary[];
+    expect(usersByName.length).toBeGreaterThanOrEqual(4);
+    const johnByName = usersByName.find((u) => u.id === 'john.doe@example.com');
+    expect(johnByName?.fullName).toBe('John Doe');
+    expect(johnByName?.groups).toEqual(['payments-sre', 'devops']);
+
+    // groupId=true returns canonical group IDs
+    const usersByIdRes = await fetch(`${ocm.url}/api/users/v1?groupId=true`, {
+      headers: { Authorization: auth },
+    });
+    expect(usersByIdRes.status).toBe(200);
+    const usersById = (await usersByIdRes.json()) as MockUserSummary[];
+    const johnById = usersById.find((u) => u.id === 'john.doe@example.com');
+    expect(johnById?.groups).toEqual(['a4f98e10-771b-11ef-9c21-0242ac12c210', 'devops']);
+
+    const primaryById = usersById.find((u) => u.id === 'oncall-primary@example.com');
+    expect(primaryById?.fullName).toBe('On-Call Primary');
+    expect(primaryById?.groups).toEqual(['b5a09f20-771b-11ef-9c21-0242ac12d321']);
+
+    // Consistency with /api/groups/v1 users arrays
+    const groupsRes = (await (
+      await fetch(`${ocm.url}/api/groups/v1`, { headers: { Authorization: auth } })
+    ).json()) as MockGroup[];
+    const knownUserIds = new Set(usersById.map((u) => u.id));
+    for (const group of groupsRes) {
+      for (const memberId of group.users ?? []) {
+        expect(knownUserIds.has(memberId)).toBe(true);
+      }
+    }
+
+    // Single user lookup with URL decoding + groupId=true vs false + 404
+    const singleUserByIdRes = await fetch(
+      `${ocm.url}/api/users/v1/oncall-primary%40example.com?groupId=true`,
+      { headers: { Authorization: auth } },
+    );
+    expect(singleUserByIdRes.status).toBe(200);
+    const singlePrimary = (await singleUserByIdRes.json()) as MockUserSummary;
+    expect(singlePrimary.groups).toEqual(['b5a09f20-771b-11ef-9c21-0242ac12d321']);
+
+    const singleUserByNameRes = await fetch(
+      `${ocm.url}/api/users/v1/oncall-primary%40example.com?groupId=false`,
+      { headers: { Authorization: auth } },
+    );
+    expect(singleUserByNameRes.status).toBe(200);
+    expect(((await singleUserByNameRes.json()) as MockUserSummary).groups).toEqual([
+      'Network & Security',
+    ]);
+
+    expect(
+      (
+        await fetch(`${ocm.url}/api/users/v1/missing%40example.com`, {
+          headers: { Authorization: auth },
+        })
+      ).status,
+    ).toBe(404);
+
+    // setUsersForbidden(true) & control route -> 403
+    ocm.setUsersForbidden(true);
+    expect(
+      (await fetch(`${ocm.url}/api/users/v1`, { headers: { Authorization: auth } })).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${ocm.url}/api/users/v1/john.doe%40example.com`, {
+          headers: { Authorization: auth },
+        })
+      ).status,
+    ).toBe(403);
+
+    await fetch(`${ocm.url}/__control/users-forbidden`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forbidden: false }),
+    });
+    expect(
+      (await fetch(`${ocm.url}/api/users/v1`, { headers: { Authorization: auth } })).status,
+    ).toBe(200);
   });
 });

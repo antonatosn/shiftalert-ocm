@@ -16,6 +16,8 @@ import {
   type ChromeStorageAreaAdapter,
 } from '../../src/shared/chrome-adapters.js';
 import {
+  createDefaultCachedGroups,
+  createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultSecrets,
@@ -25,11 +27,13 @@ import {
   ATTRIBUTES_CACHE_STORAGE_KEY,
   CONFIG_STORAGE_KEY,
   createStorageRepository,
+  GROUPS_CACHE_STORAGE_KEY,
   HTTP_CACHE_STORAGE_KEY,
   INCIDENTS_STORAGE_KEY,
   NOTIFICATION_HEALTH_STORAGE_KEY,
   POLL_LOGS_STORAGE_KEY,
   SECRETS_STORAGE_KEY,
+  USERS_CACHE_STORAGE_KEY,
   WATCHDOG_STORAGE_KEY,
 } from '../../src/shared/storage.js';
 import type { LocalIncidentRecord, PollLogEntry } from '../../src/shared/types.js';
@@ -114,7 +118,8 @@ describe('StorageRepository', () => {
     const repo = createStorageRepository(adapter);
 
     const cfg = await repo.getConfig();
-    expect(cfg.apiBaseUrl).toBe('https://oncallmanager.ibm.com/api');
+    expect(cfg.apiBaseUrl).toBe('');
+    expect(cfg.incidentWebUrlTemplate).toBe('');
 
     repo.invalidateCache();
     localStore.set(CONFIG_STORAGE_KEY, { pollIntervalSeconds: 'broken' });
@@ -122,6 +127,8 @@ describe('StorageRepository', () => {
     localStore.set(INCIDENTS_STORAGE_KEY, 'not-an-object');
     localStore.set(POLL_LOGS_STORAGE_KEY, 42);
     localStore.set(ATTRIBUTES_CACHE_STORAGE_KEY, null);
+    localStore.set(GROUPS_CACHE_STORAGE_KEY, { status: 'invalid' });
+    localStore.set(USERS_CACHE_STORAGE_KEY, { status: 'invalid' });
     localStore.set(NOTIFICATION_HEALTH_STORAGE_KEY, { platform: 'dos' });
 
     expect((await repo.getConfig()).pollIntervalSeconds).toBe(30);
@@ -129,6 +136,8 @@ describe('StorageRepository', () => {
     expect(await repo.getIncidentsById()).toEqual({});
     expect(await repo.getPollLogs()).toEqual([]);
     expect((await repo.getCachedAttributes()).incidentAttributes).toEqual([]);
+    expect(await repo.getCachedGroups()).toEqual(createDefaultCachedGroups());
+    expect(await repo.getCachedUsers()).toEqual(createDefaultCachedUsers());
     expect((await repo.getNotificationHealth()).desktopDeliveryStatus).toBe('untested');
   });
 
@@ -229,6 +238,26 @@ describe('StorageRepository', () => {
       fetchedAt: '2026-11-29T16:05:00.000Z',
     });
 
+    await repo.saveCachedGroups({
+      groups: [{ id: 'g1', name: 'payments-sre', label: 'Payments SRE', users: ['john.doe'] }],
+      syncedAt: '2026-12-03T11:40:00.000Z',
+      status: 'ok',
+    });
+
+    await repo.saveCachedUsers({
+      users: [
+        {
+          id: 'john.doe@example.com',
+          fullName: 'John Doe',
+          emailAddress: 'john.doe@example.com',
+          groups: ['g1'],
+          roles: ['Responder'],
+        },
+      ],
+      syncedAt: '2026-12-03T15:00:00.000Z',
+      status: 'ok',
+    });
+
     await repo.saveNotificationHealth({
       ...createDefaultNotificationHealth(),
       platform: 'win',
@@ -246,6 +275,8 @@ describe('StorageRepository', () => {
     expect(state.watchdog.status).toBe('degraded');
     expect(state.notificationHealth.desktopDeliveryStatus).toBe('verified');
     expect(state.cachedIncidentAttributes).toHaveLength(1);
+    expect(state.cachedGroups.groups).toHaveLength(1);
+    expect(state.cachedUsers.users).toHaveLength(1);
     expect(state.pollLogs).toHaveLength(4);
 
     await repo.clearPollLogs();
@@ -264,6 +295,8 @@ describe('StorageRepository', () => {
     await repo.getSecrets();
     await repo.getIncidentsById();
     await repo.getCachedAttributes();
+    await repo.getCachedGroups();
+    await repo.getCachedUsers();
     await repo.getNotificationHealth();
     const initialLocalGets = localGetSpy.mock.calls.length;
 
@@ -272,6 +305,8 @@ describe('StorageRepository', () => {
     await repo.getSecrets();
     await repo.getIncidentsById();
     await repo.getCachedAttributes();
+    await repo.getCachedGroups();
+    await repo.getCachedUsers();
     await repo.getNotificationHealth();
     expect(localGetSpy.mock.calls.length).toBe(initialLocalGets);
 
@@ -549,14 +584,14 @@ describe('chrome-adapters', () => {
 
     const createdTab = await adapters.tabs.createTab('chrome://settings/content/notifications');
     expect(createdTab.id).toBe(12);
-    await adapters.tabs.create({ url: 'https://oncallmanager.ibm.com' });
+    await adapters.tabs.create({ url: 'https://ocm.example.com' });
     await adapters.tabs.query({ active: true });
 
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(new Response('{}', { status: 200 }));
     const http = createFetchHttpClient();
-    const res = await http.fetch('https://oncallmanager.ibm.com/api');
+    const res = await http.fetch('https://ocm.example.com/api');
     expect(res.status).toBe(200);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 

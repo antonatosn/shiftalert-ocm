@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExtensionConfigSchema } from '../../shared/schemas.js';
 import type {
+  CachedGroups,
+  CachedUsers,
   ExtensionConfig,
   ExtensionRuntimeState,
   NotificationHealth,
@@ -262,6 +264,14 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
 
   const handleNotificationHealthChange = useCallback((health: NotificationHealth): void => {
     setRuntimeState((prev) => (prev === null ? prev : { ...prev, notificationHealth: health }));
+  }, []);
+
+  const handleGroupsSynced = useCallback((cachedGroups: CachedGroups): void => {
+    setRuntimeState((prev) => (prev === null ? prev : { ...prev, cachedGroups }));
+  }, []);
+
+  const handleUsersSynced = useCallback((cachedUsers: CachedUsers): void => {
+    setRuntimeState((prev) => (prev === null ? prev : { ...prev, cachedUsers }));
   }, []);
 
   const handleRuntimeStateReplaced = useCallback((nextState: ExtensionRuntimeState): void => {
@@ -605,7 +615,9 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
               incidentsById={runtimeState.incidentsById}
               cachedIncidentAttributes={runtimeState.cachedIncidentAttributes}
               cachedEventAttributes={runtimeState.cachedEventAttributes}
+              cachedGroups={runtimeState.cachedGroups}
               onChangeConfig={handleUpdateConfig}
+              onGroupsSynced={handleGroupsSynced}
             />
           )}
 
@@ -630,11 +642,14 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
                 runtimeState.cachedIncidentAttributes.length +
                 runtimeState.cachedEventAttributes.length
               }
+              cachedGroups={runtimeState.cachedGroups}
+              cachedUsers={runtimeState.cachedUsers}
               onChangeConfig={handleUpdateConfig}
               onChangeSecrets={handleUpdateSecrets}
               onAttributesSynced={() => {
                 void refreshState(true);
               }}
+              onUsersSynced={handleUsersSynced}
             />
           )}
 
@@ -642,8 +657,12 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
             <AlertsTab
               config={draftConfig}
               notificationHealth={runtimeState.notificationHealth}
+              cachedGroups={runtimeState.cachedGroups}
+              cachedUsers={runtimeState.cachedUsers}
               onChangeConfig={handleUpdateConfig}
               onNotificationHealthChange={handleNotificationHealthChange}
+              onGroupsSynced={handleGroupsSynced}
+              onUsersSynced={handleUsersSynced}
             />
           )}
 
@@ -653,6 +672,14 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
               draftSecrets={draftSecrets}
               runtimeState={runtimeState}
               onStateUpdated={handleRuntimeStateReplaced}
+              onImportConfig={(nextConfig) => {
+                setSaveFeedback({
+                  ok: true,
+                  message:
+                    'Imported configuration loaded into draft (local credentials untouched). Click Save Changes to persist.',
+                });
+                setDraftConfig(nextConfig);
+              }}
             />
           )}
         </main>

@@ -12,13 +12,16 @@ import { createDefaultConfig, createDefaultNotificationHealth } from '../../src/
 import type { StorageRepository } from '../../src/shared/storage.js';
 import type { NotificationHealth, NotificationPermissionLevel } from '../../src/shared/types.js';
 
-function createHealthHarness() {
+function createHealthHarness(initialBaseUrl = 'https://ocm.example.com/api') {
   let permLevel: NotificationPermissionLevel = 'granted';
   let hasNotifPerm = true;
   let hasHostPerm = true;
   let platformOs = 'win';
   let storedHealth: NotificationHealth = createDefaultNotificationHealth();
-  const config = createDefaultConfig();
+  const config = {
+    ...createDefaultConfig(),
+    apiBaseUrl: initialBaseUrl,
+  };
 
   const createNotif = vi.fn<ChromeNotificationsAdapter['create']>((id) => Promise.resolve(id));
   const updateNotif = vi.fn<ChromeNotificationsAdapter['update']>(() => Promise.resolve(true));
@@ -166,5 +169,17 @@ describe('notification-health', () => {
 
     h.setState({ hasNotifPerm: false });
     await expect(monitor.runDeliveryTest()).rejects.toThrow('permission');
+
+    const blankHarness = createHealthHarness('');
+    const blankMonitor = createNotificationHealthMonitor(
+      blankHarness.adapters,
+      blankHarness.storage,
+      () => 1_764_410_400_000,
+    );
+    const blankHealth = await blankMonitor.checkNotificationHealth();
+    expect(blankHealth.hasHostPermission).toBe(false);
+    expect(blankHealth.issues).toContain(
+      'API Base URL is not configured yet (Options -> Connection & Shift).',
+    );
   });
 });

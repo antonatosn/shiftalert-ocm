@@ -4,8 +4,12 @@ import { createOcmApiClient } from '../../src/background/api-client.js';
 import {
   computeNextPollDelaySeconds,
   createPollerController,
+  GROUPS_FORBIDDEN_MESSAGE,
+  GROUPS_SYNC_COOLDOWN_MS,
+  GROUPS_SYNC_STALE_MS,
   MAX_BACKOFF_SECONDS,
   POLL_ALARM_NAME,
+  USERS_FORBIDDEN_MESSAGE,
 } from '../../src/background/poller.js';
 import { createProxyManager } from '../../src/background/proxy-manager.js';
 import type {
@@ -22,7 +26,7 @@ import type {
   ChromeWindowsAdapter,
   HttpClient,
 } from '../../src/shared/chrome-adapters.js';
-import { createDefaultConfig } from '../../src/shared/schemas.js';
+import { createDefaultAckBehavior, createDefaultConfig } from '../../src/shared/schemas.js';
 import { createStorageRepository } from '../../src/shared/storage.js';
 import type { Incident } from '../../src/shared/types.js';
 
@@ -281,6 +285,7 @@ describe('poller', () => {
     const h = createPollerHarness(fetchMock);
     await h.storage.saveConfig({
       ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
       apiKeyName: 'oncall-user',
       alertRules: [
         {
@@ -331,8 +336,9 @@ describe('poller', () => {
     expect(snoozed.snoozedUntil).toBeTruthy();
 
     const acked = await h.poller.ackIncident(inc.id);
-    expect(acked.incidentsById[inc.id]?.triageBucket).toBe('acknowledged');
-    expect(acked.incidentsById[inc.id]?.notes).toHaveLength(1);
+    expect(acked.ibmUpdated).toBe(false);
+    expect(acked.state.incidentsById[inc.id]?.triageBucket).toBe('acknowledged');
+    expect(acked.state.incidentsById[inc.id]?.notes).toHaveLength(1);
 
     const resolved = await h.poller.resolveIncident(inc.id);
     expect(resolved.incidentsById[inc.id]?.triageBucket).toBe('resolved');
@@ -382,6 +388,7 @@ describe('poller', () => {
     const h = createPollerHarness(fetchMock);
     await h.storage.saveConfig({
       ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
       pollIntervalSeconds: 30,
       watchdogThreshold: 3,
       apiKeyName: 'user',
@@ -468,12 +475,17 @@ describe('poller', () => {
     expect(proxyDiag.ok).toBe(true);
     const cfgUpdate = await h.poller.updateConfig({
       ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
       pollIntervalSeconds: 60,
     });
     expect(cfgUpdate.config.pollIntervalSeconds).toBe(60);
 
     const overrideDiag = await h.poller.testConnection(
-      { ...createDefaultConfig(), apiKeyName: 'override-user' },
+      {
+        ...createDefaultConfig(),
+        apiBaseUrl: 'https://ocm.example.com/api',
+        apiKeyName: 'override-user',
+      },
       { apiKeyPassword: 'override-password' },
     );
     expect(overrideDiag.ok).toBe(true);
@@ -520,6 +532,7 @@ describe('poller', () => {
     const h = createPollerHarness(fetchMock);
     await h.storage.saveConfig({
       ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
       pollIntervalSeconds: 5,
       apiKeyName: 'fast-user',
       serverIncidentFilter: "state != 'closed'",
@@ -625,5 +638,873 @@ describe('poller', () => {
     });
     expect(serverErrProbe.valid).toBe(false);
     expect(serverErrProbe.httpStatus).toBe(429);
+  });
+
+  it('syncs and resolves groups, preserves cache across 403/500 errors, and handles identifier fallback cleanly', async () => {
+    const group1Uuid = '11111111-2222-3333-4444-555555555555';
+    const group2Uuid = '22222222-2222-3333-4444-555555555555';
+    const group3Uuid = '33333333-2222-3333-4444-555555555555';
+
+    let groupsMode: '200' | '403' | '500' = '200';
+    let lookupMode: 'normal' | '403' | '500' = 'normal';
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.endsWith('/groups/v1')) {
+        if (groupsMode === '403') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { statusCode: 403, message: 'Forbidden: public.groups' } }),
+              { status: 403 },
+            ),
+          );
+        }
+        if (groupsMode === '500') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ message: 'Upstream down key=group-secret-pw' }), {
+              status: 500,
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: group1Uuid,
+                name: 'payments_sre',
+                label: 'Payments SRE',
+                users: ['john.doe@example.com'],
+              },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
+
+      if (lookupMode === '403') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { message: 'Missing scope' } }), { status: 403 }),
+        );
+      }
+      if (lookupMode === '500') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: 'Lookup failed with group-secret-pw' }), {
+            status: 500,
+          }),
+        );
+      }
+
+      if (url.includes(`/groups/v1/${group2Uuid}?groupId=true`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ id: group2Uuid, name: 'edge_gw', label: 'Edge Gateway', users: [] }),
+            { status: 200 },
+          ),
+        );
+      }
+      // Fallback case: non-UUID string looked up as groupId=false -> 404, then groupId=true -> 200
+      if (url.includes('/groups/v1/legacy-numeric-id?groupId=false')) {
+        return Promise.resolve(new Response('Not found', { status: 404 }));
+      }
+      if (url.includes('/groups/v1/legacy-numeric-id?groupId=true')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: group3Uuid,
+              name: 'legacy-numeric-id',
+              users: ['jane.doe@example.com'],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      // Upsert existing group1 with updated label
+      if (url.includes('/groups/v1/payments_sre?groupId=false')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: group1Uuid,
+              name: 'payments_sre',
+              label: 'Payments Platform SRE',
+              users: ['john.doe@example.com', 'oncall@example.com'],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('Not found', { status: 404 }));
+    });
+
+    const h = createPollerHarness(fetchMock);
+    await h.storage.saveConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+    });
+    await h.storage.saveSecrets({
+      apiKeyPassword: 'group-secret-pw',
+      proxyPassword: '',
+      reverseProxyHeaders: {},
+    });
+
+    // 1. Initial 200 sync
+    const okSync = await h.poller.syncGroups();
+    expect(okSync.cachedGroups.status).toBe('ok');
+    expect(okSync.cachedGroups.groups).toHaveLength(1);
+    const firstSyncedAt = okSync.cachedGroups.syncedAt;
+    expect(firstSyncedAt).toBeTruthy();
+
+    // 2. 403 preserves previous groups & syncedAt and reports actionable guidance
+    groupsMode = '403';
+    const forbiddenSync = await h.poller.syncGroups();
+    expect(forbiddenSync.cachedGroups.status).toBe('forbidden');
+    expect(forbiddenSync.cachedGroups.errorMessage).toBe(GROUPS_FORBIDDEN_MESSAGE);
+    expect(forbiddenSync.cachedGroups.groups).toHaveLength(1);
+    expect(forbiddenSync.cachedGroups.syncedAt).toBe(firstSyncedAt);
+
+    // 3. 500 preserves previous groups & syncedAt and redacts secrets
+    groupsMode = '500';
+    const errSync = await h.poller.syncGroups();
+    expect(errSync.cachedGroups.status).toBe('error');
+    expect(errSync.cachedGroups.errorMessage).not.toContain('group-secret-pw');
+    expect(errSync.cachedGroups.groups).toHaveLength(1);
+
+    // 4. resolveGroup handles empty query, UUID auto-id, name fallback, upsert, and 404 without extra call
+    const emptyRes = await h.poller.resolveGroup('   ');
+    expect(emptyRes.found).toBe(false);
+    expect(emptyRes.httpStatus).toBe(400);
+
+    const uuidRes = await h.poller.resolveGroup(group2Uuid);
+    expect(uuidRes.found).toBe(true);
+    expect(uuidRes.httpStatus).toBe(200);
+    expect(uuidRes.group?.label).toBe('Edge Gateway');
+
+    const fallbackRes = await h.poller.resolveGroup('legacy-numeric-id');
+    expect(fallbackRes.found).toBe(true);
+    expect(fallbackRes.group?.id).toBe(group3Uuid);
+
+    const upsertRes = await h.poller.resolveGroup('payments_sre', false);
+    expect(upsertRes.found).toBe(true);
+    expect(upsertRes.group?.label).toBe('Payments Platform SRE');
+
+    const cachedAfterResolve = await h.storage.getCachedGroups();
+    expect(cachedAfterResolve.groups).toHaveLength(3);
+    expect(cachedAfterResolve.groups.find((g) => g.id === group1Uuid)?.label).toBe(
+      'Payments Platform SRE',
+    );
+
+    const callsBeforeExplicit404 = fetchMock.mock.calls.length;
+    const notFoundExplicit = await h.poller.resolveGroup('definitely-missing', false);
+    expect(notFoundExplicit.found).toBe(false);
+    expect(notFoundExplicit.httpStatus).toBe(404);
+    expect(fetchMock.mock.calls.length - callsBeforeExplicit404).toBe(1);
+
+    lookupMode = '403';
+    const resolveForbidden = await h.poller.resolveGroup('anything', false);
+    expect(resolveForbidden.found).toBe(false);
+    expect(resolveForbidden.httpStatus).toBe(403);
+    expect(resolveForbidden.message).toBe(GROUPS_FORBIDDEN_MESSAGE);
+
+    lookupMode = '500';
+    const resolveErr = await h.poller.resolveGroup('anything', false);
+    expect(resolveErr.found).toBe(false);
+    expect(resolveErr.httpStatus).toBe(500);
+    expect(resolveErr.message).not.toContain('group-secret-pw');
+  });
+
+  it('auto-syncs groups on poll, resolves GUIDs in Stage 2 rules & notifications, handles forbidden gracefully, and resets on credential change', async () => {
+    const paymentsGuid = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const platformGuid = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const newIncGuid = 'cccccccc-1111-2222-3333-444444444444';
+
+    let groupsCalls = 0;
+    let groupsForbidden = false;
+    let includePlatformGroup = false;
+    let activeTeam = paymentsGuid;
+    let query304 = false;
+
+    const fetchMock = vi.fn<HttpClient['fetch']>((url) => {
+      if (url.endsWith('/incidentattributes')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { attribute: 'priority', type: 'number' },
+              { attribute: 'state', type: 'string' },
+              { attribute: 'team', type: 'string' },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.endsWith('/eventattributes')) {
+        return Promise.resolve(new Response('[]', { status: 200 }));
+      }
+      if (url.endsWith('/groups/v1')) {
+        groupsCalls += 1;
+        if (groupsForbidden) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 }),
+          );
+        }
+        const list = [
+          { id: paymentsGuid, name: 'payments_sre', label: 'Payments SRE', users: [] },
+          ...(includePlatformGroup
+            ? [{ id: platformGuid, name: 'platform_sre', label: 'Core Platform', users: [] }]
+            : []),
+        ];
+        return Promise.resolve(new Response(JSON.stringify(list), { status: 200 }));
+      }
+      if (url.includes('/incidentquery/v2')) {
+        if (query304) {
+          return Promise.resolve(
+            new Response(null, { status: 304, headers: { ETag: '"g-etag"' } }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              incidents: [
+                makeIncident({
+                  id:
+                    activeTeam === paymentsGuid
+                      ? '12345678-1234-1111-8000-1234567890ab'
+                      : newIncGuid,
+                  displayId: activeTeam === paymentsGuid ? 'INC-GUID-1' : 'INC-GUID-2',
+                  team: activeTeam,
+                }),
+              ],
+              hasMore: false,
+            }),
+            { status: 200, headers: { ETag: '"g-etag"' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+
+    const h = createPollerHarness(fetchMock);
+    const baseCfg = {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'ops-user',
+      pollIntervalSeconds: 30,
+      alertRules: [
+        {
+          id: 'rule-team-label',
+          name: 'Match resolved group label',
+          enabled: true,
+          rootGroup: {
+            combinator: 'ALL' as const,
+            items: [{ field: 'team' as const, operator: 'is' as const, value: 'Payments SRE' }],
+          },
+          action: { type: 'alert' as const, profile: 'p1_siren' as const, focusWindow: false },
+        },
+        {
+          id: 'rule-platform-label',
+          name: 'Match second group label',
+          enabled: true,
+          rootGroup: {
+            combinator: 'ALL' as const,
+            items: [{ field: 'team' as const, operator: 'is' as const, value: 'Core Platform' }],
+          },
+          action: { type: 'alert' as const, profile: 'p1_siren' as const, focusWindow: false },
+        },
+      ],
+    };
+    await h.storage.saveConfig(baseCfg);
+    await h.storage.saveSecrets({
+      apiKeyPassword: 'secret-1',
+      proxyPassword: '',
+      reverseProxyHeaders: {},
+    });
+
+    // 1. Initial poll auto-syncs /groups/v1 BEFORE diff engine so Payments GUID resolves immediately
+    const poll1 = await h.poller.pollNow();
+    expect(groupsCalls).toBe(1);
+    expect(poll1.cachedGroups.status).toBe('ok');
+    expect(poll1.incidentsById['12345678-1234-1111-8000-1234567890ab']?.matchedRuleId).toBe(
+      'rule-team-label',
+    );
+    expect(h.spies.notifCreate).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        message: expect.stringContaining('Payments SRE') as unknown as string,
+      }),
+    );
+
+    // 2. Active incident with unknown team within <5m cooldown does NOT re-call /groups/v1
+    activeTeam = platformGuid;
+    includePlatformGroup = true;
+    h.advanceTime(60_000);
+    await h.poller.pollNow();
+    expect(groupsCalls).toBe(1);
+
+    // 3. After >= 5 min cooldown, unmapped active team triggers re-sync and resolves new GUID
+    h.advanceTime(GROUPS_SYNC_COOLDOWN_MS);
+    const poll3 = await h.poller.pollNow();
+    expect(groupsCalls).toBe(2);
+    expect(poll3.incidentsById[newIncGuid]?.matchedRuleId).toBe('rule-platform-label');
+
+    // 4. Stale >= 30 min cache refreshes even on 304 Not Modified
+    query304 = true;
+    h.advanceTime(GROUPS_SYNC_STALE_MS);
+    await h.poller.pollNow();
+    expect(groupsCalls).toBe(3);
+
+    // 5. testConnection() never fails when /groups/v1 returns 403; marks status 'forbidden'
+    groupsForbidden = true;
+    query304 = false;
+    const diag = await h.poller.testConnection();
+    expect(diag.ok).toBe(true);
+    expect(groupsCalls).toBe(4);
+    expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
+
+    // 6. Subsequent pollNow() skips /groups/v1 while forbidden
+    h.advanceTime(GROUPS_SYNC_STALE_MS);
+    await h.poller.pollNow();
+    expect(groupsCalls).toBe(4);
+
+    // 7. Unrelated config change keeps 'forbidden'; credential/URL change resets to 'idle'
+    await h.poller.updateConfig({ ...baseCfg, pollIntervalSeconds: 60 });
+    expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
+
+    await h.poller.updateSecrets({ proxyPassword: 'only-proxy-changed' });
+    expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
+
+    await h.poller.updateSecrets({ apiKeyPassword: 'secret-2' });
+    expect((await h.storage.getCachedGroups()).status).toBe('idle');
+
+    // 8. Resuming sync works once forbidden cleared and server allows 200
+    groupsForbidden = false;
+    await h.poller.pollNow();
+    expect(groupsCalls).toBe(5);
+    expect((await h.storage.getCachedGroups()).status).toBe('ok');
+
+    // 9. Changing apiBaseUrl also resets 'forbidden' -> 'idle'
+    groupsForbidden = true;
+    await h.poller.syncGroups();
+    expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
+    await h.poller.updateConfig({
+      ...baseCfg,
+      apiBaseUrl: 'https://ocm-eu.example.com/api',
+    });
+    expect((await h.storage.getCachedGroups()).status).toBe('idle');
+  });
+
+  it('syncs users cleanly across 200/403/500 and executes ACK updates in local_only vs ibm_update modes', async () => {
+    const inc = makeIncident({
+      id: '12345678-1234-1111-8000-1234567890ab',
+      state: 'unassigned',
+      owner: '-',
+      team: 'unassigned-guid',
+    });
+    const resolvedInc = makeIncident({
+      id: '22345678-1234-1111-8000-1234567890ab',
+      displayId: 'INC-2002',
+      state: 'unassigned',
+    });
+
+    let usersMode: '200' | '403' | '500' = '200';
+    let postMode: '200' | '303' | '409' | '500' = '200';
+    let lastPostedBody: unknown;
+    let postCalls = 0;
+
+    const fetchMock = vi.fn<HttpClient['fetch']>((url, init) => {
+      if (url.includes('/users/v1')) {
+        if (usersMode === '403') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 }),
+          );
+        }
+        if (usersMode === '500') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ message: 'Failed key=ack-secret-pw' }), { status: 500 }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 'john.doe@example.com',
+                fullName: 'John Doe',
+                emailAddress: 'john.doe@example.com',
+                groups: ['payments-guid'],
+                roles: ['operator'],
+              },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
+
+      if (url.includes('/incimgmt/v1/')) {
+        postCalls += 1;
+        const bodyText = typeof init?.body === 'string' ? init.body : '{}';
+        const parsedBody = JSON.parse(bodyText) as Record<string, unknown>;
+        lastPostedBody = parsedBody;
+        if (postMode === '303') {
+          return Promise.resolve(new Response(null, { status: 303 }));
+        }
+        if (postMode === '409') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ message: 'Cannot transition state' }), { status: 409 }),
+          );
+        }
+        if (postMode === '500') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ message: 'Upstream ack-secret-pw error' }), {
+              status: 500,
+            }),
+          );
+        }
+        const targetState = parsedBody['state'] === 'resolved' ? 'resolved' : 'inProgress';
+        const ownerVal =
+          typeof parsedBody['owner'] === 'string' ? parsedBody['owner'] : 'john.doe@example.com';
+        const teamVal =
+          typeof parsedBody['team'] === 'string' ? parsedBody['team'] : 'payments-guid';
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...(url.includes(resolvedInc.id) ? resolvedInc : inc),
+              state: targetState,
+              owner: ownerVal,
+              team: teamVal,
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      if (url.includes('/incidentquery/v2')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ incidents: [inc, resolvedInc], hasMore: false }), {
+            status: 200,
+            headers: { ETag: '"ack-etag-1"' },
+          }),
+        );
+      }
+
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+
+    const h = createPollerHarness(fetchMock);
+    const baseCfg = {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+    };
+    await h.storage.saveConfig(baseCfg);
+    await h.storage.saveSecrets({
+      apiKeyPassword: 'ack-secret-pw',
+      proxyPassword: '',
+      reverseProxyHeaders: {},
+    });
+
+    // 1. syncUsers across 200 -> 403 -> 500 preserving previously synced users
+    const usersOk = await h.poller.syncUsers();
+    expect(usersOk.cachedUsers.status).toBe('ok');
+    expect(usersOk.cachedUsers.users).toHaveLength(1);
+
+    usersMode = '403';
+    h.advanceTime(5000);
+    const usersForbidden = await h.poller.syncUsers();
+    expect(usersForbidden.cachedUsers.status).toBe('forbidden');
+    expect(usersForbidden.cachedUsers.errorMessage).toBe(USERS_FORBIDDEN_MESSAGE);
+    expect(usersForbidden.cachedUsers.users).toHaveLength(1);
+    expect(usersForbidden.cachedUsers.syncedAt).toBeTruthy();
+
+    usersMode = '500';
+    const usersErr = await h.poller.syncUsers();
+    expect(usersErr.cachedUsers.status).toBe('error');
+    expect(usersErr.cachedUsers.errorMessage).not.toContain('ack-secret-pw');
+    expect(usersErr.cachedUsers.users).toHaveLength(1);
+
+    // 2. Poll populates ETag & triggered incidents; local_only ack does not POST /incimgmt
+    await h.poller.pollNow();
+    expect((await h.storage.getHttpCache())?.etag).toBe('"ack-etag-1"');
+
+    const localAck = await h.poller.ackIncident(inc.id);
+    expect(localAck.ibmUpdated).toBe(false);
+    expect(localAck.state.incidentsById[inc.id]?.triageBucket).toBe('acknowledged');
+    expect(postCalls).toBe(0);
+
+    // Re-seed triggered status & ETag cache via config update -> ibm_update
+    await h.storage.saveIncidentsById({
+      [inc.id]: {
+        incident: inc,
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: '2026-11-29T10:00:00.000Z',
+        lastAlertedAt: '2026-11-29T10:00:00.000Z',
+        notes: [],
+      },
+      [resolvedInc.id]: {
+        incident: resolvedInc,
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: '2026-11-29T10:00:00.000Z',
+        lastAlertedAt: '2026-11-29T10:00:00.000Z',
+        notes: [],
+      },
+    });
+    await h.storage.setHttpCache({
+      queryKey: 'cached-key',
+      etag: '"ack-etag-1"',
+      cachedAt: '2026-11-29T10:00:00.000Z',
+    });
+
+    // 3. Invalid ibm_update payload rejects cleanly before HTTP call
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'keep',
+        teamAction: 'keep',
+        ownerAction: 'keep',
+      },
+    });
+    await expect(h.poller.ackIncident(inc.id)).rejects.toThrow('Choose at least one field');
+    expect(postCalls).toBe(0);
+
+    // 4. ibm_update 200 OK updates state/team/owner, sets localAckedBy, and clears ETag cache
+    await h.storage.setHttpCache({
+      queryKey: 'cached-key',
+      etag: '"ack-etag-1"',
+      cachedAt: '2026-11-29T10:00:00.000Z',
+    });
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+        teamAction: 'assign',
+        teamId: 'payments-guid',
+        ownerAction: 'assign',
+        owner: 'john.doe@example.com',
+        silenceLocallyOnApiError: false,
+      },
+    });
+
+    const ibmAck = await h.poller.ackIncident(inc.id);
+    expect(ibmAck.ibmUpdated).toBe(true);
+    expect(ibmAck.warning).toBeUndefined();
+    expect(postCalls).toBe(1);
+    expect(lastPostedBody).toEqual({
+      state: 'inProgress',
+      team: 'payments-guid',
+      owner: 'john.doe@example.com',
+    });
+    expect(ibmAck.state.incidentsById[inc.id]?.incident.state).toBe('inProgress');
+    expect(ibmAck.state.incidentsById[inc.id]?.incident.owner).toBe('john.doe@example.com');
+    expect(ibmAck.state.incidentsById[inc.id]?.localAckedBy).toBe('john.doe@example.com');
+    expect(ibmAck.state.incidentsById[inc.id]?.triageBucket).toBe('acknowledged');
+    expect(await h.storage.getHttpCache()).toBeNull();
+
+    // 5. ibm_update resolving an incident via 303 moves triageBucket to 'resolved' & patches optimistically
+    postMode = '303';
+    h.advanceTime(1000);
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'resolved',
+        resolutionCode: 'rejected',
+        teamAction: 'clear',
+        ownerAction: 'clear',
+      },
+    });
+    const ibmResolve = await h.poller.ackIncident(resolvedInc.id);
+    expect(ibmResolve.ibmUpdated).toBe(true);
+    expect(ibmResolve.state.incidentsById[resolvedInc.id]?.triageBucket).toBe('resolved');
+    expect(ibmResolve.state.incidentsById[resolvedInc.id]?.incident.team).toBe('-');
+    expect(ibmResolve.state.incidentsById[resolvedInc.id]?.incident.owner).toBe('-');
+    expect(ibmResolve.state.incidentsById[resolvedInc.id]?.localAckedBy).toBe(
+      'john.doe@example.com',
+    );
+
+    // 6. Failure with silenceLocallyOnApiError: false throws & keeps incident triggered
+    await h.storage.saveIncidentsById({
+      [inc.id]: {
+        incident: inc,
+        triageBucket: 'triggered',
+        localAckedAt: null,
+        snoozedUntil: null,
+        firstSeenAt: '2026-11-29T10:00:00.000Z',
+        lastAlertedAt: '2026-11-29T10:00:00.000Z',
+        notes: [],
+      },
+    });
+    postMode = '409';
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+        silenceLocallyOnApiError: false,
+      },
+    });
+    await expect(h.poller.ackIncident(inc.id)).rejects.toThrow(
+      /IBM OCM update failed:.*Bad state transition/i,
+    );
+    expect((await h.storage.getIncidentsById())[inc.id]?.triageBucket).toBe('triggered');
+
+    // 7. Failure with silenceLocallyOnApiError: true silences locally, redacts secret, returns warning
+    postMode = '500';
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'inProgress',
+        silenceLocallyOnApiError: true,
+      },
+    });
+    const silencedFallback = await h.poller.ackIncident(inc.id);
+    expect(silencedFallback.ibmUpdated).toBe(false);
+    expect(silencedFallback.warning).toContain('Silenced locally, but IBM OCM update failed:');
+    expect(silencedFallback.warning).not.toContain('ack-secret-pw');
+    expect(silencedFallback.state.incidentsById[inc.id]?.triageBucket).toBe('acknowledged');
+  });
+
+  it('skips background polling cleanly without offline watchdog errors when API Base URL is blank', async () => {
+    const noFetch = vi.fn<HttpClient['fetch']>(() => {
+      throw new Error('fetch should not run while API Base URL is blank');
+    });
+    const h = createPollerHarness(noFetch);
+    await h.storage.saveConfig({
+      ...createDefaultConfig(),
+      apiBaseUrl: '',
+      apiKeyName: 'fresh-user',
+    });
+
+    const state = await h.poller.pollNow();
+    expect(noFetch).not.toHaveBeenCalled();
+    expect(state.watchdog.status).toBe('healthy');
+    expect(state.watchdog.consecutiveFailures).toBe(0);
+    expect(state.watchdog.isPolling).toBe(false);
+
+    // Clearing previously unhealthy watchdog when user empties URL resets cleanly
+    await h.storage.saveWatchdogState({
+      ...state.watchdog,
+      status: 'offline',
+      consecutiveFailures: 3,
+      lastErrorCategory: 'network',
+      lastErrorMessage: 'Old network error',
+    });
+    const resetState = await h.poller.pollNow();
+    expect(resetState.watchdog.status).toBe('healthy');
+    expect(resetState.watchdog.consecutiveFailures).toBe(0);
+    expect(resetState.watchdog.lastErrorMessage).toBeNull();
+
+    const groupsRes = await h.poller.syncGroups();
+    expect(groupsRes.cachedGroups.status).toBe('error');
+    expect(groupsRes.cachedGroups.errorMessage).toContain('API Base URL is not configured');
+
+    const usersRes = await h.poller.syncUsers();
+    expect(usersRes.cachedUsers.status).toBe('error');
+    expect(usersRes.cachedUsers.errorMessage).toContain('API Base URL is not configured');
+
+    const resolveRes = await h.poller.resolveGroup('payments_sre');
+    expect(resolveRes.found).toBe(false);
+    expect(resolveRes.message).toContain('API Base URL is not configured');
+
+    const filterRes = await h.poller.validateFilter({ incidentFilter: "state != 'closed'" });
+    expect(filterRes.valid).toBe(false);
+    expect(filterRes.message).toContain('API Base URL is not configured');
+    expect(noFetch).not.toHaveBeenCalled();
+  });
+
+  it('resolves current_user on ibm_update ACK, best-effort syncs users on testConnection, and resets forbidden users on credential/URL change', async () => {
+    const inc = makeIncident({
+      id: '32345678-1234-1111-8000-1234567890ab',
+      displayId: 'INC-CURR-1',
+      state: 'unassigned',
+      owner: '-',
+    });
+
+    let usersMode: '200' | '403' = '200';
+    let usersFetchCount = 0;
+    let lastPostedBody: Record<string, unknown> | undefined;
+    let postCalls = 0;
+
+    const fetchMock = vi.fn<HttpClient['fetch']>((url, init) => {
+      if (url.endsWith('/incidentattributes')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { attribute: 'priority', type: 'number' },
+              { attribute: 'state', type: 'string' },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.endsWith('/eventattributes')) {
+        return Promise.resolve(new Response('[]', { status: 200 }));
+      }
+      if (url.includes('/users/v1')) {
+        usersFetchCount += 1;
+        if (usersMode === '403') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 'john.doe@example.com',
+                fullName: 'John Doe',
+                emailAddress: 'john.doe@example.com',
+                groups: ['grp-1'],
+                roles: ['operator'],
+              },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes('/incimgmt/v1/')) {
+        postCalls += 1;
+        const bodyText = typeof init?.body === 'string' ? init.body : '{}';
+        const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+        lastPostedBody = parsed;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...inc,
+              state: 'inProgress',
+              owner: typeof parsed['owner'] === 'string' ? parsed['owner'] : '-',
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes('/incidentquery/v2')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ incidents: [inc], hasMore: false }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+
+    const h = createPollerHarness(fetchMock);
+    const seedTriggered = async (): Promise<void> => {
+      await h.storage.saveIncidentsById({
+        [inc.id]: {
+          incident: inc,
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastAlertedAt: '2026-11-29T10:00:00.000Z',
+          notes: [],
+        },
+      });
+    };
+
+    const baseCfg = {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+      currentUserId: 'custom.responder@example.com',
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update' as const,
+        targetState: 'inProgress' as const,
+        ownerAction: 'current_user' as const,
+      },
+    };
+    await h.storage.saveConfig(baseCfg);
+    await h.storage.saveSecrets({
+      apiKeyPassword: 'curr-user-pw',
+      proxyPassword: '',
+      reverseProxyHeaders: {},
+    });
+
+    // 1. testConnection() best-effort syncs users when status !== 'forbidden'
+    const diagOk = await h.poller.testConnection();
+    expect(diagOk.ok).toBe(true);
+    expect(usersFetchCount).toBe(1);
+    expect((await h.storage.getCachedUsers()).status).toBe('ok');
+    expect((await h.storage.getCachedUsers()).users[0]?.id).toBe('john.doe@example.com');
+
+    // 2. ackIncident with ownerAction: 'current_user' uses explicit config.currentUserId
+    await seedTriggered();
+    const explicitAck = await h.poller.ackIncident(inc.id);
+    expect(explicitAck.ibmUpdated).toBe(true);
+    expect(lastPostedBody).toEqual({
+      state: 'inProgress',
+      owner: 'custom.responder@example.com',
+    });
+    expect(explicitAck.state.incidentsById[inc.id]?.localAckedBy).toBe(
+      'custom.responder@example.com',
+    );
+
+    // 3. ackIncident with ownerAction: 'current_user' falls back to API-key inference via cachedUsers when currentUserId is ''
+    await seedTriggered();
+    await h.poller.updateConfig({
+      ...baseCfg,
+      currentUserId: '',
+    });
+    const inferredAck = await h.poller.ackIncident(inc.id);
+    expect(inferredAck.ibmUpdated).toBe(true);
+    expect(lastPostedBody).toEqual({
+      state: 'inProgress',
+      owner: 'john.doe@example.com',
+    });
+    expect(inferredAck.state.incidentsById[inc.id]?.localAckedBy).toBe('john.doe@example.com');
+
+    // 4. ackIncident with ownerAction: 'current_user' rejects cleanly when neither currentUserId nor API key resolves
+    await seedTriggered();
+    const callsBeforeUnresolved = postCalls;
+    await h.poller.updateConfig({
+      ...baseCfg,
+      currentUserId: '',
+      apiKeyName: 'tenant-key-9f8e7d6c5b',
+    });
+    await expect(h.poller.ackIncident(inc.id)).rejects.toThrow(
+      'Set your Current User in Connection & Shift',
+    );
+    expect(postCalls).toBe(callsBeforeUnresolved);
+
+    // 5. testConnection() never fails when /users/v1 returns 403, then skips best-effort sync while forbidden
+    usersMode = '403';
+    const diagForbidden = await h.poller.testConnection();
+    expect(diagForbidden.ok).toBe(true);
+    expect(usersFetchCount).toBe(2);
+    expect((await h.storage.getCachedUsers()).status).toBe('forbidden');
+
+    const diagSkipped = await h.poller.testConnection();
+    expect(diagSkipped.ok).toBe(true);
+    expect(usersFetchCount).toBe(2);
+
+    // 6. Unrelated config change keeps 'forbidden'; credential/URL change resets cachedUsers.status -> 'idle'
+    await h.poller.updateConfig({
+      ...baseCfg,
+      apiKeyName: 'tenant-key-9f8e7d6c5b',
+      pollIntervalSeconds: 60,
+    });
+    expect((await h.storage.getCachedUsers()).status).toBe('forbidden');
+
+    await h.poller.updateConfig({
+      ...baseCfg,
+      apiKeyName: 'new-api-user@example.com',
+    });
+    expect((await h.storage.getCachedUsers()).status).toBe('idle');
+
+    // Also resets on apiBaseUrl change
+    await h.poller.syncUsers();
+    expect((await h.storage.getCachedUsers()).status).toBe('forbidden');
+    await h.poller.updateConfig({
+      ...baseCfg,
+      apiBaseUrl: 'https://ocm-eu.example.com/api',
+      apiKeyName: 'new-api-user@example.com',
+    });
+    expect((await h.storage.getCachedUsers()).status).toBe('idle');
   });
 });

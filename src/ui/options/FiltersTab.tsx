@@ -4,14 +4,18 @@ import {
   validateEventFilters,
   validateFilterExpression,
 } from '../../shared/filter-validator.js';
+import { type BulkGroupEntry, parseBulkGroupInput } from '../../shared/group-bulk-parser.js';
 import { evaluateRules, type RuleIncidentLike } from '../../shared/rule-engine.js';
+import { buildEffectiveTeamAliases } from '../../shared/schemas.js';
 import type {
   AlertRule,
   AlertRuleAction,
   AttributeSpec,
+  CachedGroups,
   EventCombiner,
   ExtensionConfig,
   LocalIncidentRecord,
+  OcmGroup,
   RuleCombinator,
   RuleCondition,
   RuleField,
@@ -25,7 +29,9 @@ export interface FiltersTabProps {
   readonly incidentsById: Readonly<Record<string, LocalIncidentRecord>>;
   readonly cachedIncidentAttributes: readonly AttributeSpec[];
   readonly cachedEventAttributes: readonly AttributeSpec[];
+  readonly cachedGroups: CachedGroups;
   readonly onChangeConfig: (updater: (prev: ExtensionConfig) => ExtensionConfig) => void;
+  readonly onGroupsSynced: (cachedGroups: CachedGroups) => void;
 }
 
 const RULE_FIELDS: readonly { readonly value: RuleField; readonly label: string }[] = [
@@ -95,7 +101,7 @@ const SAMPLE_PREVIEW_INCIDENTS: readonly SamplePreviewIncident[] = [
     displayId: 'INC-94819',
     priority: 2,
     state: 'assignedToIndividual',
-    owner: 'anton.k',
+    owner: 'john.doe',
     team: 'devops',
     summary: 'Kafka consumer lag on billing-settlement-eu exceeding 45,000 messages',
     eventSources: ['Alertmanager'],
@@ -115,7 +121,7 @@ const SAMPLE_PREVIEW_INCIDENTS: readonly SamplePreviewIncident[] = [
     displayId: 'INC-94811',
     priority: 2,
     state: 'inProgress',
-    owner: 'nikos',
+    owner: 'jane.doe',
     team: 'devops',
     summary: 'TLS certificate expiring in 48h for webhook-relay.example.com',
     eventSources: ['Cert-Manager'],
@@ -135,7 +141,7 @@ const SAMPLE_PREVIEW_INCIDENTS: readonly SamplePreviewIncident[] = [
     displayId: 'INC-94798',
     priority: 4,
     state: 'assignedToTeam',
-    owner: 'maria.s',
+    owner: 'john.doe',
     team: 'a4f98e10-771b-11ef-9c21-0242ac12c210',
     summary: 'Elevated Redis key evictions on staging-cache-session-02 in eu-de',
     eventSources: ['Datadog'],
@@ -261,7 +267,7 @@ function formatRuleValue(value: RuleCondition['value']): string {
 function getPlaceholderForField(field: RuleField): string {
   switch (field) {
     case 'user':
-      return 'e.g. anton.k or -';
+      return 'e.g. john.doe or -';
     case 'service':
       return 'e.g. checkout-db';
     case 'priority':
@@ -662,6 +668,72 @@ interface IbmCheckFeedback {
   readonly message?: string;
 }
 
+function getNonEmptyGroupId(group: OcmGroup): string {
+  return group.id !== undefined ? group.id.trim() : '';
+}
+
+function getGroupDisplayLabel(group: OcmGroup): string {
+  const trimmedLabel = group.label?.trim();
+  return trimmedLabel !== undefined && trimmedLabel.length > 0 ? trimmedLabel : group.name;
+}
+
+function findCachedGroup(query: string, groups: readonly OcmGroup[]): OcmGroup | undefined {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  return (
+    groups.find((g) => getNonEmptyGroupId(g).toLowerCase() === lower) ??
+    groups.find((g) => g.name.trim().toLowerCase() === lower) ??
+    groups.find((g) => g.label?.trim().toLowerCase() === lower)
+  );
+}
+
+function upsertGroupInCache(
+  cached: CachedGroups,
+  resolved: OcmGroup,
+): { readonly next: CachedGroups; readonly changed: boolean } {
+  const resolvedIdLower = getNonEmptyGroupId(resolved).toLowerCase();
+  const resolvedNameLower = resolved.name.trim().toLowerCase();
+  const existingIndex = cached.groups.findIndex((g) => {
+    const existingIdLower = getNonEmptyGroupId(g).toLowerCase();
+    if (resolvedIdLower.length > 0 && existingIdLower === resolvedIdLower) {
+      return true;
+    }
+    return g.name.trim().toLowerCase() === resolvedNameLower;
+  });
+
+  if (existingIndex < 0) {
+    return {
+      next: {
+        ...cached,
+        groups: [...cached.groups, resolved],
+      },
+      changed: true,
+    };
+  }
+
+  const existing = cached.groups[existingIndex];
+  if (
+    existing !== undefined &&
+    existing.id === resolved.id &&
+    existing.name === resolved.name &&
+    existing.label === resolved.label &&
+    (existing.users?.length ?? 0) === (resolved.users?.length ?? 0)
+  ) {
+    return { next: cached, changed: false };
+  }
+
+  return {
+    next: {
+      ...cached,
+      groups: cached.groups.map((g, i) => (i === existingIndex ? resolved : g)),
+    },
+    changed: true,
+  };
+}
+
 function aliasRowsToRecord(rows: readonly AliasRow[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const row of rows) {
@@ -682,13 +754,34 @@ export function FiltersTab({
   incidentsById,
   cachedIncidentAttributes,
   cachedEventAttributes,
+  cachedGroups,
   onChangeConfig,
+  onGroupsSynced,
 }: FiltersTabProps) {
   const [forceSamplePreview, setForceSamplePreview] = useState<boolean>(false);
   const [newAliasGroupId, setNewAliasGroupId] = useState<string>('');
   const [newAliasName, setNewAliasName] = useState<string>('');
   const [aliasManuallyEdited, setAliasManuallyEdited] = useState<boolean>(false);
+  const [isResolvingAlias, setIsResolvingAlias] = useState<boolean>(false);
+  const [addAliasFeedback, setAddAliasFeedback] = useState<{
+    readonly tone: 'ok' | 'warn' | 'error';
+    readonly message: string;
+  } | null>(null);
+  const [showBulkImport, setShowBulkImport] = useState<boolean>(false);
+  const [bulkGroupText, setBulkGroupText] = useState<string>('');
+  const [isBulkResolving, setIsBulkResolving] = useState<boolean>(false);
+  const [bulkImportFeedback, setBulkImportFeedback] = useState<{
+    readonly tone: 'ok' | 'warn';
+    readonly message: string;
+  } | null>(null);
   const [showAttrRef, setShowAttrRef] = useState<boolean>(false);
+  const [showSyncedGroups, setShowSyncedGroups] = useState<boolean>(false);
+  const [isSyncingGroups, setIsSyncingGroups] = useState<boolean>(false);
+  const [syncGroupsFeedback, setSyncGroupsFeedback] = useState<{
+    readonly ok: boolean;
+    readonly warn?: boolean;
+    readonly message: string;
+  } | null>(null);
   const [isTestingIbmFilter, setIsTestingIbmFilter] = useState<boolean>(false);
   const [ibmFilterStatus, setIbmFilterStatus] = useState<{
     readonly ok: boolean;
@@ -722,6 +815,11 @@ export function FiltersTab({
     }));
   }, [incidentsById]);
 
+  const effectiveTeamAliases = useMemo(
+    () => buildEffectiveTeamAliases(cachedGroups.groups, config.teamAliases),
+    [cachedGroups.groups, config.teamAliases],
+  );
+
   const usingSamples = forceSamplePreview || loadedPreviewIncidents.length === 0;
   const previewIncidents = usingSamples ? SAMPLE_PREVIEW_INCIDENTS : loadedPreviewIncidents;
 
@@ -729,11 +827,11 @@ export function FiltersTab({
     return previewIncidents.map((inc) => {
       const evaluation = evaluateRules(inc, config.alertRules, {
         ...(inc.cachedEvents !== undefined ? { events: inc.cachedEvents } : {}),
-        teamAliases: config.teamAliases,
+        teamAliases: effectiveTeamAliases,
       });
       return { incident: inc, evaluation };
     });
-  }, [previewIncidents, config.alertRules, config.teamAliases]);
+  }, [previewIncidents, config.alertRules, effectiveTeamAliases]);
 
   const matchedCount = useMemo(
     () => previewResults.filter((item) => item.evaluation.matched).length,
@@ -890,9 +988,37 @@ export function FiltersTab({
     }));
   };
 
+  const resolvedLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const group of cachedGroups.groups) {
+      const display = getGroupDisplayLabel(group);
+      map.set(group.name, display);
+      const groupId = getNonEmptyGroupId(group);
+      if (groupId.length > 0) {
+        map.set(groupId, display);
+      }
+      if (group.label !== undefined && group.label.trim().length > 0) {
+        map.set(group.label.trim(), display);
+      }
+    }
+    return map;
+  }, [cachedGroups.groups]);
+
+  const syncResolvedGroupToCache = (resolved: OcmGroup): void => {
+    const { next, changed } = upsertGroupInCache(cachedGroups, resolved);
+    if (changed) {
+      onGroupsSynced(next);
+    }
+  };
+
   const handleNewGroupIdChange = (raw: string): void => {
     setNewAliasGroupId(raw);
     if (!aliasManuallyEdited) {
+      const matched = findCachedGroup(raw, cachedGroups.groups);
+      if (matched !== undefined) {
+        setNewAliasName(getGroupDisplayLabel(matched));
+        return;
+      }
       const kind = classifyGroupId(raw);
       setNewAliasName(kind === 'name' ? raw.trim() : '');
     }
@@ -903,21 +1029,12 @@ export function FiltersTab({
     setAliasManuallyEdited(raw.trim().length > 0);
   };
 
-  const handleAddTeamAlias = (): void => {
-    const id = newAliasGroupId.trim();
-    const kind = classifyGroupId(id);
-    if (kind === 'invalid') {
-      return;
-    }
-    const alias = newAliasName.trim().length > 0 ? newAliasName.trim() : kind === 'name' ? id : '';
-    if (alias.length === 0) {
-      return;
-    }
+  const commitNewAlias = (key: string, alias: string): void => {
     onChangeConfig((prev) => ({
       ...prev,
       teamAliases: {
         ...prev.teamAliases,
-        [id]: alias,
+        [key]: alias,
       },
     }));
     setNewAliasGroupId('');
@@ -925,7 +1042,292 @@ export function FiltersTab({
     setAliasManuallyEdited(false);
   };
 
+  const bulkParsed = useMemo(() => parseBulkGroupInput(bulkGroupText), [bulkGroupText]);
+  const bulkTotalComments = bulkParsed.commentLineCount + bulkParsed.inlineCommentCount;
+
+  const BULK_RESOLVE_CHUNK_SIZE = 4;
+
+  const requestResolveGroup = async (
+    query: string,
+    byId: boolean,
+  ): Promise<{
+    readonly group?: OcmGroup;
+    readonly httpStatus?: number;
+    readonly error?: string;
+  }> => {
+    const res = await sendExtensionRequest({ type: 'RESOLVE_GROUP', query, byId });
+    if (!res.ok) {
+      return { error: res.error };
+    }
+    if (res.type === 'RESOLVE_GROUP') {
+      if (res.found && res.group !== undefined) {
+        return { group: res.group, httpStatus: res.httpStatus };
+      }
+      return {
+        httpStatus: res.httpStatus,
+        error: res.message,
+      };
+    }
+    return {};
+  };
+
+  const resolveGroupLive = async (
+    query: string,
+    byId: boolean,
+  ): Promise<{
+    readonly group?: OcmGroup;
+    readonly httpStatus?: number;
+    readonly error?: string;
+  }> => {
+    setIsResolvingAlias(true);
+    try {
+      return await requestResolveGroup(query, byId);
+    } finally {
+      setIsResolvingAlias(false);
+    }
+  };
+
+  interface BulkResolvedItem {
+    readonly key: string;
+    readonly alias: string;
+    readonly resolvedToGuid: boolean;
+    readonly group?: OcmGroup;
+  }
+
+  const resolveSingleBulkEntry = async (entry: BulkGroupEntry): Promise<BulkResolvedItem> => {
+    if (entry.kind === 'default_queue') {
+      return {
+        key: '-',
+        alias: entry.customAlias ?? 'Default Queue',
+        resolvedToGuid: false,
+      };
+    }
+
+    const cachedMatch = findCachedGroup(entry.query, cachedGroups.groups);
+    const cachedGuid = cachedMatch !== undefined ? getNonEmptyGroupId(cachedMatch) : '';
+    if (cachedMatch !== undefined && (entry.kind === 'uuid' || cachedGuid.length > 0)) {
+      const targetKey = cachedGuid.length > 0 ? cachedGuid : entry.query;
+      return {
+        key: targetKey,
+        alias: entry.customAlias ?? getGroupDisplayLabel(cachedMatch),
+        resolvedToGuid: cachedGuid.length > 0,
+      };
+    }
+
+    const live = await requestResolveGroup(entry.query, entry.kind === 'uuid');
+    if (live.group !== undefined) {
+      const resolvedGuid = getNonEmptyGroupId(live.group);
+      if (resolvedGuid.length > 0) {
+        return {
+          key: resolvedGuid,
+          alias: entry.customAlias ?? getGroupDisplayLabel(live.group),
+          resolvedToGuid: true,
+          group: live.group,
+        };
+      }
+      return {
+        key: entry.query,
+        alias: entry.customAlias ?? getGroupDisplayLabel(live.group),
+        resolvedToGuid: false,
+        group: live.group,
+      };
+    }
+
+    return {
+      key: entry.query,
+      alias: entry.customAlias ?? entry.query,
+      resolvedToGuid: false,
+    };
+  };
+
+  const handleBulkResolveAndAdd = async (): Promise<void> => {
+    const entries = bulkParsed.entries;
+    const totalComments = bulkTotalComments;
+    const invalidLines = bulkParsed.invalidLines;
+    if (entries.length === 0) {
+      return;
+    }
+
+    setIsBulkResolving(true);
+    setBulkImportFeedback(null);
+    try {
+      const resolvedItems: BulkResolvedItem[] = [];
+      for (let i = 0; i < entries.length; i += BULK_RESOLVE_CHUNK_SIZE) {
+        const chunk = entries.slice(i, i + BULK_RESOLVE_CHUNK_SIZE);
+        const chunkResults = await Promise.all(chunk.map((entry) => resolveSingleBulkEntry(entry)));
+        resolvedItems.push(...chunkResults);
+      }
+
+      let resolvedCount = 0;
+      let fallbackCount = 0;
+      let nextCache = cachedGroups;
+      let cacheChanged = false;
+
+      for (const item of resolvedItems) {
+        if (item.resolvedToGuid) {
+          resolvedCount += 1;
+        } else {
+          fallbackCount += 1;
+        }
+        if (item.group !== undefined) {
+          const upserted = upsertGroupInCache(nextCache, item.group);
+          if (upserted.changed) {
+            nextCache = upserted.next;
+            cacheChanged = true;
+          }
+        }
+      }
+
+      if (cacheChanged) {
+        onGroupsSynced(nextCache);
+      }
+
+      onChangeConfig((prev) => {
+        const nextAliases = { ...prev.teamAliases };
+        for (const item of resolvedItems) {
+          nextAliases[item.key] = item.alias;
+        }
+        return { ...prev, teamAliases: nextAliases };
+      });
+
+      setBulkGroupText(
+        invalidLines.length > 0 ? invalidLines.map((item) => item.raw).join('\n') : '',
+      );
+
+      const breakdown: string[] = [];
+      if (resolvedCount > 0) {
+        breakdown.push(`${String(resolvedCount)} resolved to GUID`);
+      }
+      if (fallbackCount > 0) {
+        breakdown.push(`${String(fallbackCount)} stored as name`);
+      }
+      const breakdownSuffix = breakdown.length > 0 ? ` (${breakdown.join(', ')})` : '';
+      const commentsSuffix =
+        totalComments > 0
+          ? ` · ${String(totalComments)} ${totalComments === 1 ? 'comment' : 'comments'} ignored`
+          : '';
+      const invalidSuffix =
+        invalidLines.length > 0
+          ? ` · ${String(invalidLines.length)} invalid ${invalidLines.length === 1 ? 'line' : 'lines'} kept`
+          : '';
+
+      setBulkImportFeedback({
+        tone: fallbackCount > 0 && resolvedCount === 0 ? 'warn' : 'ok',
+        message: `Added ${String(resolvedItems.length)} ${resolvedItems.length === 1 ? 'group' : 'groups'}${breakdownSuffix}${commentsSuffix}${invalidSuffix}`,
+      });
+    } finally {
+      setIsBulkResolving(false);
+    }
+  };
+
+  const handleAddTeamAlias = async (): Promise<void> => {
+    const id = newAliasGroupId.trim();
+    const kind = classifyGroupId(id);
+    if (kind === 'invalid') {
+      return;
+    }
+
+    setAddAliasFeedback(null);
+    const manualAlias = newAliasName.trim();
+
+    if (kind === 'default_queue') {
+      commitNewAlias(id, manualAlias.length > 0 ? manualAlias : 'Default Queue');
+      return;
+    }
+
+    if (kind === 'uuid') {
+      let resolvedGroup = findCachedGroup(id, cachedGroups.groups);
+      let liveError: { readonly httpStatus?: number; readonly error?: string } = {};
+
+      if (resolvedGroup === undefined && manualAlias.length === 0) {
+        const live = await resolveGroupLive(id, true);
+        resolvedGroup = live.group;
+        liveError = live;
+      }
+
+      if (resolvedGroup !== undefined) {
+        const canonicalId = getNonEmptyGroupId(resolvedGroup) || id;
+        const alias = manualAlias.length > 0 ? manualAlias : getGroupDisplayLabel(resolvedGroup);
+        syncResolvedGroupToCache(resolvedGroup);
+        commitNewAlias(canonicalId, alias);
+        setAddAliasFeedback({
+          tone: 'ok',
+          message: `Resolved "${id}" → ${canonicalId} (alias: ${alias})`,
+        });
+        return;
+      }
+
+      if (manualAlias.length === 0) {
+        const reason =
+          liveError.httpStatus !== undefined && liveError.httpStatus > 0
+            ? `HTTP ${String(liveError.httpStatus)}`
+            : (liveError.error ?? 'not found on IBM');
+        setAddAliasFeedback({
+          tone: 'error',
+          message: `Could not resolve GUID "${id}" on IBM (${reason}) — enter a friendly alias to add manually.`,
+        });
+        return;
+      }
+
+      commitNewAlias(id, manualAlias);
+      return;
+    }
+
+    // kind === 'name': resolve group name/label to canonical IBM GUID when available
+    let resolvedGroup = findCachedGroup(id, cachedGroups.groups);
+    let liveStatus: number | undefined;
+
+    if (resolvedGroup === undefined || getNonEmptyGroupId(resolvedGroup).length === 0) {
+      const live = await resolveGroupLive(id, false);
+      liveStatus = live.httpStatus;
+      if (live.group !== undefined) {
+        resolvedGroup = live.group;
+      }
+    }
+
+    const resolvedGuid = resolvedGroup !== undefined ? getNonEmptyGroupId(resolvedGroup) : '';
+    if (resolvedGroup !== undefined && resolvedGuid.length > 0) {
+      const alias =
+        aliasManuallyEdited && manualAlias.length > 0
+          ? manualAlias
+          : getGroupDisplayLabel(resolvedGroup);
+      syncResolvedGroupToCache(resolvedGroup);
+      commitNewAlias(resolvedGuid, alias);
+      setAddAliasFeedback({
+        tone: 'ok',
+        message: `Resolved "${id}" → ${resolvedGuid} (alias: ${alias})`,
+      });
+      return;
+    }
+
+    // Legacy group without separate GUID or 404/403/offline: store as name so entry is never blocked
+    const fallbackAlias =
+      aliasManuallyEdited && manualAlias.length > 0
+        ? manualAlias
+        : resolvedGroup !== undefined
+          ? getGroupDisplayLabel(resolvedGroup)
+          : manualAlias.length > 0
+            ? manualAlias
+            : id;
+    commitNewAlias(id, fallbackAlias);
+    setAddAliasFeedback({
+      tone: 'warn',
+      message:
+        liveStatus === 403
+          ? `Added "${id}" as name (not resolved to GUID on IBM · 403 public.groups)`
+          : `Added "${id}" as name (not resolved to GUID on IBM)`,
+    });
+  };
+
   const handleQuickAddObservedTeam = (teamId: string): void => {
+    const matched = findCachedGroup(teamId, cachedGroups.groups);
+    if (matched !== undefined) {
+      const matchedId = getNonEmptyGroupId(matched);
+      setNewAliasGroupId(matchedId.length > 0 ? matchedId : teamId);
+      setNewAliasName(getGroupDisplayLabel(matched));
+      setAliasManuallyEdited(false);
+      return;
+    }
     const kind = classifyGroupId(teamId);
     if (kind === 'name') {
       onChangeConfig((prev) => ({
@@ -942,35 +1344,215 @@ export function FiltersTab({
     setAliasManuallyEdited(false);
   };
 
+  const handleSyncGroupsFromIbm = async (): Promise<void> => {
+    setIsSyncingGroups(true);
+    setSyncGroupsFeedback(null);
+    try {
+      const res = await sendExtensionRequest({ type: 'SYNC_GROUPS' });
+      if (!res.ok) {
+        setSyncGroupsFeedback({ ok: false, message: `Error: ${res.error}` });
+        return;
+      }
+      if (res.type === 'SYNC_GROUPS') {
+        onGroupsSynced(res.cachedGroups);
+        if (res.cachedGroups.status === 'ok') {
+          setSyncGroupsFeedback({
+            ok: true,
+            message: `Synced ${String(res.cachedGroups.groups.length)} groups (${String(res.latencyMs)}ms)`,
+          });
+        } else if (res.cachedGroups.status === 'forbidden') {
+          const detail = res.cachedGroups.errorMessage;
+          setSyncGroupsFeedback({
+            ok: false,
+            warn: true,
+            message:
+              detail !== undefined && detail !== null && detail.length > 0
+                ? detail
+                : '403: enable public.groups scope on API key',
+          });
+        } else {
+          const detail = res.cachedGroups.errorMessage;
+          setSyncGroupsFeedback({
+            ok: false,
+            message: `Error: ${
+              detail !== undefined && detail !== null && detail.length > 0
+                ? detail
+                : 'Group sync failed'
+            }`,
+          });
+        }
+      }
+    } finally {
+      setIsSyncingGroups(false);
+    }
+  };
+
+  const handleOverrideSyncedGroup = (group: OcmGroup): void => {
+    const key =
+      group.id !== undefined && group.id.trim().length > 0 ? group.id.trim() : group.name.trim();
+    const displayLabel = getGroupDisplayLabel(group);
+    onChangeConfig((prev) => ({
+      ...prev,
+      teamAliases: {
+        ...prev.teamAliases,
+        [key]: prev.teamAliases[key] ?? displayLabel,
+      },
+    }));
+  };
+
   const handleCheckGroupOnIbm = async (groupId: string): Promise<void> => {
     const trimmed = groupId.trim();
     if (classifyGroupId(trimmed) === 'invalid') {
       return;
     }
     setGroupCheckStatus((prev) => ({ ...prev, [trimmed]: { loading: true } }));
-    const res = await sendExtensionRequest({
-      type: 'VALIDATE_FILTER',
-      incidentFilter: `team == '${trimmed}'`,
-      lookbackHours: 720,
+
+    const resolveRes = await sendExtensionRequest({
+      type: 'RESOLVE_GROUP',
+      query: trimmed,
     });
-    if (!res.ok) {
+
+    if (!resolveRes.ok) {
       setGroupCheckStatus((prev) => ({
         ...prev,
-        [trimmed]: { loading: false, ok: false, message: res.error },
+        [trimmed]: { loading: false, ok: false, message: resolveRes.error },
       }));
       return;
     }
-    if (res.type === 'VALIDATE_FILTER') {
-      const msg = res.valid
-        ? res.matchedCount === 0
-          ? 'IBM 0 matched (30d)'
-          : `IBM OK · ${String(res.matchedCount)} matched (30d)`
-        : res.message;
+
+    if (resolveRes.type !== 'RESOLVE_GROUP') {
+      return;
+    }
+
+    if (resolveRes.found && resolveRes.group !== undefined) {
+      const resolvedGroup = resolveRes.group;
+      const displayName = getGroupDisplayLabel(resolvedGroup);
+      const memberCount = resolvedGroup.users?.length ?? 0;
+      const resolvedGuid = getNonEmptyGroupId(resolvedGroup);
+      syncResolvedGroupToCache(resolvedGroup);
+
+      const migratedToGuid = resolvedGuid.length > 0 && resolvedGuid !== trimmed;
+
+      onChangeConfig((prev) => {
+        const currentAlias = prev.teamAliases[trimmed]?.trim() ?? '';
+        const shouldUseOfficialLabel = currentAlias.length === 0 || currentAlias === trimmed;
+        const resolvedAlias = shouldUseOfficialLabel ? displayName : currentAlias;
+
+        if (migratedToGuid) {
+          const nextAliases: Record<string, string> = {};
+          for (const [k, v] of Object.entries(prev.teamAliases)) {
+            if (k.trim() === trimmed) {
+              const existingCanonical = prev.teamAliases[resolvedGuid]?.trim() ?? '';
+              nextAliases[resolvedGuid] =
+                shouldUseOfficialLabel && existingCanonical.length > 0
+                  ? existingCanonical
+                  : resolvedAlias;
+            } else if (k !== resolvedGuid) {
+              nextAliases[k] = v;
+            }
+          }
+          if (!(resolvedGuid in nextAliases)) {
+            nextAliases[resolvedGuid] = resolvedAlias;
+          }
+          return { ...prev, teamAliases: nextAliases };
+        }
+
+        if (shouldUseOfficialLabel && currentAlias !== displayName) {
+          return {
+            ...prev,
+            teamAliases: {
+              ...prev.teamAliases,
+              [trimmed]: displayName,
+            },
+          };
+        }
+        return prev;
+      });
+
+      if (migratedToGuid) {
+        setGroupCheckStatus((prev) => {
+          const next: Record<string, IbmCheckFeedback> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k !== trimmed) {
+              next[k] = v;
+            }
+          }
+          next[resolvedGuid] = {
+            loading: false,
+            ok: true,
+            message: `Resolved to GUID · ${displayName} (${String(memberCount)} members)`,
+          };
+          return next;
+        });
+        return;
+      }
+
       setGroupCheckStatus((prev) => ({
         ...prev,
-        [trimmed]: { loading: false, ok: res.valid, message: msg },
+        [trimmed]: {
+          loading: false,
+          ok: true,
+          message: `IBM Group Verified · ${displayName} (${String(memberCount)} members)`,
+        },
       }));
+      return;
     }
+
+    if (resolveRes.httpStatus === 404) {
+      setGroupCheckStatus((prev) => ({
+        ...prev,
+        [trimmed]: {
+          loading: false,
+          ok: false,
+          message: 'Not found in IBM Groups (404)',
+        },
+      }));
+      return;
+    }
+
+    if (resolveRes.httpStatus === 403) {
+      const filterRes = await sendExtensionRequest({
+        type: 'VALIDATE_FILTER',
+        incidentFilter: `team == '${trimmed}'`,
+        lookbackHours: 720,
+      });
+      if (!filterRes.ok) {
+        setGroupCheckStatus((prev) => ({
+          ...prev,
+          [trimmed]: {
+            loading: false,
+            ok: false,
+            message: `${filterRes.error} (Groups API 403 — checked via incidents)`,
+          },
+        }));
+        return;
+      }
+      if (filterRes.type === 'VALIDATE_FILTER') {
+        const base = filterRes.valid
+          ? filterRes.matchedCount === 0
+            ? 'IBM 0 matched (30d)'
+            : `IBM OK · ${String(filterRes.matchedCount)} matched (30d)`
+          : filterRes.message;
+        setGroupCheckStatus((prev) => ({
+          ...prev,
+          [trimmed]: {
+            loading: false,
+            ok: filterRes.valid,
+            message: `${base} (Groups API 403 — checked via incidents)`,
+          },
+        }));
+      }
+      return;
+    }
+
+    setGroupCheckStatus((prev) => ({
+      ...prev,
+      [trimmed]: {
+        loading: false,
+        ok: false,
+        message: resolveRes.message,
+      },
+    }));
   };
 
   const handleTestIncidentFilterOnIbm = async (): Promise<void> => {
@@ -1517,14 +2099,165 @@ export function FiltersTab({
 
       {/* Team Group ID -> Friendly Alias Editor Table */}
       <div className="pt-4 border-t space-y-3" style={{ borderColor: 'var(--ext-hairline)' }}>
-        <div>
-          <h3 className="text-xs font-semibold">Team Group ID → Friendly Alias Map</h3>
-          <p className="text-xs mt-0.5" style={{ color: 'var(--ext-muted)' }}>
-            Resolve IBM OCM team UUIDs or legacy names (e.g.{' '}
-            <code className="font-mono-ops">devops</code>) into readable team names for triage and
-            rule matching.
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-semibold">Team Group ID → Friendly Alias Map</h3>
+            <p className="text-xs mt-0.5" style={{ color: 'var(--ext-muted)' }}>
+              Resolve IBM OCM team UUIDs or legacy names (e.g.{' '}
+              <code className="font-mono-ops">devops</code>) into readable team names for triage and
+              rule matching.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-expanded={showSyncedGroups}
+              onClick={() => {
+                setShowSyncedGroups((prev) => !prev);
+              }}
+              className="px-2.5 py-1 rounded-[4px] border text-xs font-mono-ops cursor-pointer"
+              style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg-2)' }}
+            >
+              Synced IBM Groups ({String(cachedGroups.groups.length)})
+            </button>
+            <button
+              type="button"
+              disabled={isSyncingGroups}
+              onClick={() => {
+                void handleSyncGroupsFromIbm();
+              }}
+              className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer disabled:opacity-50"
+              style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg)' }}
+            >
+              {isSyncingGroups ? 'Syncing…' : 'Sync Groups from IBM'}
+            </button>
+          </div>
         </div>
+
+        {(syncGroupsFeedback !== null || cachedGroups.status !== 'idle') && (
+          <div
+            data-testid="sync-groups-status"
+            role="status"
+            className="text-xs font-mono-ops"
+            style={{
+              color:
+                syncGroupsFeedback !== null
+                  ? syncGroupsFeedback.ok
+                    ? 'var(--ext-ok)'
+                    : syncGroupsFeedback.warn === true
+                      ? 'var(--ext-warn)'
+                      : 'var(--ext-urgent)'
+                  : cachedGroups.status === 'ok'
+                    ? 'var(--ext-ok)'
+                    : cachedGroups.status === 'forbidden'
+                      ? 'var(--ext-warn)'
+                      : 'var(--ext-urgent)',
+            }}
+          >
+            {syncGroupsFeedback !== null
+              ? syncGroupsFeedback.message
+              : cachedGroups.status === 'ok'
+                ? `Synced ${String(cachedGroups.groups.length)} groups`
+                : cachedGroups.status === 'forbidden'
+                  ? (cachedGroups.errorMessage ?? '403: enable public.groups scope on API key')
+                  : `Error: ${cachedGroups.errorMessage ?? 'Group sync failed'}`}
+          </div>
+        )}
+
+        {/* Collapsible Synced IBM Groups Table */}
+        {showSyncedGroups && (
+          <div
+            data-testid="synced-groups-panel"
+            className="border rounded-[4px] overflow-x-auto"
+            style={{ background: 'var(--ext-surface)', borderColor: 'var(--ext-hairline-strong)' }}
+          >
+            <table className="w-full text-xs border-collapse" aria-label="Synced IBM groups">
+              <thead>
+                <tr
+                  className="border-b text-left"
+                  style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-muted)' }}
+                >
+                  <th scope="col" className="py-2 px-3 font-medium">
+                    Label / Name
+                  </th>
+                  <th scope="col" className="py-2 px-3 font-medium">
+                    Group ID (UUID)
+                  </th>
+                  <th scope="col" className="py-2 px-3 font-medium">
+                    Members
+                  </th>
+                  <th scope="col" className="py-2 px-3 font-medium text-right">
+                    Action
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y" style={{ borderColor: 'var(--ext-hairline)' }}>
+                {cachedGroups.groups.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={4}
+                      className="py-3 px-3 text-xs"
+                      style={{ color: 'var(--ext-muted)' }}
+                    >
+                      No IBM groups cached yet. Click Sync Groups from IBM.
+                    </td>
+                  </tr>
+                ) : (
+                  cachedGroups.groups.map((group) => {
+                    const displayLabel = getGroupDisplayLabel(group);
+                    const idValue =
+                      group.id !== undefined && group.id.trim().length > 0
+                        ? group.id.trim()
+                        : group.name;
+                    const memberCount = group.users?.length ?? 0;
+                    return (
+                      <tr key={idValue}>
+                        <td className="py-2 px-3">
+                          <div className="font-medium" style={{ color: 'var(--ext-fg)' }}>
+                            {displayLabel}
+                          </div>
+                          {displayLabel !== group.name && (
+                            <div className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
+                              {group.name}
+                            </div>
+                          )}
+                        </td>
+                        <td
+                          className="py-2 px-3 font-mono-ops"
+                          style={{ color: 'var(--ext-fg-2)' }}
+                        >
+                          {idValue}
+                        </td>
+                        <td
+                          className="py-2 px-3 font-mono-ops"
+                          style={{ color: 'var(--ext-muted)' }}
+                        >
+                          {String(memberCount)}
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleOverrideSyncedGroup(group);
+                            }}
+                            className="px-2 py-1 rounded-[4px] border text-xs cursor-pointer"
+                            style={{
+                              borderColor: 'var(--ext-hairline-strong)',
+                              color: 'var(--ext-fg)',
+                            }}
+                          >
+                            Override Alias
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         {/* Observed Teams Discovery Chips */}
         {observedTeams.unmapped.length > 0 && (
@@ -1538,6 +2271,7 @@ export function FiltersTab({
             </span>
             {observedTeams.unmapped.map((teamId) => {
               const count = observedTeams.counts.get(teamId) ?? 0;
+              const resolved = resolvedLabelById.get(teamId);
               return (
                 <button
                   key={teamId}
@@ -1553,6 +2287,7 @@ export function FiltersTab({
                   }}
                 >
                   + {teamId}
+                  {resolved !== undefined && resolved !== teamId ? ` · ${resolved}` : ''}
                   {count > 0 ? ` (${String(count)})` : ''}
                 </button>
               );
@@ -1723,7 +2458,7 @@ export function FiltersTab({
               onChange={(e) => {
                 handleNewGroupIdChange(e.target.value);
               }}
-              placeholder="Group UUID or name (e.g. a4f98e10-... or devops)"
+              placeholder="Group UUID or name (e.g. a4f98e10-... or payments-sre)"
               className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
               style={{
                 background: 'var(--ext-input)',
@@ -1742,7 +2477,7 @@ export function FiltersTab({
               onChange={(e) => {
                 handleNewAliasNameChange(e.target.value);
               }}
-              placeholder="Friendly alias (auto-filled for group names)"
+              placeholder="Friendly alias (auto-resolved from IBM)"
               className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-[4px] text-xs border outline-none"
               style={{
                 background: 'var(--ext-input)',
@@ -1752,11 +2487,26 @@ export function FiltersTab({
             />
             <button
               type="button"
-              onClick={handleAddTeamAlias}
-              className="px-2.5 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer"
+              disabled={isResolvingAlias}
+              onClick={() => {
+                void handleAddTeamAlias();
+              }}
+              className="px-2.5 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer disabled:opacity-50"
               style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg)' }}
             >
-              + Add Alias
+              {isResolvingAlias ? 'Resolving...' : '+ Add Alias'}
+            </button>
+            <button
+              type="button"
+              aria-expanded={showBulkImport}
+              data-testid="toggle-bulk-group-import"
+              onClick={() => {
+                setShowBulkImport((prev) => !prev);
+              }}
+              className="px-2.5 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer"
+              style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg-2)' }}
+            >
+              Bulk Import
             </button>
           </div>
           {newAliasGroupId.trim().length > 0 && classifyGroupId(newAliasGroupId) === 'invalid' && (
@@ -1767,6 +2517,129 @@ export function FiltersTab({
             >
               Group ID / name cannot contain quotes or control characters.
             </p>
+          )}
+          {addAliasFeedback !== null && (
+            <p
+              data-testid="add-alias-feedback"
+              role="status"
+              className="text-xs font-mono-ops"
+              style={{
+                color:
+                  addAliasFeedback.tone === 'ok'
+                    ? 'var(--ext-ok)'
+                    : addAliasFeedback.tone === 'warn'
+                      ? 'var(--ext-warn)'
+                      : 'var(--ext-urgent)',
+              }}
+            >
+              {addAliasFeedback.message}
+            </p>
+          )}
+
+          {showBulkImport && (
+            <div
+              data-testid="bulk-group-panel"
+              className="mt-2 p-3 rounded-[4px] border space-y-2.5"
+              style={{
+                background: 'var(--ext-surface)',
+                borderColor: 'var(--ext-hairline-strong)',
+              }}
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <label htmlFor="bulk-group-textarea" className="text-xs font-medium">
+                  Multi-line Group Import (one per line; supports{' '}
+                  <code className="font-mono-ops">#</code> /{' '}
+                  <code className="font-mono-ops">//</code> comments &amp;{' '}
+                  <code className="font-mono-ops">=&gt;</code> aliases)
+                </label>
+                <span
+                  data-testid="bulk-parse-summary"
+                  className="text-xs font-mono-ops"
+                  style={{ color: 'var(--ext-muted)' }}
+                >
+                  {String(bulkParsed.entries.length)}{' '}
+                  {bulkParsed.entries.length === 1 ? 'group' : 'groups'} ready ·{' '}
+                  {String(bulkTotalComments)} {bulkTotalComments === 1 ? 'comment' : 'comments'}{' '}
+                  ignored · {String(bulkParsed.duplicatesSkipped)}{' '}
+                  {bulkParsed.duplicatesSkipped === 1 ? 'duplicate' : 'duplicates'} skipped
+                </span>
+              </div>
+
+              <textarea
+                id="bulk-group-textarea"
+                aria-label="Bulk group import list"
+                data-testid="bulk-group-textarea"
+                rows={5}
+                value={bulkGroupText}
+                onChange={(e) => {
+                  setBulkGroupText(e.target.value);
+                  setBulkImportFeedback(null);
+                }}
+                placeholder={`# Production on-call queues\npayments-sre # inline comment\nnetwork-security => NetSec Team // custom alias\na4f98e10-771b-11ef-9c21-0242ac12c210`}
+                className="w-full px-2.5 py-2 rounded-[4px] text-xs font-mono-ops border outline-none"
+                style={{
+                  background: 'var(--ext-input)',
+                  borderColor: 'var(--ext-hairline-strong)',
+                  color: 'var(--ext-fg)',
+                }}
+              />
+
+              {bulkParsed.invalidLines.length > 0 && (
+                <ul
+                  data-testid="bulk-parse-errors"
+                  className="space-y-0.5 text-xs font-mono-ops"
+                  style={{ color: 'var(--ext-urgent)' }}
+                >
+                  {bulkParsed.invalidLines.map((err) => (
+                    <li key={`${String(err.lineNumber)}-${err.raw}`}>
+                      Line {String(err.lineNumber)}: {err.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="bulk-group-submit"
+                    disabled={bulkParsed.entries.length === 0 || isBulkResolving}
+                    onClick={() => {
+                      void handleBulkResolveAndAdd();
+                    }}
+                    className="px-2.5 py-1.5 rounded-[4px] text-xs font-medium cursor-pointer disabled:opacity-40"
+                    style={{ background: 'var(--ext-action-bg)', color: 'var(--ext-action-fg)' }}
+                  >
+                    {isBulkResolving ? 'Resolving Groups…' : 'Resolve & Add All'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkGroupText.length === 0 || isBulkResolving}
+                    onClick={() => {
+                      setBulkGroupText('');
+                      setBulkImportFeedback(null);
+                    }}
+                    className="px-2.5 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer disabled:opacity-40"
+                    style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg-2)' }}
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                {bulkImportFeedback !== null && (
+                  <span
+                    data-testid="bulk-import-feedback"
+                    role="status"
+                    className="text-xs font-mono-ops"
+                    style={{
+                      color: bulkImportFeedback.tone === 'ok' ? 'var(--ext-ok)' : 'var(--ext-warn)',
+                    }}
+                  >
+                    {bulkImportFeedback.message}
+                  </span>
+                )}
+              </div>
+            </div>
           )}
         </div>
       </div>
