@@ -16,6 +16,17 @@ updates:
       - dependency-name: 'typescript'
         versions: ['>= 7.0.0']
     groups:
+      vite-vitest:
+        patterns:
+          - 'vite'
+          - '@vitejs/*'
+          - 'vitest'
+          - '@vitest/*'
+          - '@testing-library/jest-dom'
+        update-types:
+          - 'major'
+          - 'minor'
+          - 'patch'
       dev-dependencies:
         dependency-type: 'development'
         update-types:

@@ -688,21 +688,23 @@ describe('api-client', () => {
     ).toBeNull();
 
     postMode = '403';
-    await expect(
-      client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
-    ).rejects.toMatchObject({
-      category: 'auth',
-      httpStatus: 403,
-      message: expect.stringContaining('cem.incidents.edit_incidents') as unknown as string,
-    });
+    const err403Promise = client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' });
+    await Promise.all([
+      expect(err403Promise).rejects.toMatchObject({
+        category: 'auth',
+        httpStatus: 403,
+      }),
+      expect(err403Promise).rejects.toThrow('cem.incidents.edit_incidents'),
+    ]);
 
     postMode = '409';
-    await expect(
-      client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' }),
-    ).rejects.toMatchObject({
-      httpStatus: 409,
-      message: expect.stringContaining('Bad state transition') as unknown as string,
-    });
+    const err409Promise = client.updateIncident(cfg, secrets, VALID_UUID, { state: 'inProgress' });
+    await Promise.all([
+      expect(err409Promise).rejects.toMatchObject({
+        httpStatus: 409,
+      }),
+      expect(err409Promise).rejects.toThrow('Bad state transition'),
+    ]);
 
     postMode = '400';
     await expect(

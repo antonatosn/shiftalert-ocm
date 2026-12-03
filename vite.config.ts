@@ -44,7 +44,7 @@ export default defineConfig({
     modulePreload: {
       polyfill: false,
     },
-    rollupOptions: {
+    rolldownOptions: {
       input: {
         'service-worker': resolve(rootDir, 'src/background/service-worker.ts'),
         popup: resolve(rootDir, 'src/ui/popup/popup.html'),
