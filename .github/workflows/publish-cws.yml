@@ -170,11 +170,82 @@ jobs:
       - name: Authenticate via Google Service Account JSON
         if: steps.auth-check.outputs.auth_mode == 'sa_json'
         id: auth-sa
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
-          token_format: 'access_token'
-          access_token_scopes: 'https://www.googleapis.com/auth/chromewebstore'
+        env:
+          CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+        run: |
+          node --input-type=module <<'EOF'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+
+          let sa;
+          try {
+            sa = JSON.parse(process.env.CWS_SERVICE_ACCOUNT_JSON || '');
+          } catch {
+            throw new Error('Invalid CWS_SERVICE_ACCOUNT_JSON secret: expected valid JSON.');
+          }
+
+          if (
+            !sa ||
+            typeof sa.client_email !== 'string' ||
+            !sa.client_email.trim() ||
+            typeof sa.private_key !== 'string' ||
+            !sa.private_key.includes('BEGIN')
+          ) {
+            throw new Error('CWS_SERVICE_ACCOUNT_JSON is missing client_email or private_key.');
+          }
+
+          const tokenUri =
+            typeof sa.token_uri === 'string' && sa.token_uri.trim()
+              ? sa.token_uri.trim()
+              : 'https://oauth2.googleapis.com/token';
+          if (new URL(tokenUri).protocol !== 'https:') {
+            throw new Error(`Invalid service account token_uri protocol: ${tokenUri}`);
+          }
+
+          const b64url = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+          const nowSec = Math.floor(Date.now() / 1000);
+          const header = { alg: 'RS256', typ: 'JWT' };
+          const claims = {
+            iss: sa.client_email.trim(),
+            scope: 'https://www.googleapis.com/auth/chromewebstore',
+            aud: tokenUri,
+            iat: nowSec,
+            exp: nowSec + 3600,
+          };
+
+          const signingInput = `${b64url(header)}.${b64url(claims)}`;
+          const signature = crypto
+            .sign('RSA-SHA256', Buffer.from(signingInput, 'utf8'), sa.private_key)
+            .toString('base64url');
+          const jwt = `${signingInput}.${signature}`;
+
+          const params = new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+            assertion: jwt,
+          });
+
+          const response = await fetch(tokenUri, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params.toString(),
+          });
+          const bodyText = await response.text();
+          if (!response.ok) {
+            throw new Error(`Service account token exchange failed (${response.status}): ${bodyText}`);
+          }
+
+          const data = JSON.parse(bodyText);
+          const token = typeof data.access_token === 'string' ? data.access_token.trim() : '';
+          if (!token || /[\r\n]/.test(token)) {
+            throw new Error(
+              'Service account token response did not contain a valid single-line access_token.',
+            );
+          }
+
+          console.log(`::add-mask::${token}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `access_token=${token}\n`);
+          console.log('Obtained service account access token via RS256 JWT for Chrome Web Store API v2.');
+          EOF
 
       - name: Authenticate via OAuth2 Refresh Token
         if: steps.auth-check.outputs.auth_mode == 'oauth'
