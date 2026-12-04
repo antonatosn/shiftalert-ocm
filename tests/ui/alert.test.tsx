@@ -99,7 +99,7 @@ function createAlertState(overrides?: {
         : {}),
       teamAliases: overrides?.teamAliases ?? { 'team-pay': 'Payments SRE' },
     },
-    hasSecrets: { apiKeyPassword: true, proxyPassword: false },
+    hasSecrets: { apiKeyPassword: true },
     incidentsById: overrides?.incidentsById ?? defaultIncidents,
     watchdog: {
       ...createDefaultWatchdogState(),
@@ -219,9 +219,15 @@ describe('AlertApp', () => {
       expect(screen.getByText('pgbouncer_pool_waiting_clients > 250')).toBeInTheDocument();
     });
     expect(screen.getByText(/FLAPPING/)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Failover Runbook/i })).toHaveAttribute(
+    const failoverLink = screen.getByRole('link', { name: /Failover Runbook/i });
+    expect(failoverLink).toHaveAttribute(
       'href',
       'https://runbooks.corp.internal/checkout-db/failover',
+    );
+    // L8: cross-origin runbook link displays destination hostname & warning tooltip
+    expect(failoverLink).toHaveTextContent('runbooks.corp.internal');
+    expect(failoverLink.getAttribute('title')).toContain(
+      'External destination (runbooks.corp.internal)',
     );
     expect(screen.getByRole('link', { name: /Kill Idle Tx/i })).toHaveAttribute(
       'href',

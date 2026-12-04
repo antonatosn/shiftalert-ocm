@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isSafeRegexPattern } from './rule-engine.js';
 
 /**
  * Pattern enforced by IBM On-Call Manager Swagger 2.0 for `/incidentquery/v1/{id}`.
@@ -111,27 +112,83 @@ export const OptionalCoercedBooleanSchema = z
   }, z.boolean().optional())
   .optional();
 
-const DANGEROUS_RECORD_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+export const MAX_URL_LENGTH = 2048;
+export const MAX_RULE_GROUP_DEPTH = 12;
+export const MAX_RULE_GROUP_NODES = 200;
+
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/;
+
+export const FORBIDDEN_RECORD_KEYS: ReadonlySet<string> = new Set<string>([
+  '__proto__',
+  'constructor',
+  'prototype',
+  ...Object.getOwnPropertyNames(Object.prototype),
+]);
 
 /**
- * Returns `true` for loopback hostnames where local HTTP test harnesses may run.
+ * Returns `true` when `key` is non-empty and not an `Object.prototype` / prototype-polluting key.
+ */
+export function isSafeRecordKey(key: string): boolean {
+  const trimmed = key.trim();
+  return (
+    trimmed.length > 0 && !FORBIDDEN_RECORD_KEYS.has(key) && !FORBIDDEN_RECORD_KEYS.has(trimmed)
+  );
+}
+
+/**
+ * Safely reads an own property from a dictionary, returning `undefined` for missing or
+ * prototype-inherited keys (`__proto__`, `constructor`, `prototype`, `toString`, `valueOf`, etc.).
+ */
+export function getOwnRecordValue<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined {
+  if (record === undefined || !isSafeRecordKey(key) || !Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  return record[key];
+}
+
+export const SafeIncidentIdSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(isSafeRecordKey, { error: 'Invalid incident ID.' });
+
+/**
+ * Returns `true` for loopback hostnames where local HTTP test harnesses may run
+ * (aligned 1:1 with `manifest.json` `optional_host_permissions`).
  */
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
-  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '[::1]';
+  return normalized === 'localhost' || normalized === '127.0.0.1';
 }
 
 /**
  * Returns `true` when `raw` parses as an `https:` URL on any host, or an `http:` URL
- * strictly targeting a loopback host (`localhost`, `127.0.0.1`, `[::1]`).
+ * strictly targeting a loopback host (`localhost`, `127.0.0.1`), with no embedded credentials,
+ * query string, fragment, or ASCII control characters.
  */
 export function isAllowedApiUrl(raw: string): boolean {
   const trimmed = raw.trim();
-  if (trimmed.length === 0) {
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_URL_LENGTH ||
+    ASCII_CONTROL_CHAR_REGEX.test(trimmed)
+  ) {
     return false;
   }
   try {
     const parsed = new URL(trimmed);
+    if (
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return false;
+    }
     if (parsed.protocol === 'https:') {
       return true;
     }
@@ -144,31 +201,60 @@ export function isAllowedApiUrl(raw: string): boolean {
   }
 }
 
-export const SecureApiUrlSchema = z.string().trim().refine(isAllowedApiUrl, {
+/**
+ * Returns `true` when `raw` is empty or expands to a valid `https:` (or loopback `http:`)
+ * incident web UI URL without embedded credentials or ASCII control characters.
+ */
+export function isAllowedIncidentWebUrlTemplate(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (trimmed.length > MAX_URL_LENGTH || ASCII_CONTROL_CHAR_REGEX.test(trimmed)) {
+    return false;
+  }
+  try {
+    const candidate = trimmed
+      .replaceAll('{id}', 'placeholder-id')
+      .replaceAll('{displayId}', 'INC-1');
+    const parsed = new URL(candidate);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return false;
+    }
+    if (parsed.protocol === 'https:') {
+      return true;
+    }
+    if (parsed.protocol === 'http:') {
+      return isLoopbackHostname(parsed.hostname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export const SecureApiUrlSchema = z.string().trim().max(MAX_URL_LENGTH).refine(isAllowedApiUrl, {
   error: 'Must use https:// (or http://localhost / http://127.0.0.1 for local testing).',
 });
 
 export const OptionalSecureApiUrlSchema = z
   .string()
   .trim()
+  .max(MAX_URL_LENGTH)
   .refine((val) => val.length === 0 || isAllowedApiUrl(val), {
     error: 'Must use https:// (or http://localhost / http://127.0.0.1 for local testing).',
   })
   .default('');
 
-export const HttpsPacUrlSchema = z
+export const OptionalIncidentWebUrlTemplateSchema = z
   .string()
   .trim()
-  .refine(
-    (val) => {
-      try {
-        return new URL(val).protocol === 'https:';
-      } catch {
-        return false;
-      }
-    },
-    { error: 'PAC URL must use https://.' },
-  );
+  .max(MAX_URL_LENGTH)
+  .refine(isAllowedIncidentWebUrlTemplate, {
+    error:
+      'Incident Web UI URL template must use https:// (or http://localhost / http://127.0.0.1) with no embedded credentials.',
+  })
+  .default('');
 
 /**
  * Normalizes an allowed API URL to its `origin`, returning `null` if blank, malformed, or disallowed.
@@ -298,18 +384,7 @@ export const TimelineEntrySchema = z.object({
 });
 
 export const IncidentSchema = z.object({
-  id: z
-    .string()
-    .min(1)
-    .refine(
-      (id) => {
-        const normalized = id.trim();
-        return (
-          normalized !== '__proto__' && normalized !== 'constructor' && normalized !== 'prototype'
-        );
-      },
-      { error: 'Invalid incident ID.' },
-    ),
+  id: SafeIncidentIdSchema,
   displayId: nullableStringWithDefault(''),
   summary: nullableStringWithDefault(''),
   description: OptionalNullableStringSchema,
@@ -356,18 +431,16 @@ const AttributeValueStringSchema = z.preprocess(
   z.string(),
 );
 
-const RawAttributeSpecSchema = z
-  .object({
-    name: z.string().min(1).optional(),
-    attribute: z.string().min(1).optional(),
-    displayName: z.string().optional(),
-    type: z.string().default('string'),
-    operators: z.array(z.string()).optional(),
-    values: z.array(AttributeValueStringSchema).optional(),
-    enumValues: z.array(AttributeValueStringSchema).optional(),
-    description: z.string().optional(),
-  })
-  .loose();
+const RawAttributeSpecSchema = z.object({
+  name: z.string().min(1).optional(),
+  attribute: z.string().min(1).optional(),
+  displayName: z.string().optional(),
+  type: z.string().default('string'),
+  operators: z.array(z.string()).optional(),
+  values: z.array(AttributeValueStringSchema).optional(),
+  enumValues: z.array(AttributeValueStringSchema).optional(),
+  description: z.string().optional(),
+});
 
 export const AttributeSpecSchema = RawAttributeSpecSchema.refine(
   (spec) => (spec.name ?? spec.attribute) !== undefined,
@@ -390,23 +463,19 @@ export const AttributeListResponseSchema = z
   ])
   .transform((val) => (Array.isArray(val) ? val : val.attributes));
 
-export const ErrorDetailSchema = z
-  .object({
-    code: z.string().optional(),
-    field: z.string().optional(),
-    message: z.string().optional(),
-  })
-  .loose();
+export const ErrorDetailSchema = z.object({
+  code: z.string().optional(),
+  field: z.string().optional(),
+  message: z.string().optional(),
+});
 
-export const ErrorResponseSchema = z
-  .object({
-    message: z.string().optional(),
-    error: z.string().optional(),
-    statusCode: z.number().optional(),
-    errors: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
-    warnings: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
-  })
-  .loose();
+export const ErrorResponseSchema = z.object({
+  message: z.string().optional(),
+  error: z.string().optional(),
+  statusCode: z.number().optional(),
+  errors: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
+  warnings: z.array(z.union([z.string(), ErrorDetailSchema])).optional(),
+});
 
 export const IncidentV2ResponseSchema = z
   .object({
@@ -443,64 +512,6 @@ export const TimelineResponseSchema = z
 
 export const ThemePreferenceSchema = z.enum(['system', 'dark', 'light']);
 
-export const ProxySchemeSchema = z.enum(['HTTP', 'HTTPS', 'SOCKS4', 'SOCKS5']);
-
-export const ProxyModeSchema = z.enum(['system', 'scoped', 'pac_url', 'reverse']);
-
-export const ProxyConfigSchema = z.discriminatedUnion('mode', [
-  z.object({
-    mode: z.literal('system'),
-  }),
-  z.object({
-    mode: z.literal('scoped'),
-    scheme: ProxySchemeSchema,
-    host: z.string().min(1),
-    port: z.number().int().min(1).max(65535),
-    username: z.string().optional(),
-    bypassList: z.array(z.string()).optional(),
-  }),
-  z.object({
-    mode: z.literal('pac_url'),
-    pacUrl: HttpsPacUrlSchema,
-  }),
-  z.object({
-    mode: z.literal('reverse'),
-    customBaseUrl: SecureApiUrlSchema.optional(),
-    customHeaderNames: z.array(z.string()).optional(),
-  }),
-]);
-
-/**
- * Normalizes a scoped proxy target to lowercase `host:port`, or returns `null` for non-scoped modes.
- */
-export function normalizeProxyTarget(
-  proxyConfig:
-    | { readonly mode: 'system' }
-    | {
-        readonly mode: 'scoped';
-        readonly scheme?: z.infer<typeof ProxySchemeSchema> | undefined;
-        readonly host: string;
-        readonly port: number;
-        readonly username?: string | undefined;
-        readonly bypassList?: readonly string[] | undefined;
-      }
-    | { readonly mode: 'pac_url'; readonly pacUrl?: string | undefined }
-    | {
-        readonly mode: 'reverse';
-        readonly customBaseUrl?: string | undefined;
-        readonly customHeaderNames?: readonly string[] | undefined;
-      },
-): string | null {
-  if (proxyConfig.mode !== 'scoped') {
-    return null;
-  }
-  const host = proxyConfig.host.trim().toLowerCase();
-  if (host.length === 0) {
-    return null;
-  }
-  return `${host}:${String(proxyConfig.port)}`;
-}
-
 export const EventCombinerSchema = z.enum(['and', 'or']);
 
 export const RuleFieldSchema = z.enum([
@@ -532,10 +543,10 @@ export const RuleOperatorSchema = z.enum([
 export const RuleCombinatorSchema = z.enum(['ALL', 'ANY', 'AND', 'OR']);
 
 export const RuleValueSchema = z.union([
-  z.string(),
+  z.string().max(1000),
   z.number(),
   z.boolean(),
-  z.array(z.union([z.string(), z.number(), z.boolean()])),
+  z.array(z.union([z.string().max(1000), z.number(), z.boolean()])).max(200),
 ]);
 
 export type RuleField = z.infer<typeof RuleFieldSchema>;
@@ -563,26 +574,94 @@ export interface RuleGroup {
   readonly groups?: readonly RuleGroup[] | undefined;
 }
 
-export const RuleConditionSchema: z.ZodType<RuleCondition> = z.object({
-  kind: z.literal('condition').optional(),
-  id: z.string().optional(),
-  field: RuleFieldSchema,
-  operator: RuleOperatorSchema,
-  value: RuleValueSchema,
-  negate: z.boolean().optional(),
-  caseSensitive: z.boolean().optional(),
-});
+export const RuleConditionSchema: z.ZodType<RuleCondition> = z
+  .object({
+    kind: z.literal('condition').optional(),
+    id: z.string().max(128).optional(),
+    field: RuleFieldSchema,
+    operator: RuleOperatorSchema,
+    value: RuleValueSchema,
+    negate: z.boolean().optional(),
+    caseSensitive: z.boolean().optional(),
+  })
+  .refine(
+    (cond) =>
+      cond.operator !== 'regex' ||
+      (typeof cond.value === 'string' && isSafeRegexPattern(cond.value)),
+    {
+      error:
+        'Regex condition value must be a valid linear-time RE2 pattern (1-200 chars, no backreferences/lookarounds or excessive repeats).',
+    },
+  );
 
-export const RuleGroupSchema: z.ZodType<RuleGroup> = z.lazy(() =>
+function isWithinRuleGroupLimits(
+  group: RuleGroup,
+  maxDepth = MAX_RULE_GROUP_DEPTH,
+  maxNodes = MAX_RULE_GROUP_NODES,
+): boolean {
+  let visitedNodes = 0;
+  const stack: { readonly node: RuleGroup; readonly depth: number }[] = [{ node: group, depth: 1 }];
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) {
+      break;
+    }
+    if (current.depth > maxDepth) {
+      return false;
+    }
+    visitedNodes += 1;
+    if (visitedNodes > maxNodes) {
+      return false;
+    }
+    if (current.node.items !== undefined) {
+      for (const item of current.node.items) {
+        if ('combinator' in item) {
+          stack.push({ node: item, depth: current.depth + 1 });
+        } else {
+          visitedNodes += 1;
+          if (visitedNodes > maxNodes) {
+            return false;
+          }
+        }
+      }
+    }
+    if (current.node.conditions !== undefined) {
+      visitedNodes += current.node.conditions.length;
+      if (visitedNodes > maxNodes) {
+        return false;
+      }
+    }
+    if (current.node.groups !== undefined) {
+      for (const child of current.node.groups) {
+        stack.push({ node: child, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return true;
+}
+
+const BaseRuleGroupSchema: z.ZodType<RuleGroup> = z.lazy(() =>
   z.object({
     kind: z.literal('group').optional(),
-    id: z.string().optional(),
+    id: z.string().max(128).optional(),
     combinator: RuleCombinatorSchema,
     negate: z.boolean().optional(),
-    items: z.array(z.union([RuleConditionSchema, RuleGroupSchema])).optional(),
-    conditions: z.array(RuleConditionSchema).optional(),
-    groups: z.array(RuleGroupSchema).optional(),
+    items: z
+      .array(z.union([RuleConditionSchema, BaseRuleGroupSchema]))
+      .max(MAX_RULE_GROUP_NODES)
+      .optional(),
+    conditions: z.array(RuleConditionSchema).max(MAX_RULE_GROUP_NODES).optional(),
+    groups: z.array(BaseRuleGroupSchema).max(MAX_RULE_GROUP_NODES).optional(),
   }),
+);
+
+export const RuleGroupSchema: z.ZodType<RuleGroup> = BaseRuleGroupSchema.refine(
+  (group) => isWithinRuleGroupLimits(group),
+  {
+    error: `Alert rule group exceeds nesting depth (${String(MAX_RULE_GROUP_DEPTH)}) or node count (${String(MAX_RULE_GROUP_NODES)}) limits.`,
+  },
 );
 
 export const AlertProfileSchema = z.enum([
@@ -890,21 +969,29 @@ export function buildIncidentUpdatePayload(
 
 export const ExtensionConfigSchema = z.object({
   apiBaseUrl: OptionalSecureApiUrlSchema,
-  apiKeyName: z.string().default(''),
-  currentUserId: z.string().default(''),
-  incidentWebUrlTemplate: z.string().default(''),
+  apiKeyName: z.string().max(512).default(''),
+  currentUserId: z.string().max(512).default(''),
+  incidentWebUrlTemplate: OptionalIncidentWebUrlTemplateSchema,
   pollIntervalSeconds: z.number().int().min(5).max(300).default(30),
   lookbackHours: z.number().int().min(1).max(720).default(168),
-  shiftLabel: z.string().default('Primary until shift handoff'),
+  shiftLabel: z.string().max(256).default('Primary until shift handoff'),
   onDuty: z.boolean().default(true),
   lowUrgencyMuted: z.boolean().default(false),
   theme: ThemePreferenceSchema.default('system'),
-  proxyConfig: ProxyConfigSchema.default({ mode: 'system' }),
-  serverIncidentFilter: z.string().default("state != 'closed' and state != 'resolved'"),
+  serverIncidentFilter: z.string().max(4000).default("state != 'closed' and state != 'resolved'"),
   eventCombiner: EventCombinerSchema.default('and'),
-  eventFilters: z.array(z.string()).max(5).default([]),
-  alertRules: z.array(AlertRuleSchema).default([]),
-  teamAliases: z.record(z.string(), z.string()).default({}),
+  eventFilters: z.array(z.string().max(2000)).max(5).default([]),
+  alertRules: z.array(AlertRuleSchema).max(100).default([]),
+  teamAliases: z
+    .record(z.string().max(256), z.string().max(256))
+    .refine(
+      (aliases) => {
+        const keys = Object.keys(aliases);
+        return keys.length <= 500 && keys.every(isSafeRecordKey);
+      },
+      { error: 'teamAliases exceeds 500 entries or contains reserved/invalid keys.' },
+    )
+    .default({}),
   priorityAlertMatrix: PriorityAlertMatrixSchema.default({
     '1': {
       notification: true,
@@ -949,19 +1036,13 @@ export const ExtensionConfigSchema = z.object({
 });
 
 export const ExtensionSecretsSchema = z.object({
-  apiKeyPassword: z.string().default(''),
-  proxyPassword: z.string().default(''),
-  reverseProxyHeaders: z.record(z.string(), z.string()).default({}),
-  apiOrigin: z.string().default(''),
-  proxyTarget: z.string().default(''),
+  apiKeyPassword: z.string().max(4096).default(''),
+  apiOrigin: z.string().max(MAX_URL_LENGTH).default(''),
 });
 
 export const ExtensionSecretsPatchSchema = z.object({
-  apiKeyPassword: z.string().optional(),
-  proxyPassword: z.string().optional(),
-  reverseProxyHeaders: z.record(z.string(), z.string()).optional(),
-  apiOrigin: z.string().optional(),
-  proxyTarget: z.string().optional(),
+  apiKeyPassword: z.string().max(4096).optional(),
+  apiOrigin: z.string().max(MAX_URL_LENGTH).optional(),
 });
 
 export const TriageBucketSchema = z.enum(['triggered', 'acknowledged', 'resolved']);
@@ -999,8 +1080,6 @@ export const HttpCacheEntrySchema = z.object({
 
 export const ErrorCategorySchema = z.enum([
   'auth',
-  'proxy_auth',
-  'proxy_unreachable',
   'tls',
   'filter_syntax',
   'rate_limit',
@@ -1010,18 +1089,10 @@ export const ErrorCategorySchema = z.enum([
   'unknown',
 ]);
 
-export const ProxyControlLevelSchema = z.enum([
-  'not_controllable',
-  'controlled_by_other_extensions',
-  'controllable_by_this_extension',
-  'controlled_by_this_extension',
-]);
-
 export const PollLogEntrySchema = z.object({
   id: z.string().min(1),
   timestamp: z.string(),
   endpoint: z.string(),
-  proxyMode: ProxyModeSchema,
   httpStatus: z.number().int().nullable(),
   latencyMs: z.number().nonnegative(),
   incidentCount: z.number().int().nonnegative(),
@@ -1069,11 +1140,9 @@ export const DiagnosticsResultSchema = z.object({
   latencyMs: z.number().nonnegative(),
   httpStatus: z.number().int().nullable(),
   endpoint: z.string(),
-  proxyMode: ProxyModeSchema,
   errorCategory: ErrorCategorySchema.optional(),
   message: z.string(),
   attributeCount: z.number().int().nonnegative().optional(),
-  proxyControlStatus: ProxyControlLevelSchema.optional(),
   errors: z.array(z.unknown()).optional(),
 });
 
@@ -1101,13 +1170,18 @@ const OptionalNormalizedUsersSchema = z
   }, z.array(z.string()).optional())
   .optional();
 
-export const OcmGroupSchema = z.object({
-  id: OptionalNullableStringSchema,
-  name: z.string().min(1),
-  label: OptionalNullableStringSchema,
-  notifyUnassignedShifts: OptionalCoercedBooleanSchema,
-  users: OptionalNormalizedUsersSchema,
-});
+export const OcmGroupSchema = z
+  .object({
+    id: OptionalNullableStringSchema,
+    name: z.string().min(1).refine(isSafeRecordKey, { error: 'Invalid group name.' }),
+    label: OptionalNullableStringSchema,
+    notifyUnassignedShifts: OptionalCoercedBooleanSchema,
+    users: OptionalNormalizedUsersSchema,
+  })
+  .refine(
+    (group) => group.id === undefined || group.id.trim().length === 0 || isSafeRecordKey(group.id),
+    { error: 'Invalid group ID.' },
+  );
 
 export const GroupsListResponseSchema = z
   .union([z.array(OcmGroupSchema), z.object({ groups: z.array(OcmGroupSchema) }).loose()])
@@ -1132,7 +1206,7 @@ export function createDefaultCachedGroups(): z.infer<typeof CachedGroupsSchema> 
 /**
  * Derives an effective team alias map from synced IBM OCM groups (`id` and `name` mapped
  * to `label?.trim() || name`), allowing explicit `manualAliases` to override synced defaults
- * while rejecting prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
+ * while rejecting prototype-polluting and `Object.prototype` keys.
  */
 export function buildEffectiveTeamAliases(
   cachedGroups: readonly {
@@ -1147,19 +1221,15 @@ export function buildEffectiveTeamAliases(
     const trimmedLabel = group.label?.trim();
     const display =
       trimmedLabel !== undefined && trimmedLabel.length > 0 ? trimmedLabel : group.name;
-    if (!DANGEROUS_RECORD_KEYS.has(group.name)) {
+    if (isSafeRecordKey(group.name)) {
       effective[group.name] = display;
     }
-    if (
-      group.id !== undefined &&
-      group.id.trim().length > 0 &&
-      !DANGEROUS_RECORD_KEYS.has(group.id)
-    ) {
+    if (group.id !== undefined && group.id.trim().length > 0 && isSafeRecordKey(group.id)) {
       effective[group.id] = display;
     }
   }
   for (const key of Object.keys(manualAliases)) {
-    if (DANGEROUS_RECORD_KEYS.has(key) || !Object.hasOwn(manualAliases, key)) {
+    if (!isSafeRecordKey(key) || !Object.hasOwn(manualAliases, key)) {
       continue;
     }
     const alias = manualAliases[key];
@@ -1217,7 +1287,6 @@ export const ExtensionRuntimeStateSchema = z.object({
   config: ExtensionConfigSchema,
   hasSecrets: z.object({
     apiKeyPassword: z.boolean(),
-    proxyPassword: z.boolean(),
   }),
   incidentsById: z.record(z.string(), LocalIncidentRecordSchema),
   watchdog: WatchdogStateSchema,
@@ -1418,14 +1487,14 @@ export function resolveCurrentUserId(
 export const ExtensionRequestSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('GET_STATE') }),
   z.object({ type: z.literal('POLL_NOW') }),
-  z.object({ type: z.literal('ACK_INCIDENT'), incidentId: z.string().min(1) }),
-  z.object({ type: z.literal('RESOLVE_INCIDENT'), incidentId: z.string().min(1) }),
+  z.object({ type: z.literal('ACK_INCIDENT'), incidentId: SafeIncidentIdSchema }),
+  z.object({ type: z.literal('RESOLVE_INCIDENT'), incidentId: SafeIncidentIdSchema }),
   z.object({
     type: z.literal('SNOOZE_INCIDENT'),
-    incidentId: z.string().min(1),
+    incidentId: SafeIncidentIdSchema,
     minutes: z.number().int().min(1).max(1440),
   }),
-  z.object({ type: z.literal('SILENCE_ALARM'), incidentId: z.string().min(1).optional() }),
+  z.object({ type: z.literal('SILENCE_ALARM'), incidentId: SafeIncidentIdSchema.optional() }),
   z.object({ type: z.literal('UPDATE_CONFIG'), config: ExtensionConfigSchema }),
   z.object({ type: z.literal('UPDATE_SECRETS'), secrets: ExtensionSecretsPatchSchema }),
   z.object({
@@ -1434,19 +1503,14 @@ export const ExtensionRequestSchema = z.discriminatedUnion('type', [
     secretsOverride: ExtensionSecretsPatchSchema.optional(),
   }),
   z.object({
-    type: z.literal('TEST_PROXY'),
-    proxyConfigOverride: ProxyConfigSchema.optional(),
-    proxyPasswordOverride: z.string().optional(),
-  }),
-  z.object({
     type: z.literal('FETCH_INCIDENT_DETAILS'),
-    incidentId: z.string().min(1),
+    incidentId: SafeIncidentIdSchema,
     forceRefresh: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('ADD_INCIDENT_NOTE'),
-    incidentId: z.string().min(1),
-    text: z.string().min(1),
+    incidentId: SafeIncidentIdSchema,
+    text: z.string().min(1).max(10_000),
   }),
   z.object({ type: z.literal('TOGGLE_LOW_URGENCY_MUTE'), muted: z.boolean().optional() }),
   z.object({ type: z.literal('TOGGLE_SHIFT_STATUS'), onDuty: z.boolean().optional() }),
@@ -1470,18 +1534,23 @@ export const ExtensionRequestSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('VALIDATE_FILTER'),
-    incidentFilter: z.string(),
+    incidentFilter: z.string().max(4000),
     eventCombiner: EventCombinerSchema.optional(),
-    eventFilters: z.array(z.string()).max(5).optional(),
+    eventFilters: z.array(z.string().max(2000)).max(5).optional(),
     lookbackHours: z.number().int().min(1).max(720).optional(),
   }),
   z.object({ type: z.literal('SYNC_GROUPS') }),
   z.object({
     type: z.literal('RESOLVE_GROUP'),
-    query: z.string().min(1),
+    query: z.string().min(1).max(512),
     byId: z.boolean().optional(),
   }),
   z.object({ type: z.literal('SYNC_USERS') }),
+  z.object({
+    type: z.literal('EXPORT_DIAGNOSTICS'),
+    configOverride: ExtensionConfigSchema.optional(),
+    draftApiKeyPassword: z.string().max(4096).optional(),
+  }),
 ]);
 
 export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
@@ -1497,7 +1566,6 @@ export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
       'UPDATE_CONFIG',
       'UPDATE_SECRETS',
       'TEST_CONNECTION',
-      'TEST_PROXY',
       'FETCH_INCIDENT_DETAILS',
       'ADD_INCIDENT_NOTE',
       'TOGGLE_LOW_URGENCY_MUTE',
@@ -1515,14 +1583,16 @@ export const ExtensionResponseSchema = z.discriminatedUnion('ok', [
       'SYNC_GROUPS',
       'RESOLVE_GROUP',
       'SYNC_USERS',
+      'EXPORT_DIAGNOSTICS',
     ]),
     state: ExtensionRuntimeStateSchema.optional(),
     incidentId: z.string().optional(),
     notificationId: z.string().optional(),
     snoozedUntil: z.string().optional(),
     config: ExtensionConfigSchema.optional(),
-    proxyConflict: ProxyControlLevelSchema.optional(),
+    hasSecrets: z.object({ apiKeyPassword: z.boolean() }).optional(),
     diagnostics: DiagnosticsResultSchema.optional(),
+    diagnosticsJson: z.string().optional(),
     notificationHealth: NotificationHealthSchema.optional(),
     incident: IncidentSchema.optional(),
     events: z.array(EventSchema).optional(),
@@ -1625,17 +1695,30 @@ export function createDefaultNotificationHealth(): z.infer<typeof NotificationHe
   return NotificationHealthSchema.parse({});
 }
 
-function sanitizeHttpUrl(raw: string): string | null {
+function sanitizeHttpUrl(raw: string, requireSecureRemote = false): string | null {
   const trimmed = raw.trim();
-  if (trimmed.length === 0) {
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_URL_LENGTH ||
+    ASCII_CONTROL_CHAR_REGEX.test(trimmed)
+  ) {
     return null;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
       return null;
     }
-    return parsed.toString();
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    if (parsed.protocol === 'http:') {
+      if (requireSecureRemote && !isLoopbackHostname(parsed.hostname)) {
+        return null;
+      }
+      return parsed.toString();
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1655,23 +1738,15 @@ function expandIncidentUrlTemplate(
 }
 
 /**
- * Derives an incident web UI URL template from an IBM OCM API base URL by stripping
+ * Derives an incident web UI URL template from an allowed IBM OCM API base URL by stripping
  * trailing slashes and any trailing `/api` path segment (case-insensitive).
  */
 export function deriveIncidentWebUrlTemplate(apiBaseUrl: string): string {
   const trimmed = apiBaseUrl.trim();
-  if (trimmed.length === 0) {
+  if (!isAllowedApiUrl(trimmed)) {
     return '';
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return '';
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return '';
-  }
+  const parsed = new URL(trimmed);
   let basePath = parsed.pathname.replace(/\/+$/, '');
   if (/\/api$/i.test(basePath)) {
     basePath = basePath.slice(0, -4);
@@ -1680,8 +1755,9 @@ export function deriveIncidentWebUrlTemplate(apiBaseUrl: string): string {
 }
 
 /**
- * Resolves a validated `http:` or `https:` incident web URL using precedence:
- * explicit `incidentWebUrlTemplate` -> `incident.incidentURL` -> derived from `apiBaseUrl` -> `null`.
+ * Resolves a validated incident web URL using precedence:
+ * explicit `incidentWebUrlTemplate` (https:// or loopback http:// only) ->
+ * `incident.incidentURL` -> derived from `apiBaseUrl` -> `null`.
  */
 export function resolveIncidentWebUrl(
   incident: {
@@ -1694,14 +1770,14 @@ export function resolveIncidentWebUrl(
 ): string | null {
   const trimmedTemplate = incidentWebUrlTemplate.trim();
   if (trimmedTemplate.length > 0) {
-    const expanded = sanitizeHttpUrl(expandIncidentUrlTemplate(trimmedTemplate, incident));
+    const expanded = sanitizeHttpUrl(expandIncidentUrlTemplate(trimmedTemplate, incident), true);
     if (expanded !== null) {
       return expanded;
     }
   }
 
   if (incident.incidentURL !== undefined) {
-    const sanitizedIncidentUrl = sanitizeHttpUrl(incident.incidentURL);
+    const sanitizedIncidentUrl = sanitizeHttpUrl(incident.incidentURL, false);
     if (sanitizedIncidentUrl !== null) {
       return sanitizedIncidentUrl;
     }
@@ -1710,7 +1786,10 @@ export function resolveIncidentWebUrl(
   if (apiBaseUrl !== undefined) {
     const derivedTemplate = deriveIncidentWebUrlTemplate(apiBaseUrl);
     if (derivedTemplate.length > 0) {
-      const expandedDerived = sanitizeHttpUrl(expandIncidentUrlTemplate(derivedTemplate, incident));
+      const expandedDerived = sanitizeHttpUrl(
+        expandIncidentUrlTemplate(derivedTemplate, incident),
+        true,
+      );
       if (expandedDerived !== null) {
         return expandedDerived;
       }

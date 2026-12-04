@@ -9,6 +9,7 @@ import type {
 } from '../../shared/types.js';
 import {
   buildIncidentWebUrl,
+  describeExternalLink,
   formatDurationSeconds,
   formatEscalationLabel,
   getOwnRecordValue,
@@ -510,18 +511,41 @@ export function AlertApp({
                       <span className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
                         RUNBOOKS:
                       </span>
-                      {runbooks.map((rb) => (
-                        <a
-                          key={rb.url}
-                          href={rb.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="underline hover:opacity-80"
-                          style={{ color: 'var(--ext-fg)' }}
-                        >
-                          {rb.label} ↗
-                        </a>
-                      ))}
+                      {runbooks.map((rb) => {
+                        const linkInfo = describeExternalLink(
+                          rb.url,
+                          runtimeState?.config.apiBaseUrl,
+                        );
+                        return (
+                          <a
+                            key={rb.url}
+                            href={rb.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={
+                              linkInfo.isCrossOrigin
+                                ? `External destination (${linkInfo.hostname}): ${rb.url}`
+                                : rb.url
+                            }
+                            className="inline-flex items-center gap-1 underline hover:opacity-80"
+                            style={{ color: 'var(--ext-fg)' }}
+                          >
+                            <span>{rb.label} ↗</span>
+                            {linkInfo.hostname.length > 0 && (
+                              <span
+                                className="font-mono-ops no-underline text-[11px]"
+                                style={{
+                                  color: linkInfo.isCrossOrigin
+                                    ? 'var(--ext-warn)'
+                                    : 'var(--ext-muted)',
+                                }}
+                              >
+                                ({linkInfo.hostname})
+                              </span>
+                            )}
+                          </a>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -542,20 +566,46 @@ export function AlertApp({
                     >
                       Acknowledge
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleOpenIncident(item.record);
-                      }}
-                      aria-label={`Open Incident ${item.displayLabel}`}
-                      className="px-3 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer bg-transparent"
-                      style={{
-                        borderColor: 'var(--ext-hairline-strong)',
-                        color: 'var(--ext-fg)',
-                      }}
-                    >
-                      Open Incident
-                    </button>
+                    {(() => {
+                      const incidentUrl =
+                        runtimeState !== null
+                          ? buildIncidentWebUrl(
+                              item.record.incident,
+                              runtimeState.config.incidentWebUrlTemplate,
+                              runtimeState.config.apiBaseUrl,
+                            )
+                          : undefined;
+                      const linkInfo =
+                        incidentUrl !== undefined
+                          ? describeExternalLink(incidentUrl, runtimeState?.config.apiBaseUrl)
+                          : null;
+                      return (
+                        <button
+                          type="button"
+                          title={
+                            incidentUrl !== undefined
+                              ? linkInfo?.isCrossOrigin === true
+                                ? `External link (${linkInfo.hostname}): ${incidentUrl}`
+                                : incidentUrl
+                              : undefined
+                          }
+                          onClick={() => {
+                            handleOpenIncident(item.record);
+                          }}
+                          aria-label={`Open Incident ${item.displayLabel}`}
+                          className="px-3 py-1.5 rounded-[4px] border text-xs font-medium cursor-pointer bg-transparent"
+                          style={{
+                            borderColor: 'var(--ext-hairline-strong)',
+                            color:
+                              linkInfo?.isCrossOrigin === true
+                                ? 'var(--ext-warn)'
+                                : 'var(--ext-fg)',
+                          }}
+                        >
+                          Open Incident
+                        </button>
+                      );
+                    })()}
                   </div>
                 </li>
               );

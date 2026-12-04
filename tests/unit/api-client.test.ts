@@ -43,6 +43,7 @@ function makeSecrets(overrides: Partial<ExtensionSecrets> = {}): ExtensionSecret
   return {
     ...createDefaultSecrets(),
     apiKeyPassword: 'key-secret-password',
+    apiOrigin: 'https://ocm.example.com',
     ...overrides,
   };
 }
@@ -77,38 +78,22 @@ describe('api-client', () => {
     expect(headers['Authorization']).toBe(encodeBasicAuthHeader('ops-user', 'p@ss:wörd'));
   });
 
-  it('preserves IBM Authorization over reverseProxyHeaders unless explicitly overridden', () => {
+  it('resolves normalized API base URL and builds Basic Auth headers', () => {
     const cfg = makeConfig({
-      apiBaseUrl: 'https://ocm.example.com/api',
+      apiBaseUrl: 'https://ocm.example.com/api///',
       apiKeyName: 'ops-user',
-      proxyConfig: {
-        mode: 'reverse',
-        customBaseUrl: 'https://relay.internal/api/',
-        customHeaderNames: ['X-Gateway-Token', 'Authorization'],
-      },
     });
     const secrets = makeSecrets({
       apiKeyPassword: 'ibm-secret-password',
-      reverseProxyHeaders: {
-        'X-Gateway-Token': 'gw-123',
-        Authorization: 'Bearer relay-token',
-        authorization: 'Bearer lowercase-relay',
-        '   ': 'ignored-blank',
-      },
     });
 
-    expect(resolveEffectiveApiBaseUrl(cfg)).toBe('https://relay.internal/api');
+    expect(resolveEffectiveApiBaseUrl(cfg)).toBe('https://ocm.example.com/api');
 
-    const defaultHeaders = buildRequestHeaders(cfg, secrets);
-    expect(defaultHeaders['X-Gateway-Token']).toBe('gw-123');
-    expect(defaultHeaders['Authorization']).toBe(
-      encodeBasicAuthHeader('ops-user', 'ibm-secret-password'),
-    );
-
-    const overriddenHeaders = buildRequestHeaders(cfg, secrets, {
-      allowAuthorizationOverride: true,
+    const headers = buildRequestHeaders(cfg, secrets);
+    expect(headers).toEqual({
+      Accept: 'application/json',
+      Authorization: encodeBasicAuthHeader('ops-user', 'ibm-secret-password'),
     });
-    expect(overriddenHeaders['authorization']).toBe('Bearer lowercase-relay');
   });
 
   it('paginates /incidentquery/v2 across matchedIncidents & incidents and enforces max 10 pages cap', async () => {
@@ -258,16 +243,13 @@ describe('api-client', () => {
       category: 'schema',
     });
 
-    const diag = await client.testConnection(cfg, secrets, {
-      proxyControlStatus: 'controllable_by_this_extension',
-    });
+    const diag = await client.testConnection(cfg, secrets);
     expect(diag.diagnostics.ok).toBe(true);
     expect(diag.diagnostics.attributeCount).toBe(1);
-    expect(diag.diagnostics.proxyControlStatus).toBe('controllable_by_this_extension');
     expect(diag.eventAttributes).toHaveLength(1);
   });
 
-  it('classifies auth, proxy_auth, proxy_unreachable, tls, filter_syntax, rate_limit, server, schema, and timeout errors', async () => {
+  it('classifies auth, tls, filter_syntax, rate_limit, server, schema, and timeout errors', async () => {
     const cases: {
       status: number;
       body: unknown;
@@ -275,7 +257,6 @@ describe('api-client', () => {
     }[] = [
       { status: 401, body: { message: 'Invalid credentials' }, expectedCategory: 'auth' },
       { status: 403, body: { message: 'Missing permission' }, expectedCategory: 'auth' },
-      { status: 407, body: { message: 'Proxy Auth Required' }, expectedCategory: 'proxy_auth' },
       {
         status: 400,
         body: { message: 'Bad filter', errors: [{ code: 'BAD_FILTER', message: 'No parens' }] },
@@ -332,19 +313,7 @@ describe('api-client', () => {
       category: 'schema',
     });
 
-    // Network/transport errors: proxy_unreachable, tls, network
-    const proxyErrClient = createOcmApiClient({
-      fetch: () => Promise.reject(new Error('net::ERR_PROXY_CONNECTION_FAILED')),
-    });
-    await expect(
-      proxyErrClient.fetchIncidentAttributes(
-        makeConfig({
-          proxyConfig: { mode: 'scoped', scheme: 'HTTP', host: '127.0.0.1', port: 8080 },
-        }),
-        makeSecrets(),
-      ),
-    ).rejects.toMatchObject({ category: 'proxy_unreachable' });
-
+    // Network/transport errors: tls, network
     const tlsErrClient = createOcmApiClient({
       fetch: () => Promise.reject(new Error('net::ERR_CERT_AUTHORITY_INVALID')),
     });
@@ -518,7 +487,7 @@ describe('api-client', () => {
       if (url.includes(`/groups/v1/${groupA.id}?groupId=true`)) {
         return Promise.resolve(jsonResponse(groupA, 200));
       }
-      if (url.includes('/groups/v1/DevOps%20%2F%20SRE?groupId=false')) {
+      if (url.includes('/groups/v1/DevOps%20%26%20SRE?groupId=false')) {
         return Promise.resolve(jsonResponse(groupB, 200));
       }
       if (url.includes('/groups/v1/unknown-team')) {
@@ -545,16 +514,8 @@ describe('api-client', () => {
     });
 
     const client = createOcmApiClient({ fetch: fetchMock });
-    const cfg = makeConfig({
-      proxyConfig: {
-        mode: 'reverse',
-        customBaseUrl: 'https://relay.internal/api',
-        customHeaderNames: ['X-Proxy-Token'],
-      },
-    });
-    const secrets = makeSecrets({
-      reverseProxyHeaders: { 'X-Proxy-Token': 'tok-123' },
-    });
+    const cfg = makeConfig();
+    const secrets = makeSecrets();
 
     const listFromArray = await client.fetchGroups(cfg, secrets);
     expect(listFromArray).toHaveLength(1);
@@ -564,7 +525,6 @@ describe('api-client', () => {
     const firstInit = fetchMock.mock.calls[0]?.[1];
     expect(firstInit?.credentials).toBe('omit');
     expect((firstInit?.headers as Record<string, string>)['Authorization']).toMatch(/^Basic /);
-    expect((firstInit?.headers as Record<string, string>)['X-Proxy-Token']).toBe('tok-123');
 
     listFormat = 'wrapped';
     const listFromWrapped = await client.fetchGroups(cfg, secrets);
@@ -576,7 +536,7 @@ describe('api-client', () => {
     const byNameEncoded = await client.fetchGroupByIdentifier(
       cfg,
       secrets,
-      ' DevOps / SRE ',
+      ' DevOps & SRE ',
       false,
     );
     expect(byNameEncoded?.id).toBe(groupB.id);
@@ -604,6 +564,16 @@ describe('api-client', () => {
       category: 'schema',
       httpStatus: null,
     });
+
+    // L9: reject dot segments and path separators in group lookup identifiers
+    for (const badId of ['.', '..', 'ops/team', 'ops\\team']) {
+      await expect(client.fetchGroupByIdentifier(cfg, secrets, badId, false)).rejects.toMatchObject(
+        {
+          category: 'schema',
+          httpStatus: null,
+        },
+      );
+    }
   });
 
   it('posts /incimgmt/v1/{id} updates with 200/303/403/409 handling and fetches /users/v1', async () => {
@@ -655,14 +625,8 @@ describe('api-client', () => {
     });
 
     const client = createOcmApiClient({ fetch: fetchMock });
-    const cfg = makeConfig({
-      proxyConfig: {
-        mode: 'reverse',
-        customBaseUrl: 'https://relay.internal/api',
-        customHeaderNames: ['X-Proxy-Token'],
-      },
-    });
-    const secrets = makeSecrets({ reverseProxyHeaders: { 'X-Proxy-Token': 'relay-tok' } });
+    const cfg = makeConfig();
+    const secrets = makeSecrets();
 
     const res200 = await client.updateIncident(cfg, secrets, VALID_UUID, {
       state: 'inProgress',
@@ -675,7 +639,6 @@ describe('api-client', () => {
     expect(postInit?.credentials).toBe('omit');
     expect((postInit?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
     expect((postInit?.headers as Record<string, string>)['Accept']).toBe('application/json');
-    expect((postInit?.headers as Record<string, string>)['X-Proxy-Token']).toBe('relay-tok');
     expect((postInit?.headers as Record<string, string>)['Authorization']).toMatch(/^Basic /);
 
     postMode = '200-empty';
@@ -779,7 +742,7 @@ describe('api-client', () => {
     expect(noFetch).not.toHaveBeenCalled();
   });
 
-  it('enforces HTTPS/loopback URL policy, credential origin binding, host permissions, redirect:error, and 5 MiB cap (H1, M2, L1, L3)', async () => {
+  it('enforces URL policy, fail-closed apiOrigin, uniform host permissions, manual redirect/303, streaming 5 MiB cap, and error redaction (M1, M5, L2, L3, L5)', async () => {
     const noFetch = vi.fn<HttpClient['fetch']>(() => {
       throw new Error('fetch must not run on blocked preflight checks');
     });
@@ -788,21 +751,26 @@ describe('api-client', () => {
       { hasHostPermission: () => Promise.resolve(false) },
     );
 
-    // M2: reject cleartext non-loopback HTTP & non-HTTP schemes
-    await expect(
-      blockedClient.queryIncidents(
-        makeConfig({ apiBaseUrl: 'http://remote.example.com/api' }),
-        makeSecrets(),
-      ),
-    ).rejects.toMatchObject({ category: 'network', httpStatus: null });
-    await expect(
-      blockedClient.queryIncidents(
-        makeConfig({ apiBaseUrl: 'ftp://ocm.example.com/api' }),
-        makeSecrets(),
-      ),
-    ).rejects.toMatchObject({ category: 'network', httpStatus: null });
+    // Reject cleartext non-loopback HTTP, non-HTTP schemes, userinfo, query, and hash
+    for (const badUrl of [
+      'http://remote.example.com/api',
+      'ftp://ocm.example.com/api',
+      'https://user:pass@ocm.example.com/api',
+      'https://ocm.example.com/api?token=secret',
+      'https://ocm.example.com/api#frag',
+    ]) {
+      await expect(
+        blockedClient.queryIncidents(makeConfig({ apiBaseUrl: badUrl }), makeSecrets()),
+      ).rejects.toMatchObject({ category: 'network', httpStatus: null });
+    }
 
-    // H1: reject origin-bound secrets when apiOrigin differs from request origin
+    // M1: fail closed on BOTH empty apiOrigin and mismatched apiOrigin when password is stored
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
+        makeSecrets({ apiOrigin: '' }),
+      ),
+    ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
     await expect(
       blockedClient.queryIncidents(
         makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
@@ -810,41 +778,139 @@ describe('api-client', () => {
       ),
     ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
 
-    // H1: reject non-loopback host when host permission is missing
+    // L5: enforce host permission uniformly (HTTPS, loopback, AND unauthenticated probes)
     await expect(
       blockedClient.queryIncidents(
         makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
         makeSecrets({ apiOrigin: 'https://ocm.example.com' }),
       ),
     ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'http://127.0.0.1:8080/api' }),
+        makeSecrets({ apiOrigin: 'http://127.0.0.1:8080' }),
+      ),
+    ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
+    await expect(
+      blockedClient.queryIncidents(
+        makeConfig({ apiBaseUrl: 'https://ocm.example.com/api' }),
+        makeSecrets({ apiKeyPassword: '', apiOrigin: '' }),
+      ),
+    ).rejects.toMatchObject({ category: 'auth', httpStatus: null });
     expect(noFetch).not.toHaveBeenCalled();
 
-    // M2 + H1: allow loopback http://127.0.0.1 with redirect: 'error'
-    const loopbackFetch = vi.fn<HttpClient['fetch']>(() =>
-      Promise.resolve(jsonResponse({ incidents: [], hasMore: false })),
+    // L3: uses redirect: 'manual'; allows POST 303 (returns null without following) while blocking GET 303, 302, and opaqueredirect
+    const manualFetch = vi.fn<HttpClient['fetch']>((_url, init) => {
+      if (init?.method === 'POST') {
+        return Promise.resolve(
+          new Response(null, { status: 303, headers: { Location: 'https://evil.example/steal' } }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ incidents: [], hasMore: false }));
+    });
+    const allowedLoopbackClient = createOcmApiClient(
+      { fetch: manualFetch },
+      { hasHostPermission: () => Promise.resolve(true) },
     );
-    const loopbackClient = createOcmApiClient(
-      { fetch: loopbackFetch },
-      { hasHostPermission: () => Promise.resolve(false) },
-    );
-    await loopbackClient.queryIncidents(
+    await allowedLoopbackClient.queryIncidents(
       makeConfig({ apiBaseUrl: 'http://127.0.0.1:8080/api' }),
       makeSecrets({ apiOrigin: 'http://127.0.0.1:8080' }),
     );
-    expect(loopbackFetch.mock.calls[0]?.[1]?.redirect).toBe('error');
+    expect(manualFetch.mock.calls[0]?.[1]?.redirect).toBe('manual');
 
-    // L1: redirect error classification
-    const redirectClient = createOcmApiClient({
-      fetch: () => Promise.reject(new TypeError('Failed to fetch: unexpected redirect')),
+    const post303Result = await allowedLoopbackClient.updateIncident(
+      makeConfig({ apiBaseUrl: 'http://127.0.0.1:8080/api' }),
+      makeSecrets({ apiOrigin: 'http://127.0.0.1:8080' }),
+      VALID_UUID,
+      { state: 'inProgress' },
+    );
+    expect(post303Result).toBeNull();
+    expect(manualFetch).toHaveBeenCalledTimes(2);
+
+    const get303Client = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(
+          new Response(null, { status: 303, headers: { Location: 'https://evil.example/' } }),
+        ),
     });
-    await expect(redirectClient.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
+    await expect(get303Client.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
+      category: 'network',
+      httpStatus: 303,
+      message:
+        'Request blocked: server attempted an HTTP redirect (credentials are never forwarded across redirects).',
+    });
+
+    const get302Client = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(
+          new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } }),
+        ),
+    });
+    await expect(get302Client.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
+      category: 'network',
+      httpStatus: 302,
+    });
+
+    const opaqueRedirectResponse = {
+      type: 'opaqueredirect',
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      body: null,
+    } as unknown as Response;
+    const opaqueClient = createOcmApiClient({
+      fetch: () => Promise.resolve(opaqueRedirectResponse),
+    });
+    await expect(opaqueClient.queryIncidents(makeConfig(), makeSecrets())).rejects.toMatchObject({
       category: 'network',
       httpStatus: null,
       message:
         'Request blocked: server attempted an HTTP redirect (credentials are never forwarded across redirects).',
     });
 
-    // L3: Content-Length > MAX_RESPONSE_BYTES and body UTF-8 length > MAX_RESPONSE_BYTES
+    // L2: redacts apiKeyName & apiKeyPassword in OcmApiError.message, errorResponse, errors, and bad baseUrl errors
+    const leakClient = createOcmApiClient({
+      fetch: () =>
+        Promise.resolve(
+          jsonResponse(
+            {
+              message: 'Rejected user ops-key-secret-user with pw key-secret-password',
+              errors: [
+                { code: 'ERR', message: 'Denied ops-key-secret-user / key-secret-password' },
+              ],
+            },
+            401,
+          ),
+        ),
+    });
+    let caughtError: unknown;
+    try {
+      await leakClient.queryIncidents(
+        makeConfig({ apiKeyName: 'ops-key-secret-user' }),
+        makeSecrets({ apiKeyPassword: 'key-secret-password' }),
+      );
+    } catch (err: unknown) {
+      caughtError = err;
+    }
+    expect(caughtError).toBeInstanceOf(Error);
+    const apiErr = caughtError as OcmApiError;
+    expect(apiErr.message).not.toContain('ops-key-secret-user');
+    expect(apiErr.message).not.toContain('key-secret-password');
+    expect(JSON.stringify(apiErr.errors)).not.toContain('ops-key-secret-user');
+    expect(JSON.stringify(apiErr.errors)).not.toContain('key-secret-password');
+    expect(JSON.stringify(apiErr.errorResponse)).not.toContain('key-secret-password');
+
+    await expect(
+      leakClient.queryIncidents(
+        makeConfig({
+          apiBaseUrl: 'http://key-secret-password.evil.example/api',
+          apiKeyName: 'ops-key-secret-user',
+        }),
+        makeSecrets({ apiKeyPassword: 'key-secret-password' }),
+      ),
+    ).rejects.toSatisfy((err: Error) => !err.message.includes('key-secret-password'));
+
+    // M5: Content-Length > MAX_RESPONSE_BYTES and streaming ReadableStream abort mid-stream
     const headerTooBigClient = createOcmApiClient({
       fetch: () =>
         Promise.resolve(
@@ -858,14 +924,28 @@ describe('api-client', () => {
       headerTooBigClient.fetchIncidentAttributes(makeConfig(), makeSecrets()),
     ).rejects.toMatchObject({ category: 'schema' });
 
-    const oversizedBody = 'x'.repeat(MAX_RESPONSE_BYTES + 1);
-    const bodyTooBigClient = createOcmApiClient({
-      fetch: () => Promise.resolve(new Response(oversizedBody, { status: 200 })),
+    let cancelledStream = false;
+    let chunksEmitted = 0;
+    const chunkSize = 1024 * 1024; // 1 MiB per chunk
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksEmitted += 1;
+        controller.enqueue(new Uint8Array(chunkSize).fill(0x78));
+      },
+      cancel() {
+        cancelledStream = true;
+      },
+    });
+    const streamingTooBigClient = createOcmApiClient({
+      fetch: () => Promise.resolve(new Response(hugeStream, { status: 200 })),
     });
     await expect(
-      bodyTooBigClient.updateIncident(makeConfig(), makeSecrets(), VALID_UUID, {
+      streamingTooBigClient.updateIncident(makeConfig(), makeSecrets(), VALID_UUID, {
         state: 'inProgress',
       }),
     ).rejects.toMatchObject({ category: 'schema' });
+    expect(cancelledStream).toBe(true);
+    expect(chunksEmitted).toBeGreaterThanOrEqual(6);
+    expect(chunksEmitted).toBeLessThanOrEqual(7);
   });
 });

@@ -44,10 +44,6 @@ import type {
   PriorityAlertMatrixSchema,
   PriorityAlertSettingSchema,
   PrioritySchema,
-  ProxyConfigSchema,
-  ProxyControlLevelSchema,
-  ProxyModeSchema,
-  ProxySchemeSchema,
   ResolvedCurrentUser,
   ResourceSchema,
   RuleCombinator,
@@ -98,9 +94,6 @@ export type IncidentV2Response = DeepReadonly<z.infer<typeof IncidentV2ResponseS
 export type IncidentV1Response = DeepReadonly<z.infer<typeof IncidentV1ResponseSchema>>;
 
 export type ThemePreference = z.infer<typeof ThemePreferenceSchema>;
-export type ProxyScheme = z.infer<typeof ProxySchemeSchema>;
-export type ProxyMode = z.infer<typeof ProxyModeSchema>;
-export type ProxyConfig = DeepReadonly<z.infer<typeof ProxyConfigSchema>>;
 export type EventCombiner = z.infer<typeof EventCombinerSchema>;
 
 export type { RuleCombinator, RuleCondition, RuleField, RuleGroup, RuleOperator, RuleValue };
@@ -109,11 +102,14 @@ export type AlertProfile = z.infer<typeof AlertProfileSchema>;
 export type { PlayableAlertProfile, SoundProfileMetadata };
 export {
   defaultSoundProfileForPriority,
+  FORBIDDEN_RECORD_KEYS,
+  getOwnRecordValue,
   isAllowedApiUrl,
+  isAllowedIncidentWebUrlTemplate,
   isLoopbackHostname,
   isLoopingSoundProfile,
+  isSafeRecordKey,
   normalizeApiOrigin,
-  normalizeProxyTarget,
   SOUND_PROFILE_CATALOG,
   toChromeOriginPattern,
 } from './schemas.js';
@@ -137,7 +133,6 @@ export type LocalIncidentRecord = DeepReadonly<z.infer<typeof LocalIncidentRecor
 export type HttpCacheEntry = DeepReadonly<z.infer<typeof HttpCacheEntrySchema>>;
 
 export type ErrorCategory = z.infer<typeof ErrorCategorySchema>;
-export type ProxyControlLevel = z.infer<typeof ProxyControlLevelSchema>;
 export type PollLogEntry = DeepReadonly<z.infer<typeof PollLogEntrySchema>>;
 export type WatchdogStatus = z.infer<typeof WatchdogStatusSchema>;
 export type WatchdogState = DeepReadonly<z.infer<typeof WatchdogStateSchema>>;
@@ -191,7 +186,7 @@ export type ExtensionResponse =
       readonly ok: true;
       readonly type: 'UPDATE_CONFIG';
       readonly config: ExtensionConfig;
-      readonly proxyConflict?: ProxyControlLevel | undefined;
+      readonly hasSecrets?: { readonly apiKeyPassword: boolean } | undefined;
     }
   | { readonly ok: true; readonly type: 'UPDATE_SECRETS' }
   | {
@@ -199,7 +194,6 @@ export type ExtensionResponse =
       readonly type: 'TEST_CONNECTION';
       readonly diagnostics: DiagnosticsResult;
     }
-  | { readonly ok: true; readonly type: 'TEST_PROXY'; readonly diagnostics: DiagnosticsResult }
   | {
       readonly ok: true;
       readonly type: 'FETCH_INCIDENT_DETAILS';
@@ -276,6 +270,11 @@ export type ExtensionResponse =
       readonly type: 'SYNC_USERS';
       readonly cachedUsers: CachedUsers;
       readonly latencyMs: number;
+    }
+  | {
+      readonly ok: true;
+      readonly type: 'EXPORT_DIAGNOSTICS';
+      readonly diagnosticsJson: string;
     }
   | {
       readonly ok: false;

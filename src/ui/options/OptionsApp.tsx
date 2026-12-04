@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { describeImportNetworkDiff } from '../../shared/config-transfer.js';
-import { ExtensionConfigSchema } from '../../shared/schemas.js';
+import { describeImportAckDiff, describeImportNetworkDiff } from '../../shared/config-transfer.js';
+import { ExtensionConfigSchema, normalizeApiOrigin } from '../../shared/schemas.js';
 import type {
   CachedGroups,
   CachedUsers,
   ExtensionConfig,
   ExtensionRuntimeState,
   NotificationHealth,
-  ProxyControlLevel,
   ThemePreference,
 } from '../../shared/types.js';
 import {
@@ -19,17 +18,12 @@ import { AlertsTab } from './AlertsTab.js';
 import { ConnectionTab } from './ConnectionTab.js';
 import { DiagnosticsTab } from './DiagnosticsTab.js';
 import { FiltersTab } from './FiltersTab.js';
-import { ProxyTab } from './ProxyTab.js';
 
-export type OptionsTabKey = 'filters' | 'proxy' | 'connection' | 'alerts' | 'diagnostics';
+export type OptionsTabKey = 'filters' | 'connection' | 'alerts' | 'diagnostics';
 
 export interface DraftSecretsState {
   readonly apiKeyPassword: string;
   readonly apiKeyPasswordTouched: boolean;
-  readonly proxyPassword: string;
-  readonly proxyPasswordTouched: boolean;
-  readonly reverseProxyHeaders: Readonly<Record<string, string>>;
-  readonly reverseProxyHeadersTouched: boolean;
 }
 
 export interface OptionsAppProps {
@@ -44,7 +38,6 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { key: 'filters', label: 'Alert Filters (Mix & Match)', tag: 'AND/OR' },
-  { key: 'proxy', label: 'Proxy Manager', tag: 'PAC' },
   { key: 'connection', label: 'Connection & Shift' },
   { key: 'alerts', label: 'Alerts & Audio' },
   { key: 'diagnostics', label: 'Diagnostics' },
@@ -56,29 +49,21 @@ const THEME_OPTIONS: readonly { readonly value: ThemePreference; readonly label:
   { value: 'light', label: 'Light' },
 ];
 
-function createEmptySecretsDraft(customHeaderNames: readonly string[] = []): DraftSecretsState {
-  const reverseProxyHeaders: Record<string, string> = {};
-  for (const name of customHeaderNames) {
-    if (name.trim().length > 0) {
-      reverseProxyHeaders[name] = '';
-    }
-  }
+function createEmptySecretsDraft(): DraftSecretsState {
   return {
     apiKeyPassword: '',
     apiKeyPasswordTouched: false,
-    proxyPassword: '',
-    proxyPasswordTouched: false,
-    reverseProxyHeaders,
-    reverseProxyHeadersTouched: false,
   };
 }
 
 export function parseTabFromHash(hash: string): OptionsTabKey {
   const cleaned = hash.replace(/^#\/?/, '').trim().toLowerCase();
-  if (cleaned === 'proxy' || cleaned.startsWith('proxy-')) {
-    return 'proxy';
-  }
-  if (cleaned === 'connection' || cleaned.startsWith('connection-')) {
+  if (
+    cleaned === 'connection' ||
+    cleaned.startsWith('connection-') ||
+    cleaned === 'proxy' ||
+    cleaned.startsWith('proxy-')
+  ) {
     return 'connection';
   }
   if (cleaned === 'alerts' || cleaned.startsWith('alerts-') || cleaned === 'dnd') {
@@ -120,14 +105,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
     initialState?.config ?? null,
   );
   const [draftSecrets, setDraftSecrets] = useState<DraftSecretsState>(() =>
-    createEmptySecretsDraft(
-      initialState?.config.proxyConfig.mode === 'reverse'
-        ? (initialState.config.proxyConfig.customHeaderNames ?? [])
-        : [],
-    ),
-  );
-  const [proxyControlLevel, setProxyControlLevel] = useState<ProxyControlLevel | undefined>(
-    undefined,
+    createEmptySecretsDraft(),
   );
   const [isLoading, setIsLoading] = useState<boolean>(initialState === undefined);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -139,10 +117,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
 
   const hasUnsavedRef = useRef<boolean>(false);
 
-  const secretsDirty =
-    draftSecrets.apiKeyPasswordTouched ||
-    draftSecrets.proxyPasswordTouched ||
-    draftSecrets.reverseProxyHeadersTouched;
+  const secretsDirty = draftSecrets.apiKeyPasswordTouched;
 
   const hasUnsavedChanges = useMemo(() => {
     if (draftConfig === null || savedConfig === null) {
@@ -174,13 +149,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
         setSavedConfig(res.state.config);
         if (!preserveDraft || !hasUnsavedRef.current) {
           setDraftConfig(res.state.config);
-          setDraftSecrets(
-            createEmptySecretsDraft(
-              res.state.config.proxyConfig.mode === 'reverse'
-                ? (res.state.config.proxyConfig.customHeaderNames ?? [])
-                : [],
-            ),
-          );
+          setDraftSecrets(createEmptySecretsDraft());
         }
         setIsLoading(false);
       }
@@ -284,13 +253,7 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
       return;
     }
     setDraftConfig(savedConfig);
-    setDraftSecrets(
-      createEmptySecretsDraft(
-        savedConfig.proxyConfig.mode === 'reverse'
-          ? (savedConfig.proxyConfig.customHeaderNames ?? [])
-          : [],
-      ),
-    );
+    setDraftSecrets(createEmptySecretsDraft());
     setSaveFeedback(null);
   };
 
@@ -314,6 +277,10 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
     setSaveFeedback(null);
 
     try {
+      const prevOrigin = savedConfig !== null ? normalizeApiOrigin(savedConfig.apiBaseUrl) : null;
+      const nextOrigin = normalizeApiOrigin(parsed.data.apiBaseUrl);
+      const originChanged = prevOrigin !== nextOrigin;
+
       const configRes = await sendExtensionRequest({
         type: 'UPDATE_CONFIG',
         config: parsed.data,
@@ -325,29 +292,10 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
         return;
       }
 
-      if (configRes.type === 'UPDATE_CONFIG') {
-        setProxyControlLevel(configRes.proxyConflict);
-      }
-
       if (secretsDirty) {
-        const secretsPatch: {
-          apiKeyPassword?: string;
-          proxyPassword?: string;
-          reverseProxyHeaders?: Record<string, string>;
-        } = {};
-        if (draftSecrets.apiKeyPasswordTouched) {
-          secretsPatch.apiKeyPassword = draftSecrets.apiKeyPassword;
-        }
-        if (draftSecrets.proxyPasswordTouched) {
-          secretsPatch.proxyPassword = draftSecrets.proxyPassword;
-        }
-        if (draftSecrets.reverseProxyHeadersTouched) {
-          secretsPatch.reverseProxyHeaders = { ...draftSecrets.reverseProxyHeaders };
-        }
-
         const secretsRes = await sendExtensionRequest({
           type: 'UPDATE_SECRETS',
-          secrets: secretsPatch,
+          secrets: { apiKeyPassword: draftSecrets.apiKeyPassword },
         });
         if (!secretsRes.ok) {
           setSaveFeedback({ ok: false, message: secretsRes.error });
@@ -357,32 +305,23 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
       }
 
       const persistedConfig = configRes.type === 'UPDATE_CONFIG' ? configRes.config : parsed.data;
+      const reportedHasApiSecret =
+        configRes.type === 'UPDATE_CONFIG' ? configRes.hasSecrets?.apiKeyPassword : undefined;
       setSavedConfig(persistedConfig);
       setDraftConfig(persistedConfig);
-      setDraftSecrets((prev) => ({
-        apiKeyPassword: '',
-        apiKeyPasswordTouched: false,
-        proxyPassword: '',
-        proxyPasswordTouched: false,
-        reverseProxyHeaders: prev.reverseProxyHeaders,
-        reverseProxyHeadersTouched: false,
-      }));
+      setDraftSecrets(createEmptySecretsDraft());
       setRuntimeState((prev) => {
         if (prev === null) {
           return prev;
         }
         const nextHasApi = draftSecrets.apiKeyPasswordTouched
           ? draftSecrets.apiKeyPassword.length > 0
-          : prev.hasSecrets.apiKeyPassword;
-        const nextHasProxy = draftSecrets.proxyPasswordTouched
-          ? draftSecrets.proxyPassword.length > 0
-          : prev.hasSecrets.proxyPassword;
+          : (reportedHasApiSecret ?? (originChanged ? false : prev.hasSecrets.apiKeyPassword));
         return {
           ...prev,
           config: persistedConfig,
           hasSecrets: {
             apiKeyPassword: nextHasApi,
-            proxyPassword: nextHasProxy,
           },
         };
       });
@@ -596,7 +535,6 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
                 ? 'Secrets: storage.session only'
                 : 'Secrets: storage.local only'}
             </div>
-            <div>Proxy: {draftConfig.proxyConfig.mode}</div>
           </div>
 
           <p
@@ -620,18 +558,6 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
               cachedGroups={runtimeState.cachedGroups}
               onChangeConfig={handleUpdateConfig}
               onGroupsSynced={handleGroupsSynced}
-            />
-          )}
-
-          {activeTab === 'proxy' && (
-            <ProxyTab
-              config={draftConfig}
-              draftSecrets={draftSecrets}
-              hasProxyPassword={runtimeState.hasSecrets.proxyPassword}
-              proxyControlLevel={proxyControlLevel}
-              onChangeConfig={handleUpdateConfig}
-              onChangeSecrets={handleUpdateSecrets}
-              onProxyControlLevelChange={setProxyControlLevel}
             />
           )}
 
@@ -675,13 +601,21 @@ export function OptionsApp({ initialState }: OptionsAppProps) {
               runtimeState={runtimeState}
               onStateUpdated={handleRuntimeStateReplaced}
               onImportConfig={(nextConfig) => {
-                const diff = describeImportNetworkDiff(draftConfig, nextConfig);
-                const targetChanged = diff.apiBaseUrlChanged || diff.proxyConfigChanged;
+                const netDiff = describeImportNetworkDiff(draftConfig, nextConfig);
+                const ackDiff = describeImportAckDiff(draftConfig, nextConfig);
+                const notes: string[] = [];
+                if (netDiff.apiBaseUrlChanged) {
+                  notes.push('API URL changed — re-enter credentials after saving');
+                }
+                if (ackDiff.hasAckChanges) {
+                  notes.push('server-side Ack behavior updated');
+                }
                 setSaveFeedback({
                   ok: true,
-                  message: targetChanged
-                    ? 'Imported configuration loaded into draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.'
-                    : 'Imported configuration loaded into draft (network & local credentials untouched). Click Save Changes to persist.',
+                  message:
+                    notes.length > 0
+                      ? `Imported configuration loaded into draft (${notes.join('; ')}). Click Save Changes to persist.`
+                      : 'Imported configuration loaded into draft (API URL, Ack behavior, & local credentials untouched). Click Save Changes to persist.',
                 });
                 setDraftConfig(nextConfig);
               }}

@@ -14,8 +14,10 @@ import {
   ExtensionSecretsSchema,
   HttpCacheEntrySchema,
   LocalIncidentRecordSchema,
+  normalizeApiOrigin,
   NotificationHealthSchema,
   PollLogEntrySchema,
+  SafeIncidentIdSchema,
   WatchdogStateSchema,
 } from './schemas.js';
 import type {
@@ -46,10 +48,11 @@ export const USERS_CACHE_STORAGE_KEY = 'ocm_cached_users_v1';
 
 export const DEFAULT_POLL_LOG_LIMIT = 100;
 
-const IncidentsMapSchema = z.record(z.string(), LocalIncidentRecordSchema);
+const IncidentsMapSchema = z.record(SafeIncidentIdSchema, LocalIncidentRecordSchema);
 const PollLogsArraySchema = z.array(PollLogEntrySchema);
 
 export interface StorageRepository {
+  migrateLegacyStorage(): Promise<void>;
   getConfig(): Promise<ExtensionConfig>;
   saveConfig(config: ExtensionConfig): Promise<void>;
   getSecrets(sessionOnlyOverride?: boolean): Promise<ExtensionSecrets>;
@@ -204,13 +207,71 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
     const current = await getSecrets(sessionOnly);
     const merged: ExtensionSecrets = ExtensionSecretsSchema.parse({
       apiKeyPassword: patch.apiKeyPassword ?? current.apiKeyPassword,
-      proxyPassword: patch.proxyPassword ?? current.proxyPassword,
-      reverseProxyHeaders: patch.reverseProxyHeaders ?? current.reverseProxyHeaders,
       apiOrigin: patch.apiOrigin ?? current.apiOrigin,
-      proxyTarget: patch.proxyTarget ?? current.proxyTarget,
     });
     await writeSecretsToTarget(merged, sessionOnly);
     return merged;
+  };
+
+  const migrateLegacyStorage = async (): Promise<void> => {
+    const rawConfigMap = await storage.local.get(CONFIG_STORAGE_KEY);
+    const rawConfig = rawConfigMap[CONFIG_STORAGE_KEY];
+    if (
+      typeof rawConfig === 'object' &&
+      rawConfig !== null &&
+      !Array.isArray(rawConfig) &&
+      Object.hasOwn(rawConfig, 'proxyConfig')
+    ) {
+      const parsedCfg = ExtensionConfigSchema.safeParse(rawConfig);
+      if (parsedCfg.success) {
+        configCache = parsedCfg.data;
+        await storage.local.set({ [CONFIG_STORAGE_KEY]: parsedCfg.data });
+      }
+    }
+
+    const config = await getConfig();
+    const activeArea = config.sessionOnlySecrets ? storage.session : storage.local;
+    const inactiveArea = config.sessionOnlySecrets ? storage.local : storage.session;
+
+    const rawSecretsMap = await activeArea.get(SECRETS_STORAGE_KEY);
+    const rawSecrets = rawSecretsMap[SECRETS_STORAGE_KEY];
+    if (typeof rawSecrets === 'object' && rawSecrets !== null && !Array.isArray(rawSecrets)) {
+      const hasLegacyProxySecretKeys =
+        Object.hasOwn(rawSecrets, 'proxyPassword') ||
+        Object.hasOwn(rawSecrets, 'reverseProxyHeaders') ||
+        Object.hasOwn(rawSecrets, 'proxyTarget');
+      const parsedSecrets = ExtensionSecretsSchema.safeParse(rawSecrets);
+      const baseSecrets = parsedSecrets.success ? parsedSecrets.data : createDefaultSecrets();
+      let nextPassword = baseSecrets.apiKeyPassword;
+      let nextOrigin = baseSecrets.apiOrigin.trim();
+      let originUpdated = false;
+
+      if (nextPassword.length > 0 && nextOrigin.length === 0) {
+        const configuredOrigin = normalizeApiOrigin(config.apiBaseUrl);
+        if (configuredOrigin !== null) {
+          nextOrigin = configuredOrigin;
+        } else {
+          nextPassword = '';
+          nextOrigin = '';
+        }
+        originUpdated = true;
+      } else if (nextPassword.length === 0 && nextOrigin.length > 0) {
+        nextOrigin = '';
+        originUpdated = true;
+      }
+
+      if (hasLegacyProxySecretKeys || originUpdated || !parsedSecrets.success) {
+        await writeSecretsToTarget(
+          { apiKeyPassword: nextPassword, apiOrigin: nextOrigin },
+          config.sessionOnlySecrets,
+        );
+      }
+    }
+
+    const staleMap = await inactiveArea.get(SECRETS_STORAGE_KEY);
+    if (staleMap[SECRETS_STORAGE_KEY] !== undefined) {
+      await inactiveArea.remove(SECRETS_STORAGE_KEY);
+    }
   };
 
   const clearSecrets = async (): Promise<void> => {
@@ -481,7 +542,6 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
       config,
       hasSecrets: {
         apiKeyPassword: secrets.apiKeyPassword.length > 0,
-        proxyPassword: secrets.proxyPassword.length > 0,
       },
       incidentsById,
       watchdog,
@@ -495,6 +555,7 @@ export function createStorageRepository(storage: ChromeStorageAdapter): StorageR
   };
 
   return {
+    migrateLegacyStorage,
     getConfig,
     saveConfig,
     getSecrets,

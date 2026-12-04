@@ -31,7 +31,6 @@ import {
   GroupsListResponseSchema,
   GroupsSyncStatusSchema,
   HttpCacheEntrySchema,
-  HttpsPacUrlSchema,
   INCIDENT_UUID_V1_REGEX,
   IncidentIdSchema,
   IncidentSchema,
@@ -40,12 +39,13 @@ import {
   IncidentV2ResponseSchema,
   inferUserFromApiKey,
   isAllowedApiUrl,
+  isAllowedIncidentWebUrlTemplate,
   isLoopbackHostname,
   isLoopingSoundProfile,
+  isSafeRecordKey,
   LocalIncidentRecordSchema,
   normalizeApiOrigin,
   normalizeIncidentV2Response,
-  normalizeProxyTarget,
   NotificationHealthSchema,
   OcmGroupSchema,
   OcmUserSummarySchema,
@@ -58,9 +58,10 @@ import {
   PollLogEntrySchema,
   PriorityAlertSettingSchema,
   PrioritySchema,
-  ProxyConfigSchema,
   resolveCurrentUserId,
   resolveIncidentWebUrl,
+  RuleConditionSchema,
+  RuleGroupSchema,
   SecureApiUrlSchema,
   SOUND_PROFILE_CATALOG,
   TimelineEntrySchema,
@@ -330,14 +331,12 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(cfg.incidentWebUrlTemplate).toBe('');
     expect(cfg.pollIntervalSeconds).toBe(30);
     expect(cfg.lookbackHours).toBe(168);
-    expect(cfg.proxyConfig.mode).toBe('system');
     expect(cfg.sessionOnlySecrets).toBe(false);
     expect(cfg.priorityAlertMatrix['1'].focusWindow).toBe(true);
 
     const secrets = createDefaultSecrets();
     expect(secrets.apiKeyPassword).toBe('');
-    expect(secrets.proxyPassword).toBe('');
-    expect(secrets.reverseProxyHeaders).toEqual({});
+    expect(secrets.apiOrigin).toBe('');
 
     const wd = createDefaultWatchdogState();
     expect(wd.status).toBe('healthy');
@@ -349,7 +348,7 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(health.platform).toBe('other');
   });
 
-  it('validates nested Mix-and-Match AlertRule groups and all ProxyConfig modes', () => {
+  it('validates nested Mix-and-Match AlertRule groups, regex conditions, recursion limits, and poll interval bounds', () => {
     const rule = AlertRuleSchema.parse({
       id: 'rule-1',
       name: 'Critical Checkout',
@@ -371,25 +370,38 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     });
     expect(rule.rootGroup?.groups).toHaveLength(1);
 
+    // M3: regex conditions validated against linear-time RE2 rules at schema parse time
     expect(
-      ProxyConfigSchema.parse({
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: '127.0.0.1',
-        port: 1080,
-      }).mode,
-    ).toBe('scoped');
+      RuleConditionSchema.safeParse({
+        field: 'summary',
+        operator: 'regex',
+        value: '^checkout-db-[0-9]+$',
+      }).success,
+    ).toBe(true);
     expect(
-      ProxyConfigSchema.parse({ mode: 'pac_url', pacUrl: 'https://pac.corp.internal/proxy.pac' })
-        .mode,
-    ).toBe('pac_url');
+      RuleConditionSchema.safeParse({
+        field: 'summary',
+        operator: 'regex',
+        value: '(a)\\1',
+      }).success,
+    ).toBe(false);
     expect(
-      ProxyConfigSchema.parse({
-        mode: 'reverse',
-        customBaseUrl: 'https://relay.corp.internal/api',
-        customHeaderNames: ['X-Relay-Token'],
-      }).mode,
-    ).toBe('reverse');
+      RuleConditionSchema.safeParse({
+        field: 'summary',
+        operator: 'regex',
+        value: 'a{1000}',
+      }).success,
+    ).toBe(false);
+
+    // L4: deep nested RuleGroup recursion rejected
+    let deepGroup: Record<string, unknown> = {
+      combinator: 'ALL',
+      conditions: [{ field: 'priority', operator: 'is', value: 1 }],
+    };
+    for (let i = 0; i < 15; i += 1) {
+      deepGroup = { combinator: 'ALL', groups: [deepGroup] };
+    }
+    expect(RuleGroupSchema.safeParse(deepGroup).success).toBe(false);
 
     expect(
       ExtensionConfigSchema.safeParse({
@@ -426,7 +438,6 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
       id: 'log-304',
       timestamp: '2026-11-29T18:30:00.000Z',
       endpoint: '/incidentquery/v2',
-      proxyMode: 'system',
       httpStatus: 304,
       latencyMs: 12,
       incidentCount: 2,
@@ -507,12 +518,34 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(
       ExtensionRequestSchema.parse({
         type: 'UPDATE_SECRETS',
-        secrets: { proxyPassword: 'proxy-only-secret' },
+        secrets: { apiKeyPassword: 'api-only-secret' },
       }),
     ).toEqual({
       type: 'UPDATE_SECRETS',
-      secrets: { proxyPassword: 'proxy-only-secret' },
+      secrets: { apiKeyPassword: 'api-only-secret' },
     });
+    expect(
+      ExtensionRequestSchema.parse({
+        type: 'EXPORT_DIAGNOSTICS',
+      }),
+    ).toEqual({
+      type: 'EXPORT_DIAGNOSTICS',
+    });
+    expect(
+      ExtensionResponseSchema.parse({
+        ok: true,
+        type: 'EXPORT_DIAGNOSTICS',
+        diagnosticsJson: '{}',
+      }).ok,
+    ).toBe(true);
+    // M4: reject prototype-property incidentIds in IPC requests
+    expect(
+      ExtensionRequestSchema.safeParse({ type: 'ACK_INCIDENT', incidentId: 'toString' }).success,
+    ).toBe(false);
+    expect(
+      ExtensionRequestSchema.safeParse({ type: 'FETCH_INCIDENT_DETAILS', incidentId: 'valueOf' })
+        .success,
+    ).toBe(false);
 
     expect(
       ExtensionResponseSchema.parse({
@@ -630,7 +663,7 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
 
     const runtimeParsed = ExtensionRuntimeStateSchema.parse({
       config: createDefaultConfig(),
-      hasSecrets: { apiKeyPassword: false, proxyPassword: false },
+      hasSecrets: { apiKeyPassword: false },
       incidentsById: {},
       watchdog: createDefaultWatchdogState(),
       pollLogs: [],
@@ -823,7 +856,7 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     ).toBe(true);
     const sampleState = ExtensionRuntimeStateSchema.parse({
       config: createDefaultConfig(),
-      hasSecrets: { apiKeyPassword: false, proxyPassword: false },
+      hasSecrets: { apiKeyPassword: false },
       incidentsById: {},
       watchdog: createDefaultWatchdogState(),
       pollLogs: [],
@@ -853,23 +886,39 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(() => assertNever('oops' as never, 'custom fail')).toThrow('custom fail');
   });
 
-  it('validates SecureApiUrlSchema, HttpsPacUrlSchema, origin helpers, L3 stripping, safe IDs, and M3 aliases', () => {
+  it('validates SecureApiUrlSchema, strict URLs, origin helpers, L3/L4 stripping, safe IDs, and M4 prototype key blocking', () => {
     expect(isLoopbackHostname('localhost')).toBe(true);
     expect(isLoopbackHostname('127.0.0.1')).toBe(true);
-    expect(isLoopbackHostname('[::1]')).toBe(true);
+    expect(isLoopbackHostname('[::1]')).toBe(false);
     expect(isLoopbackHostname('ocm.example.com')).toBe(false);
 
     expect(isAllowedApiUrl('https://ocm.example.com/api')).toBe(true);
     expect(isAllowedApiUrl('http://localhost:8080/api')).toBe(true);
     expect(isAllowedApiUrl('http://127.0.0.1:8080/api')).toBe(true);
-    expect(isAllowedApiUrl('http://[::1]:8080/api')).toBe(true);
+    expect(isAllowedApiUrl('http://[::1]:8080/api')).toBe(false);
     expect(isAllowedApiUrl('http://remote.example.com/api')).toBe(false);
+    expect(isAllowedApiUrl('https://user:pass@ocm.example.com/api')).toBe(false);
+    expect(isAllowedApiUrl('https://ocm.example.com/api?foo=1')).toBe(false);
+    expect(isAllowedApiUrl('https://ocm.example.com/api#frag')).toBe(false);
+    expect(isAllowedApiUrl('https://ocm.example.com/api\t')).toBe(true);
+    expect(isAllowedApiUrl('https://ocm.\texample.com/api')).toBe(false);
+    expect(isAllowedApiUrl('https://ocm.example.com/api\n/evil')).toBe(false);
     expect(isAllowedApiUrl('ftp://ocm.example.com/api')).toBe(false);
     expect(isAllowedApiUrl('data:text/plain,hi')).toBe(false);
     expect(isAllowedApiUrl('javascript:alert(1)')).toBe(false);
     expect(isAllowedApiUrl('file:///etc/passwd')).toBe(false);
     expect(isAllowedApiUrl('')).toBe(false);
     expect(isAllowedApiUrl('not-a-url')).toBe(false);
+
+    expect(isAllowedIncidentWebUrlTemplate('')).toBe(true);
+    expect(isAllowedIncidentWebUrlTemplate('https://ocm.example.com/incidents/{id}')).toBe(true);
+    expect(isAllowedIncidentWebUrlTemplate('https://ocm.example.com/#/incidents/{id}?v=1')).toBe(
+      true,
+    );
+    expect(isAllowedIncidentWebUrlTemplate('http://127.0.0.1:8080/incidents/{id}')).toBe(true);
+    expect(isAllowedIncidentWebUrlTemplate('http://remote.example.com/incidents/{id}')).toBe(false);
+    expect(isAllowedIncidentWebUrlTemplate('https://user:pass@ocm.example.com/{id}')).toBe(false);
+    expect(isAllowedIncidentWebUrlTemplate('javascript:alert({id})')).toBe(false);
 
     expect(OptionalSecureApiUrlSchema.parse(undefined)).toBe('');
     expect(OptionalSecureApiUrlSchema.parse('')).toBe('');
@@ -889,38 +938,19 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
 
     expect(SecureApiUrlSchema.safeParse('').success).toBe(false);
     expect(SecureApiUrlSchema.safeParse('http://remote.example.com/api').success).toBe(false);
-    expect(SecureApiUrlSchema.parse('https://relay.example.com/api')).toBe(
-      'https://relay.example.com/api',
+    expect(SecureApiUrlSchema.parse('https://ocm.example.com/api')).toBe(
+      'https://ocm.example.com/api',
     );
     expect(
       ExtensionConfigSchema.safeParse({ apiBaseUrl: 'http://remote.example.com/api' }).success,
     ).toBe(false);
     expect(
-      ProxyConfigSchema.safeParse({
-        mode: 'reverse',
-        customBaseUrl: 'http://remote.example.com/api',
+      ExtensionConfigSchema.safeParse({
+        incidentWebUrlTemplate: 'http://remote.example.com/incidents/{id}',
       }).success,
     ).toBe(false);
 
-    // H2: HTTPS-only PAC URLs
-    expect(HttpsPacUrlSchema.parse('https://pac.example.com/proxy.pac')).toBe(
-      'https://pac.example.com/proxy.pac',
-    );
-    for (const unsafePac of [
-      'http://pac.example.com/proxy.pac',
-      'http://localhost:8080/proxy.pac',
-      'data:application/x-ns-proxy-autoconfig,function FindProxyForURL(){return "DIRECT";}',
-      'file:///etc/proxy.pac',
-      'javascript:alert(1)',
-      'not-a-url',
-    ]) {
-      expect(HttpsPacUrlSchema.safeParse(unsafePac).success).toBe(false);
-      expect(ProxyConfigSchema.safeParse({ mode: 'pac_url', pacUrl: unsafePac }).success).toBe(
-        false,
-      );
-    }
-
-    // H1/M1/L7 canonical helpers & bound secret fields
+    // Canonical origin helpers & bound secret fields
     expect(normalizeApiOrigin('https://OCM.EXAMPLE.COM:8443/api')).toBe(
       'https://ocm.example.com:8443',
     );
@@ -928,49 +958,50 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(normalizeApiOrigin('http://remote.example.com/api')).toBeNull();
     expect(normalizeApiOrigin('')).toBeNull();
 
-    expect(toChromeOriginPattern('https://ocm-proxy.corp.internal:8443/api')).toBe(
-      'https://ocm-proxy.corp.internal/*',
+    expect(toChromeOriginPattern('https://ocm-api.corp.internal:8443/api')).toBe(
+      'https://ocm-api.corp.internal/*',
     );
     expect(toChromeOriginPattern('http://127.0.0.1:9000/api')).toBe('http://127.0.0.1/*');
     expect(toChromeOriginPattern('http://remote.example.com/api')).toBeNull();
     expect(toChromeOriginPattern('ftp://example.com')).toBeNull();
     expect(toChromeOriginPattern('not-a-url')).toBeNull();
 
-    expect(
-      normalizeProxyTarget({
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: ' PROXY.Example.COM ',
-        port: 1080,
-      }),
-    ).toBe('proxy.example.com:1080');
-    expect(
-      normalizeProxyTarget({ mode: 'scoped', scheme: 'HTTP', host: '   ', port: 8080 }),
-    ).toBeNull();
-    expect(normalizeProxyTarget({ mode: 'system' })).toBeNull();
-
     expect(createDefaultSecrets()).toEqual({
       apiKeyPassword: '',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
       apiOrigin: '',
-      proxyTarget: '',
     });
     expect(
       ExtensionSecretsSchema.parse({
         apiKeyPassword: 'pw',
         apiOrigin: 'https://ocm.example.com',
-        proxyTarget: 'proxy.example.com:1080',
       }).apiOrigin,
     ).toBe('https://ocm.example.com');
     expect(
       ExtensionSecretsPatchSchema.parse({ apiOrigin: 'https://ocm.example.com' }).apiOrigin,
     ).toBe('https://ocm.example.com');
 
-    // L8: reject prototype-property incident IDs; L3: strip unknown bloated server fields
-    for (const badId of ['__proto__', 'constructor', 'prototype', ' constructor ']) {
+    // M4/L8: reject all Object.prototype keys on incident IDs & groups; L3/L4: strip unknown bloated server fields
+    for (const badId of [
+      '__proto__',
+      'constructor',
+      'prototype',
+      ' constructor ',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+    ]) {
+      expect(isSafeRecordKey(badId)).toBe(false);
       expect(IncidentSchema.safeParse({ ...SAMPLE_INCIDENT, id: badId }).success).toBe(false);
+      expect(OcmGroupSchema.safeParse({ id: badId, name: 'valid-group' }).success).toBe(false);
+      expect(OcmGroupSchema.safeParse({ id: 'g-1', name: badId }).success).toBe(false);
     }
+
+    const strippedAttr = AttributeSpecSchema.parse({
+      attribute: 'priority',
+      unexpectedBlob: 'strip-me',
+    }) as Record<string, unknown>;
+    expect('unexpectedBlob' in strippedAttr).toBe(false);
+
     const strippedIncident = IncidentSchema.parse({
       ...SAMPLE_INCIDENT,
       unexpectedServerBlob: 'should-be-stripped',
@@ -1011,13 +1042,14 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     }) as Record<string, unknown>;
     expect('extraUserField' in strippedUser).toBe(false);
 
-    // M3: reject prototype-polluting keys in buildEffectiveTeamAliases
+    // M4: reject prototype-polluting & Object.prototype keys in buildEffectiveTeamAliases
     const pollutedManual = JSON.parse(
-      '{"__proto__":"bad","constructor":"bad2","prototype":"bad3","safe-id":"Safe Team"}',
+      '{"__proto__":"bad","constructor":"bad2","prototype":"bad3","toString":"bad4","safe-id":"Safe Team"}',
     ) as Record<string, string>;
     const safeAliases = buildEffectiveTeamAliases(
       [
         { id: 'constructor', name: 'prototype', label: 'Ignored Bad' },
+        { id: 'toString', name: 'valueOf', label: 'Ignored Proto' },
         { id: 'g-safe', name: 'sre', label: 'SRE' },
       ],
       pollutedManual,
@@ -1025,6 +1057,8 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(Object.hasOwn(safeAliases, '__proto__')).toBe(false);
     expect(Object.hasOwn(safeAliases, 'constructor')).toBe(false);
     expect(Object.hasOwn(safeAliases, 'prototype')).toBe(false);
+    expect(Object.hasOwn(safeAliases, 'toString')).toBe(false);
+    expect(Object.hasOwn(safeAliases, 'valueOf')).toBe(false);
     expect(safeAliases['safe-id']).toBe('Safe Team');
     expect(safeAliases['g-safe']).toBe('SRE');
 
@@ -1043,6 +1077,7 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(deriveIncidentWebUrlTemplate('http://localhost:8080/v1/')).toBe(
       'http://localhost:8080/v1/incidents/{id}',
     );
+    expect(deriveIncidentWebUrlTemplate('http://remote.example.com/api')).toBe('');
     expect(deriveIncidentWebUrlTemplate('')).toBe('');
     expect(deriveIncidentWebUrlTemplate('   ')).toBe('');
     expect(deriveIncidentWebUrlTemplate('ftp://ocm.example.com/api')).toBe('');
@@ -1059,6 +1094,11 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
         'https://ocm.example.com/api',
       ),
     ).toBe('https://web.example.com/view/INC%2F42?uuid=id%20with%20space');
+
+    // L8: remote cleartext http:// incidentWebUrlTemplate is rejected
+    expect(
+      resolveIncidentWebUrl({ id: SAMPLE_UUID }, 'http://remote.example.com/incidents/{id}'),
+    ).toBeNull();
 
     expect(
       resolveIncidentWebUrl({ id: SAMPLE_UUID }, 'https://web.example.com/view/{displayId}'),

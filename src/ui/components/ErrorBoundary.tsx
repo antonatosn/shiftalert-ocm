@@ -1,4 +1,5 @@
 import { Component, type ReactNode } from 'react';
+import { redactString } from '../../shared/redact.js';
 
 export interface ErrorBoundaryProps {
   readonly surfaceName: string;
@@ -6,7 +7,26 @@ export interface ErrorBoundaryProps {
 }
 
 interface ErrorBoundaryState {
-  readonly error: Error | null;
+  readonly hasError: boolean;
+  readonly error: unknown;
+}
+
+function formatSafeErrorMessage(error: unknown): string {
+  let raw = '';
+  if (error instanceof Error && typeof error.message === 'string') {
+    raw = error.message;
+  } else if (typeof error === 'string') {
+    raw = error;
+  } else if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof (error as { readonly message?: unknown }).message === 'string'
+  ) {
+    raw = (error as { readonly message: string }).message;
+  }
+  const trimmed = redactString(raw).trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 400) : 'Unexpected UI error';
 }
 
 /**
@@ -14,10 +34,10 @@ interface ErrorBoundaryState {
  * Catches uncaught render errors and exposes bounded recovery actions.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  public override state: ErrorBoundaryState = { error: null };
+  public override state: ErrorBoundaryState = { hasError: false, error: null };
 
-  public static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { error };
+  public static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { hasError: true, error };
   }
 
   private readonly handleReload = (): void => {
@@ -27,17 +47,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private readonly handleTryAgain = (): void => {
-    this.setState({ error: null });
+    this.setState({ hasError: false, error: null });
   };
 
   public override render(): ReactNode {
-    const { error } = this.state;
+    const { hasError, error } = this.state;
     const { surfaceName, children } = this.props;
-    if (error === null) {
+    if (!hasError) {
       return children;
     }
 
-    const message = error.message.trim().length > 0 ? error.message.trim() : 'Unexpected UI error';
+    const message = formatSafeErrorMessage(error);
 
     return (
       <div

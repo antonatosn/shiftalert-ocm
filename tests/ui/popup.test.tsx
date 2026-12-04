@@ -21,11 +21,11 @@ import { HighlightText } from '../../src/ui/components/HighlightText.js';
 import {
   buildIncidentWebUrl,
   deriveServiceSlug,
+  describeExternalLink,
   formatAckMetadata,
   formatCompactAge,
   formatDurationSeconds,
   formatEscalationLabel,
-  formatProxyModeTag,
   getOwnRecordValue,
   openExternalUrl,
   resolveTeamDisplay,
@@ -47,11 +47,10 @@ function createRuntimeState(overrides?: {
     config: {
       ...baseConfig,
       shiftLabel: 'Primary until Tue 09:00 UTC',
-      proxyConfig: { mode: 'scoped', scheme: 'SOCKS5', host: 'proxy.corp.internal', port: 1080 },
       teamAliases: { 'team-pay-uuid': 'Payments SRE' },
       ...overrides?.config,
     },
-    hasSecrets: { apiKeyPassword: true, proxyPassword: false },
+    hasSecrets: { apiKeyPassword: true },
     incidentsById: overrides?.incidentsById ?? {},
     watchdog: {
       ...createDefaultWatchdogState(),
@@ -278,9 +277,16 @@ describe('PopupApp & shared triage components', () => {
       ).toBe("Ack'd");
     }
 
-    expect(formatProxyModeTag({ mode: 'system' })).toBe('SYS');
-    expect(formatProxyModeTag({ mode: 'pac_url', pacUrl: 'https://a/b.pac' })).toBe('PAC');
-    expect(formatProxyModeTag({ mode: 'reverse' })).toBe('RELAY');
+    expect(
+      describeExternalLink('https://ocm.example.com/incidents/1', 'https://ocm.example.com/api'),
+    ).toEqual({ hostname: 'ocm.example.com', isCrossOrigin: false });
+    expect(
+      describeExternalLink('https://runbooks.other.example/doc', 'https://ocm.example.com/api'),
+    ).toEqual({ hostname: 'runbooks.other.example', isCrossOrigin: true });
+    expect(describeExternalLink('not-a-url', 'https://ocm.example.com/api')).toEqual({
+      hostname: '',
+      isCrossOrigin: false,
+    });
     expect(sanitizeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(sanitizeExternalUrl('not a url')).toBeUndefined();
     expect(sanitizeExternalUrl('https://ocm.example.com/inc/1')).toBe(
@@ -332,7 +338,7 @@ describe('PopupApp & shared triage components', () => {
     );
 
     expect(document.documentElement.dataset['theme']).toBe('dark');
-    expect(screen.getByText('SOCKS5 · 11s')).toBeInTheDocument();
+    expect(screen.getByText('Sync 11s')).toBeInTheDocument();
     expect(screen.getByText('TRIGGERED (2)')).toBeInTheDocument();
     expect(screen.getByText('ACKNOWLEDGED (1)')).toBeInTheDocument();
     expect(screen.queryByText('INC-94700')).not.toBeInTheDocument();
@@ -656,15 +662,13 @@ describe('PopupApp & shared triage components', () => {
     await user.click(screen.getByRole('button', { name: 'Go On-Call' }));
     expect(toggleShiftReq).toHaveBeenCalledWith({ type: 'TOGGLE_SHIFT_STATUS', onDuty: true });
 
-    // 3. Watchdog Error Strips across categories (proxy_auth, proxy_unreachable, auth_error, filter_syntax, offline)
+    // 3. Watchdog Error Strips across categories (auth_error, filter_syntax, offline)
     const watchdogCases: readonly [
       ExtensionRuntimeState['watchdog']['status'],
       ExtensionRuntimeState['watchdog']['lastErrorCategory'],
       string,
       string,
     ][] = [
-      ['degraded', 'proxy_auth', 'Fix Proxy →', '#proxy'],
-      ['degraded', 'proxy_unreachable', 'Fix Proxy →', '#proxy'],
       ['auth_error', 'auth', 'Fix Auth →', '#connection'],
       ['degraded', 'filter_syntax', 'Fix Filter →', '#filters'],
       ['offline', 'network', 'Diagnostics →', '#diagnostics'],
@@ -1081,5 +1085,22 @@ describe('PopupApp & shared triage components', () => {
     await user.click(screen.getByRole('button', { name: 'Try Again' }));
     expect(screen.queryByTestId('app-error-boundary')).not.toBeInTheDocument();
     expect(screen.getByTestId('recovered-child')).toHaveTextContent('Recovered Popup');
+  });
+
+  it('redacts sensitive tokens and handles non-Error thrown values safely in ErrorBoundary (L9)', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    function ThrowSecretString(): never {
+      // eslint-disable-next-line @typescript-eslint/only-throw-error
+      throw 'Crash with Basic dXNlcjpzZWNyZXQ= and Bearer tok_123456';
+    }
+    render(
+      <ErrorBoundary surfaceName="Secret Safe Surface">
+        <ThrowSecretString />
+      </ErrorBoundary>,
+    );
+    const fallback = screen.getByTestId('app-error-boundary');
+    expect(fallback).toHaveTextContent('[REDACTED]');
+    expect(fallback).not.toHaveTextContent('dXNlcjpzZWNyZXQ=');
+    expect(fallback).not.toHaveTextContent('tok_123456');
   });
 });

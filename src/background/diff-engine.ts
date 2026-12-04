@@ -1,4 +1,5 @@
 import { evaluateRules, type RuleGroup } from '../shared/rule-engine.js';
+import { getOwnRecordValue, isSafeRecordKey } from '../shared/schemas.js';
 import { getPriorityAlertSetting } from '../shared/types.js';
 import type {
   AlertRule,
@@ -134,22 +135,6 @@ function getHigherPriority(a: Priority | null, b: Priority): Priority {
     return b;
   }
   return b < a ? b : a;
-}
-
-const DANGEROUS_RECORD_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
-
-function isSafeRecordKey(key: string): boolean {
-  return key.length > 0 && !DANGEROUS_RECORD_KEYS.has(key);
-}
-
-function getOwnRecordValue<T>(
-  record: Readonly<Record<string, T>> | undefined,
-  key: string,
-): T | undefined {
-  if (record === undefined || !isSafeRecordKey(key) || !Object.hasOwn(record, key)) {
-    return undefined;
-  }
-  return record[key];
 }
 
 function pruneResolvedRecords(

@@ -4,7 +4,6 @@ import {
   validateFilterExpression,
 } from '../../src/shared/filter-validator.js';
 import { searchIncidents } from '../../src/shared/fuzzy-search.js';
-import { generateScopedPacScript } from '../../src/shared/pac-generator.js';
 import {
   evaluateAllMatchingRules,
   evaluateCondition,
@@ -25,7 +24,6 @@ import type {
   AttributeSpec as SharedAttributeSpec,
   Event as SharedEvent,
   Incident as SharedIncident,
-  ProxyScheme as SharedProxyScheme,
 } from '../../src/shared/types.js';
 
 const BASE_INCIDENT: RuleIncidentLike = {
@@ -529,7 +527,6 @@ describe('evaluateRuleGroup & evaluateRules', () => {
     const sharedSpecs: readonly SharedAttributeSpec[] = [
       { name: 'state', attribute: 'state', type: 'string', operators: ['==', '!='] },
     ];
-    const scheme: SharedProxyScheme = 'SOCKS5';
 
     expect(evaluateRules(sharedIncident, sharedRules, { events: [sharedEvent] }).matched).toBe(
       true,
@@ -545,14 +542,6 @@ describe('evaluateRuleGroup & evaluateRules', () => {
         eventsByIncidentId: { [sharedIncident.id]: [sharedEvent] },
       })[0]?.item.id,
     ).toBe(sharedIncident.id);
-    expect(
-      generateScopedPacScript({
-        scheme,
-        proxyHost: '127.0.0.1',
-        proxyPort: 1080,
-        targetHosts: ['ocm.example.com'],
-      }).proxyDirective,
-    ).toBe('SOCKS5 127.0.0.1:1080');
   });
 
   it('safely handles prototype-property team names and severity strings without crashing (M3)', () => {
@@ -593,28 +582,24 @@ describe('evaluateRuleGroup & evaluateRules', () => {
     ).toBe(false);
   });
 
-  it('guards against ReDoS patterns, bounds input length, and caches compiled regexes (L2)', () => {
+  it('evaluates regex rules in linear time via re2js, rejects unsupported/excessive patterns, bounds input length, and caches compiled regexes (M3/L9)', () => {
     expect(MAX_REGEX_PATTERN_LENGTH).toBe(200);
     expect(MAX_REGEX_INPUT_LENGTH).toBe(2000);
     expect(MAX_REGEX_CACHE_ENTRIES).toBe(256);
 
-    // Unsafe patterns must be rejected.
+    // Unsupported, oversized, syntax-invalid, or excessive repeat-expansion patterns must be rejected.
     expect(isSafeRegexPattern('')).toBe(false);
     expect(isSafeRegexPattern('a'.repeat(MAX_REGEX_PATTERN_LENGTH + 1))).toBe(false);
-    expect(isSafeRegexPattern('(a+)+$')).toBe(false);
-    expect(isSafeRegexPattern('(\\w+)+')).toBe(false);
-    expect(isSafeRegexPattern('(a*)*')).toBe(false);
-    expect(isSafeRegexPattern('(a|aa)+')).toBe(false);
-    expect(isSafeRegexPattern('([a-z]+){2,}')).toBe(false);
-    expect(isSafeRegexPattern('((a+)b)*')).toBe(false);
-    expect(isSafeRegexPattern('.*.*')).toBe(false);
-    expect(isSafeRegexPattern('.+.+')).toBe(false);
-    expect(isSafeRegexPattern('.*.{2,}')).toBe(false);
-    expect(isSafeRegexPattern('a++')).toBe(false);
-    expect(isSafeRegexPattern('a{1,2}+')).toBe(false);
     expect(isSafeRegexPattern('(foo)\\1')).toBe(false);
     expect(isSafeRegexPattern('\\k<name>')).toBe(false);
+    expect(isSafeRegexPattern('(?=foo)bar')).toBe(false);
+    expect(isSafeRegexPattern('(?<=foo)bar')).toBe(false);
     expect(isSafeRegexPattern('abc\\')).toBe(false);
+    expect(isSafeRegexPattern('[]|abc')).toBe(false);
+    expect(isSafeRegexPattern('[^]|abc')).toBe(false);
+    expect(isSafeRegexPattern('a{51}')).toBe(false);
+    expect(isSafeRegexPattern('a{1,100}')).toBe(false);
+    expect(isSafeRegexPattern('(a{20}){20}')).toBe(false);
 
     // Safe SRE patterns must pass.
     expect(isSafeRegexPattern('^prod-(checkout|billing)-[0-9]+$')).toBe(true);
@@ -634,16 +619,45 @@ describe('evaluateRuleGroup & evaluateRules', () => {
       ),
     ).toBe(true);
 
-    // Pathological ReDoS patterns evaluate to false safely without hanging.
+    // Historically catastrophic exponential & polynomial ReDoS patterns run in linear time via RE2JS
+    // (or are rejected cleanly) without hanging on MAX_REGEX_INPUT_LENGTH inputs.
     const adversarial: RuleIncidentLike = {
       ...BASE_INCIDENT,
-      summary: `${'a'.repeat(80)}!`,
+      summary: `${'a'.repeat(MAX_REGEX_INPUT_LENGTH - 1)}!`,
     };
-    for (const evil of ['(a+)+$', '(\\w+)+', '(a|aa)+', 'a'.repeat(201)]) {
-      expect(
-        evaluateCondition(adversarial, { field: 'summary', operator: 'regex', value: evil }),
-      ).toBe(false);
+    const redosPayloads = [
+      ['(', 'a+', ')+$'].join(''),
+      ['((', 'a|aa', '))+$'].join(''),
+      ['[]|', '(', 'a+', ')+$'].join(''),
+      ['[^]|', '(', 'a+', ')+$'].join(''),
+      'a+a+a+a+a+a+b',
+      '[a-z]+[a-z]+[a-z]+[a-z]+!',
+      '(.+)(.+)(.+)(.+)(.+)!',
+      '\\\\.*\\\\.*',
+      'a'.repeat(MAX_REGEX_PATTERN_LENGTH + 50),
+    ];
+    const startMs = Date.now();
+    for (const payload of redosPayloads) {
+      expect(() =>
+        evaluateCondition(adversarial, { field: 'summary', operator: 'regex', value: payload }),
+      ).not.toThrow();
     }
+    expect(Date.now() - startMs).toBeLessThan(1000);
+    // Specifically assert non-matching exponential payload evaluates to false quickly
+    expect(
+      evaluateCondition(adversarial, {
+        field: 'summary',
+        operator: 'regex',
+        value: ['((', 'a|aa', '))+$'].join(''),
+      }),
+    ).toBe(false);
+    // And matching input evaluates accurately in linear time
+    expect(
+      evaluateCondition(
+        { ...BASE_INCIDENT, summary: 'aaaa' },
+        { field: 'summary', operator: 'regex', value: ['((', 'a|aa', '))+$'].join('') },
+      ),
+    ).toBe(true);
 
     // Input length is bounded to MAX_REGEX_INPUT_LENGTH.
     const longIncident: RuleIncidentLike = {

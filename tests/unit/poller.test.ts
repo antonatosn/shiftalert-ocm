@@ -11,7 +11,6 @@ import {
   POLL_ALARM_NAME,
   USERS_FORBIDDEN_MESSAGE,
 } from '../../src/background/poller.js';
-import { createProxyManager } from '../../src/background/proxy-manager.js';
 import type {
   ChromeActionAdapter,
   ChromeAdapters,
@@ -19,7 +18,6 @@ import type {
   ChromeNotificationsAdapter,
   ChromeOffscreenAdapter,
   ChromePermissionsAdapter,
-  ChromeProxyAdapter,
   ChromeRuntimeAdapter,
   ChromeStorageAreaAdapter,
   ChromeTabsAdapter,
@@ -139,17 +137,6 @@ function createPollerHarness(fetchFn: HttpClient['fetch'], initialNowMs = 1_764_
       getAll: alarmGetAll,
       clear: alarmClear,
     },
-    proxy: {
-      getSettings: vi.fn<ChromeProxyAdapter['getSettings']>(() =>
-        Promise.resolve({
-          levelOfControl: 'controllable_by_this_extension',
-          value: {},
-        }),
-      ),
-      setPacScript: vi.fn<ChromeProxyAdapter['setPacScript']>(() => Promise.resolve()),
-      setPacUrl: vi.fn<ChromeProxyAdapter['setPacUrl']>(() => Promise.resolve()),
-      clear: vi.fn<ChromeProxyAdapter['clear']>(() => Promise.resolve()),
-    },
     notifications: {
       create: notifCreate,
       update: notifUpdate,
@@ -216,13 +203,11 @@ function createPollerHarness(fetchFn: HttpClient['fetch'], initialNowMs = 1_764_
 
   const storage = createStorageRepository(adapters.storage);
   const apiClient = createOcmApiClient(adapters.http, { now: () => nowMs });
-  const proxyManager = createProxyManager(adapters, storage, () => nowMs);
   const alertManager = createAlertManager(adapters, storage, () => nowMs);
   const poller = createPollerController({
     adapters,
     storage,
     apiClient,
-    proxyManager,
     alertManager,
     now: () => nowMs,
   });
@@ -302,8 +287,7 @@ describe('poller', () => {
     });
     await h.storage.saveSecrets({
       apiKeyPassword: 'super-secret-password',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     await h.poller.initialize();
@@ -395,8 +379,7 @@ describe('poller', () => {
     });
     await h.storage.saveSecrets({
       apiKeyPassword: 'super-secret-password',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     const fail1 = await h.poller.pollNow();
@@ -468,17 +451,14 @@ describe('poller', () => {
 
     await h.poller.updateSecrets({
       apiKeyPassword: 'new-password',
-      proxyPassword: 'proxy-password',
-      reverseProxyHeaders: { 'X-Gateway': 'token' },
     });
-    const proxyDiag = await h.poller.testProxy({ mode: 'system' });
-    expect(proxyDiag.ok).toBe(true);
     const cfgUpdate = await h.poller.updateConfig({
       ...createDefaultConfig(),
       apiBaseUrl: 'https://ocm.example.com/api',
       pollIntervalSeconds: 60,
     });
     expect(cfgUpdate.config.pollIntervalSeconds).toBe(60);
+    expect(cfgUpdate.hasSecrets).toEqual({ apiKeyPassword: true });
 
     const overrideDiag = await h.poller.testConnection(
       {
@@ -539,8 +519,7 @@ describe('poller', () => {
     });
     await h.storage.saveSecrets({
       apiKeyPassword: 'secret',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     // Initialize starts 30s MV3 alarm floor AND 5000ms offscreen fast poll
@@ -741,8 +720,7 @@ describe('poller', () => {
     });
     await h.storage.saveSecrets({
       apiKeyPassword: 'group-secret-pw',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     // 1. Initial 200 sync
@@ -912,8 +890,7 @@ describe('poller', () => {
     await h.storage.saveConfig(baseCfg);
     await h.storage.saveSecrets({
       apiKeyPassword: 'secret-1',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     // 1. Initial poll auto-syncs /groups/v1 BEFORE diff engine so Payments GUID resolves immediately
@@ -964,9 +941,6 @@ describe('poller', () => {
 
     // 7. Unrelated config change keeps 'forbidden'; credential/URL change resets to 'idle'
     await h.poller.updateConfig({ ...baseCfg, pollIntervalSeconds: 60 });
-    expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
-
-    await h.poller.updateSecrets({ proxyPassword: 'only-proxy-changed' });
     expect((await h.storage.getCachedGroups()).status).toBe('forbidden');
 
     await h.poller.updateSecrets({ apiKeyPassword: 'secret-2' });
@@ -1094,8 +1068,7 @@ describe('poller', () => {
     await h.storage.saveConfig(baseCfg);
     await h.storage.saveSecrets({
       apiKeyPassword: 'ack-secret-pw',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     // 1. syncUsers across 200 -> 403 -> 500 preserving previously synced users
@@ -1422,8 +1395,7 @@ describe('poller', () => {
     await h.storage.saveConfig(baseCfg);
     await h.storage.saveSecrets({
       apiKeyPassword: 'curr-user-pw',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiOrigin: 'https://ocm.example.com',
     });
 
     // 1. testConnection() best-effort syncs users when status !== 'forbidden'
@@ -1508,7 +1480,7 @@ describe('poller', () => {
     expect((await h.storage.getCachedUsers()).status).toBe('idle');
   });
 
-  it('binds secrets to API origin & proxy target, clears secrets on endpoint changes, and isolates testConnection overrides (H1, M1)', async () => {
+  it('binds secrets to API origin, migrates legacy secrets on initialize, clears before saving on origin/storage switches, rejects unbound saves, and handles prototype keys safely (M1, M4)', async () => {
     const fetchMock = vi.fn<HttpClient['fetch']>((_url, init) => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
       if (headers['Authorization']?.includes('Basic ') === true) {
@@ -1520,34 +1492,31 @@ describe('poller', () => {
     });
     const h = createPollerHarness(fetchMock);
 
-    const scopedCfg = {
+    const baseCfg = {
       ...createDefaultConfig(),
       apiBaseUrl: 'https://ocm.example.com/api',
       apiKeyName: 'john.doe@example.com',
-      proxyConfig: {
-        mode: 'scoped' as const,
-        scheme: 'HTTP' as const,
-        host: 'proxy-a.internal',
-        port: 3128,
-        username: 'proxy-user',
-      },
     };
-    await h.storage.saveConfig(scopedCfg);
+    await h.storage.saveConfig(baseCfg);
 
-    // 1. updateSecrets automatically binds apiOrigin & proxyTarget
+    // 1. initialize() runs migrateLegacyStorage to backfill apiOrigin for pre-v1.0.2 upgrades
+    await h.storage.saveSecrets({ apiKeyPassword: 'legacy-upgrade-pw', apiOrigin: '' });
+    await h.poller.initialize();
+    const migrated = await h.storage.getSecrets();
+    expect(migrated.apiKeyPassword).toBe('legacy-upgrade-pw');
+    expect(migrated.apiOrigin).toBe('https://ocm.example.com');
+
+    // 2. updateSecrets automatically binds apiOrigin
     await h.poller.updateSecrets({
       apiKeyPassword: 'saved-api-password',
-      proxyPassword: 'saved-proxy-password',
-      reverseProxyHeaders: { 'X-Relay-Secret': 'relay-secret' },
     });
     const boundSecrets = await h.storage.getSecrets();
     expect(boundSecrets.apiOrigin).toBe('https://ocm.example.com');
-    expect(boundSecrets.proxyTarget).toBe('proxy-a.internal:3128');
 
-    // 2. testConnection override targeting another API origin NEVER sends stored API password or reverseProxyHeaders
+    // 3. testConnection override targeting another API origin NEVER sends stored API password
     fetchMock.mockClear();
     const isolatedDiag = await h.poller.testConnection({
-      ...scopedCfg,
+      ...baseCfg,
       apiBaseUrl: 'https://evil-override.example/api',
     });
     expect(isolatedDiag.ok).toBe(true);
@@ -1555,13 +1524,12 @@ describe('poller', () => {
     for (const call of fetchMock.mock.calls) {
       const callHeaders = (call[1]?.headers ?? {}) as Record<string, string>;
       expect(callHeaders['Authorization']).toBe(`Basic ${btoa('john.doe@example.com:')}`);
-      expect(callHeaders['X-Relay-Secret']).toBeUndefined();
     }
 
-    // 3. Explicit secretsOverride with different origin binds only the override secret for that probe without mutating storage
+    // 4. Explicit secretsOverride with different origin binds only the override secret without mutating storage
     fetchMock.mockClear();
     await h.poller.testConnection(
-      { ...scopedCfg, apiBaseUrl: 'https://other-ocm.example/api' },
+      { ...baseCfg, apiBaseUrl: 'https://other-ocm.example/api' },
       { apiKeyPassword: 'probe-only-password' },
     );
     const probeHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
@@ -1570,43 +1538,39 @@ describe('poller', () => {
     );
     expect((await h.storage.getSecrets()).apiKeyPassword).toBe('saved-api-password');
 
-    // 4. Changing API origin clears API secrets + apiOrigin while leaving proxy secrets intact
+    // 5. Simultaneous API origin change + sessionOnlySecrets toggle clears secrets from BOTH areas and reports hasSecrets: false
+    const originFlipResult = await h.poller.updateConfig({
+      ...baseCfg,
+      apiBaseUrl: 'https://ocm-eu.example.com/api',
+      sessionOnlySecrets: true,
+    });
+    expect(originFlipResult.hasSecrets).toEqual({ apiKeyPassword: false });
+    expect((await h.storage.getSecrets(false)).apiKeyPassword).toBe('');
+    expect((await h.storage.getSecrets(true)).apiKeyPassword).toBe('');
+
+    // 6. Saving a non-empty password while API Base URL is blank fails closed instead of writing an unbound secret
     await h.poller.updateConfig({
-      ...scopedCfg,
+      ...baseCfg,
+      apiBaseUrl: '',
+      sessionOnlySecrets: false,
+    });
+    await expect(h.poller.updateSecrets({ apiKeyPassword: 'unbound-secret' })).rejects.toThrow(
+      /valid API Base URL/i,
+    );
+    expect((await h.storage.getSecrets(false)).apiKeyPassword).toBe('');
+
+    // 7. Clearing secrets via updateSecrets resets bindings cleanly
+    await h.poller.updateConfig({
+      ...baseCfg,
       apiBaseUrl: 'https://ocm-eu.example.com/api',
     });
-    const afterApiChange = await h.storage.getSecrets();
-    expect(afterApiChange.apiKeyPassword).toBe('');
-    expect(afterApiChange.reverseProxyHeaders).toEqual({});
-    expect(afterApiChange.apiOrigin).toBe('');
-    expect(afterApiChange.proxyPassword).toBe('saved-proxy-password');
-    expect(afterApiChange.proxyTarget).toBe('proxy-a.internal:3128');
-
-    // 5. Changing proxy target clears proxyPassword + proxyTarget
-    await h.poller.updateConfig({
-      ...scopedCfg,
-      apiBaseUrl: 'https://ocm-eu.example.com/api',
-      proxyConfig: {
-        mode: 'scoped',
-        scheme: 'HTTP',
-        host: 'proxy-b.internal',
-        port: 8080,
-        username: 'proxy-user',
-      },
-    });
-    const afterProxyChange = await h.storage.getSecrets();
-    expect(afterProxyChange.proxyPassword).toBe('');
-    expect(afterProxyChange.proxyTarget).toBe('');
-
-    // 6. Clearing secrets via updateSecrets resets bindings cleanly
-    await h.poller.updateSecrets({
-      apiKeyPassword: 'new-api-password',
-      proxyPassword: 'new-proxy-password',
-    });
+    await h.poller.updateSecrets({ apiKeyPassword: 'new-api-password' });
     expect((await h.storage.getSecrets()).apiOrigin).toBe('https://ocm-eu.example.com');
-    expect((await h.storage.getSecrets()).proxyTarget).toBe('proxy-b.internal:8080');
-    await h.poller.updateSecrets({ apiKeyPassword: '', proxyPassword: '' });
+    await h.poller.updateSecrets({ apiKeyPassword: '' });
     expect((await h.storage.getSecrets()).apiOrigin).toBe('');
-    expect((await h.storage.getSecrets()).proxyTarget).toBe('');
+
+    // 8. M4: prototype-key incident IDs ("toString", "constructor") do not hit Object.prototype methods
+    await expect(h.poller.ackIncident('toString')).rejects.toThrow('not found');
+    await expect(h.poller.addIncidentNote('constructor', 'note')).rejects.toThrow('does not exist');
   });
 });

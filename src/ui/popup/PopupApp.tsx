@@ -19,7 +19,6 @@ import type {
 import {
   buildIncidentWebUrl,
   formatCompactAge,
-  formatProxyModeTag,
   getChromeApi,
   getOwnRecordValue,
   IncidentRow,
@@ -61,24 +60,6 @@ function getWatchdogBannerMeta(watchdog: WatchdogState, nowMs: number): Watchdog
       : (watchdog.lastErrorMessage ?? 'Check extension settings');
 
   const category: ErrorCategory | null = watchdog.lastErrorCategory;
-  if (category === 'proxy_auth') {
-    return {
-      shortTag: '407 Err',
-      summary: `Proxy 407 · ${lastSync}`,
-      actionLabel: 'Fix Proxy →',
-      targetHash: '#proxy',
-      isAuthError: false,
-    };
-  }
-  if (category === 'proxy_unreachable') {
-    return {
-      shortTag: 'Proxy Err',
-      summary: `Proxy unreachable · ${lastSync}`,
-      actionLabel: 'Fix Proxy →',
-      targetHash: '#proxy',
-      isAuthError: false,
-    };
-  }
   if (watchdog.status === 'auth_error' || category === 'auth') {
     return {
       shortTag: '401 Err',
@@ -504,12 +485,11 @@ export function PopupApp({
     if (runtimeState === null) {
       return 'Offline';
     }
-    const proxyTag = formatProxyModeTag(runtimeState.config.proxyConfig);
     const age = formatCompactAge(
       runtimeState.watchdog.lastSuccessAt ?? runtimeState.watchdog.lastAttemptAt,
       nowMs,
     );
-    return `${proxyTag} · ${age}`;
+    return `Sync ${age}`;
   }, [isSyncing, watchdogMeta, runtimeState, nowMs]);
 
   const onDuty = runtimeState?.config.onDuty ?? true;
@@ -573,7 +553,7 @@ export function PopupApp({
         <span
           className="font-mono-ops text-xs shrink-0"
           style={{ color: watchdogMeta !== null ? 'var(--ext-warn)' : 'var(--ext-muted)' }}
-          title="Active proxy and last sync age"
+          title="Last sync age"
         >
           {syncReadout}
         </span>

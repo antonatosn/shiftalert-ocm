@@ -1,3 +1,4 @@
+import { isSafeRecordKey } from './schemas.js';
 import type {
   ExtensionConfig,
   ExtensionSecrets,
@@ -89,6 +90,9 @@ function redactNode(
 
   const result: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
+    if (!isSafeRecordKey(key)) {
+      continue;
+    }
     if (redactAllChildren || isSensitiveKey(key)) {
       if (typeof entry === 'string') {
         result[key] = entry.length > 0 ? REDACTED_VALUE : '';
@@ -120,6 +124,7 @@ export function redactObject(value: unknown, extraSecrets: readonly string[] = [
 export interface DiagnosticsExportInput {
   readonly config: ExtensionConfig;
   readonly secrets?: ExtensionSecrets | undefined;
+  readonly extraSecrets?: readonly string[] | undefined;
   readonly watchdog: WatchdogState;
   readonly notificationHealth?: NotificationHealth | undefined;
   readonly pollLogs: readonly PollLogEntry[];
@@ -136,8 +141,6 @@ export interface RedactedDiagnosticsExport {
   readonly config: unknown;
   readonly secretsSummary: {
     readonly apiKeyPasswordConfigured: boolean;
-    readonly proxyPasswordConfigured: boolean;
-    readonly reverseProxyHeaderNames: readonly string[];
   };
   readonly watchdog: unknown;
   readonly notificationHealth?: unknown;
@@ -161,16 +164,13 @@ export function buildRedactedDiagnosticsExport(
   if (input.config.apiKeyName.trim().length > 0) {
     extraSecrets.push(input.config.apiKeyName.trim());
   }
-  if (input.secrets !== undefined) {
-    if (input.secrets.apiKeyPassword.length > 0) {
-      extraSecrets.push(input.secrets.apiKeyPassword);
-    }
-    if (input.secrets.proxyPassword.length > 0) {
-      extraSecrets.push(input.secrets.proxyPassword);
-    }
-    for (const headerVal of Object.values(input.secrets.reverseProxyHeaders)) {
-      if (headerVal.length > 0) {
-        extraSecrets.push(headerVal);
+  if (input.secrets !== undefined && input.secrets.apiKeyPassword.length > 0) {
+    extraSecrets.push(input.secrets.apiKeyPassword);
+  }
+  if (input.extraSecrets !== undefined) {
+    for (const secret of input.extraSecrets) {
+      if (secret.length > 0) {
+        extraSecrets.push(secret);
       }
     }
   }
@@ -180,8 +180,6 @@ export function buildRedactedDiagnosticsExport(
     config: redactObject(input.config, extraSecrets),
     secretsSummary: {
       apiKeyPasswordConfigured: (input.secrets?.apiKeyPassword.length ?? 0) > 0,
-      proxyPasswordConfigured: (input.secrets?.proxyPassword.length ?? 0) > 0,
-      reverseProxyHeaderNames: Object.keys(input.secrets?.reverseProxyHeaders ?? {}),
     },
     watchdog: redactObject(input.watchdog, extraSecrets),
     ...(input.notificationHealth !== undefined

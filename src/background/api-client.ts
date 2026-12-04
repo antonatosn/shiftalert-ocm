@@ -1,4 +1,4 @@
-import { redactString } from '../shared/redact.js';
+import { redactObject, redactString } from '../shared/redact.js';
 import type { HttpClient } from '../shared/chrome-adapters.js';
 import {
   buildServerQueryParams,
@@ -14,7 +14,7 @@ import {
   IncidentSchema,
   IncidentUpdatePayloadSchema,
   isAllowedApiUrl,
-  isLoopbackHostname,
+  isSafeRecordKey,
   normalizeApiOrigin,
   OcmGroupSchema,
   parseIncidentV1Response,
@@ -35,8 +35,6 @@ import type {
   IncidentUpdatePayload,
   OcmGroup,
   OcmUserSummary,
-  ProxyControlLevel,
-  ProxyMode,
   TimelineEntry,
 } from '../shared/types.js';
 
@@ -107,7 +105,6 @@ export interface QueryIncidentsOptions {
   readonly pageSize?: number | undefined;
   readonly maxPages?: number | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly allowAuthorizationOverride?: boolean | undefined;
   readonly validators?: QueryValidators | undefined;
 }
 
@@ -131,10 +128,6 @@ export interface ConnectionDiagnosticsOutput {
   readonly eventAttributes?: readonly AttributeSpec[] | undefined;
 }
 
-export interface RequestHeaderOptions {
-  readonly allowAuthorizationOverride?: boolean | undefined;
-}
-
 export interface OcmApiClient {
   queryIncidents(
     config: ExtensionConfig,
@@ -145,40 +138,34 @@ export interface OcmApiClient {
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly AttributeSpec[]>;
   fetchEventAttributes(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly AttributeSpec[]>;
   fetchIncidentById(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<Incident>;
   fetchIncidentEvents(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly Event[]>;
   fetchIncidentTimeline(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly TimelineEntry[]>;
   fetchGroups(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly OcmGroup[]>;
   fetchGroupByIdentifier(
     config: ExtensionConfig,
@@ -186,7 +173,6 @@ export interface OcmApiClient {
     query: string,
     byId: boolean,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<OcmGroup | null>;
   updateIncident(
     config: ExtensionConfig,
@@ -194,22 +180,18 @@ export interface OcmApiClient {
     incidentId: string,
     payload: IncidentUpdatePayload,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<Incident | null>;
   fetchUsers(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     groupId?: boolean,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly OcmUserSummary[]>;
   testConnection(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     options?: {
       readonly signal?: AbortSignal | undefined;
-      readonly proxyControlStatus?: ProxyControlLevel | undefined;
-      readonly allowAuthorizationOverride?: boolean | undefined;
     },
   ): Promise<ConnectionDiagnosticsOutput>;
 }
@@ -227,55 +209,23 @@ export function encodeBasicAuthHeader(username: string, password: string): strin
 }
 
 /**
- * Resolves the effective IBM OCM API base URL, honoring reverse-proxy custom base URLs when active.
+ * Resolves the normalized IBM OCM API base URL with trailing slashes removed.
  */
 export function resolveEffectiveApiBaseUrl(config: ExtensionConfig): string {
-  const raw =
-    config.proxyConfig.mode === 'reverse' &&
-    config.proxyConfig.customBaseUrl !== undefined &&
-    config.proxyConfig.customBaseUrl.trim().length > 0
-      ? config.proxyConfig.customBaseUrl
-      : config.apiBaseUrl;
-  return raw.trim().replace(/\/+$/, '');
+  return config.apiBaseUrl.trim().replace(/\/+$/, '');
 }
 
 /**
- * Builds request headers for IBM OCM requests. Custom reverse-proxy headers never overwrite the
- * IBM `Authorization` Basic auth header unless `allowAuthorizationOverride` is explicitly enabled.
+ * Builds standard JSON + HTTP Basic Auth request headers for IBM OCM requests.
  */
 export function buildRequestHeaders(
   config: ExtensionConfig,
   secrets: ExtensionSecrets,
-  options?: RequestHeaderOptions,
 ): Record<string, string> {
-  const headers: Record<string, string> = {
+  return {
     Accept: 'application/json',
+    Authorization: encodeBasicAuthHeader(config.apiKeyName, secrets.apiKeyPassword),
   };
-
-  const allowAuthOverride = options?.allowAuthorizationOverride === true;
-  let hasExplicitCustomAuth = false;
-
-  if (config.proxyConfig.mode === 'reverse') {
-    for (const [rawKey, rawValue] of Object.entries(secrets.reverseProxyHeaders)) {
-      const key = rawKey.trim();
-      if (key.length === 0) {
-        continue;
-      }
-      if (key.toLowerCase() === 'authorization') {
-        if (!allowAuthOverride) {
-          continue;
-        }
-        hasExplicitCustomAuth = true;
-      }
-      headers[key] = rawValue;
-    }
-  }
-
-  if (!hasExplicitCustomAuth) {
-    headers['Authorization'] = encodeBasicAuthHeader(config.apiKeyName, secrets.apiKeyPassword);
-  }
-
-  return headers;
 }
 
 const HTTP_400_AUTH_PATTERN = /authoriz|authenticat|credential|api[\s_-]?key/i;
@@ -340,7 +290,7 @@ function parseErrorResponseBody(bodyText: string): {
       fallbackMessage = extractNestedErrorText(parsedRecord['error']);
       const withoutObjectError: Record<string, unknown> = {};
       for (const key of Object.keys(parsedRecord)) {
-        if (key !== 'error') {
+        if (key !== 'error' && isSafeRecordKey(key)) {
           withoutObjectError[key] = parsedRecord[key];
         }
       }
@@ -391,7 +341,8 @@ function formatErrorDetails(errorResponse: ErrorResponse | undefined): string | 
 }
 
 /**
- * Classifies non-2xx HTTP responses from IBM OCM or upstream proxies into `ErrorCategory`.
+ * Classifies non-2xx HTTP responses from IBM OCM into `ErrorCategory`, redacting secrets
+ * across both the formatted message and structured `errorResponse` / `errors`.
  */
 export function classifyHttpError(
   status: number,
@@ -400,15 +351,17 @@ export function classifyHttpError(
   extraSecrets: readonly string[] = [],
 ): OcmApiError {
   const { errorResponse: parsedBody, plainTextMessage } = parseErrorResponseBody(bodyText);
+  const redactedBody =
+    parsedBody !== undefined
+      ? (redactObject(parsedBody, extraSecrets) as ErrorResponse)
+      : undefined;
   const rawDetail =
-    formatErrorDetails(parsedBody) ?? plainTextMessage ?? `HTTP ${String(status)} on ${endpoint}`;
+    formatErrorDetails(redactedBody) ?? plainTextMessage ?? `HTTP ${String(status)} on ${endpoint}`;
   const detail = redactString(rawDetail, extraSecrets);
 
   let category: ErrorCategory;
   if (status === 401 || status === 403) {
     category = 'auth';
-  } else if (status === 407) {
-    category = 'proxy_auth';
   } else if (status === 400) {
     category = HTTP_400_AUTH_PATTERN.test(detail) ? 'auth' : 'filter_syntax';
   } else if (status === 422) {
@@ -426,8 +379,8 @@ export function classifyHttpError(
     category,
     httpStatus: status,
     endpoint,
-    errorResponse: parsedBody,
-    errors: parsedBody?.errors,
+    errorResponse: redactedBody,
+    errors: redactedBody?.errors,
   });
 }
 
@@ -463,7 +416,6 @@ function getErrorMessageAndCode(err: unknown): { message: string; code: string }
 export function classifyFetchException(
   err: unknown,
   endpoint: string,
-  proxyMode: ProxyMode,
   timedOut: boolean,
   extraSecrets: readonly string[] = [],
 ): OcmApiError {
@@ -477,22 +429,6 @@ export function classifyFetchException(
     timedOut ? `Request timed out on ${endpoint}` : message,
     extraSecrets,
   );
-
-  if (
-    combined.includes('407') ||
-    combined.includes('proxy_auth') ||
-    combined.includes('proxy auth') ||
-    combined.includes('err_proxy_auth')
-  ) {
-    return new OcmApiError({
-      message: safeMessage,
-      category: 'proxy_auth',
-      httpStatus: 407,
-      endpoint,
-      isTimeout: timedOut,
-      cause: err,
-    });
-  }
 
   if (
     combined.includes('err_cert') ||
@@ -523,25 +459,6 @@ export function classifyFetchException(
     });
   }
 
-  if (
-    combined.includes('proxy') ||
-    combined.includes('socks') ||
-    combined.includes('err_tunnel') ||
-    ((proxyMode === 'scoped' || proxyMode === 'pac_url') &&
-      (combined.includes('econnrefused') ||
-        combined.includes('err_connection_refused') ||
-        combined.includes('failed to fetch')))
-  ) {
-    return new OcmApiError({
-      message: safeMessage,
-      category: 'proxy_unreachable',
-      httpStatus: null,
-      endpoint,
-      isTimeout: timedOut,
-      cause: err,
-    });
-  }
-
   return new OcmApiError({
     message: safeMessage,
     category: 'network',
@@ -552,18 +469,13 @@ export function classifyFetchException(
   });
 }
 
-function collectExtraSecrets(secrets: ExtensionSecrets): string[] {
+function collectExtraSecrets(config: ExtensionConfig, secrets: ExtensionSecrets): string[] {
   const list: string[] = [];
+  if (config.apiKeyName.trim().length > 0) {
+    list.push(config.apiKeyName.trim());
+  }
   if (secrets.apiKeyPassword.length > 0) {
     list.push(secrets.apiKeyPassword);
-  }
-  if (secrets.proxyPassword.length > 0) {
-    list.push(secrets.proxyPassword);
-  }
-  for (const val of Object.values(secrets.reverseProxyHeaders)) {
-    if (val.length > 0) {
-      list.push(val);
-    }
   }
   return list;
 }
@@ -644,6 +556,37 @@ export function createOcmApiClient(
         }
       }
     }
+
+    if (response.body !== null && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let receivedBytes = 0;
+      let text = '';
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          receivedBytes += value.byteLength;
+          if (receivedBytes > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new OcmApiError({
+              message: `Response from ${endpoint} exceeded maximum size limit of ${String(MAX_RESPONSE_BYTES)} bytes.`,
+              category: 'schema',
+              httpStatus: response.status,
+              endpoint,
+            });
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        return text;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
     const bodyText = await response.text();
     const actualBytes = new TextEncoder().encode(bodyText).byteLength;
     if (actualBytes > MAX_RESPONSE_BYTES) {
@@ -677,7 +620,6 @@ export function createOcmApiClient(
     readonly endpointPath: string;
     readonly queryParams?: ServerQueryParams | undefined;
     readonly extraSearchParams?: Readonly<Record<string, string>> | undefined;
-    readonly headerOptions?: RequestHeaderOptions | undefined;
     readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
     readonly body?: string | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -693,11 +635,11 @@ export function createOcmApiClient(
       endpointPath,
       queryParams,
       extraSearchParams,
-      headerOptions,
       extraHeaders,
       body,
       signal,
     } = params;
+    const extraSecrets = collectExtraSecrets(config, secrets);
     const baseUrl = resolveEffectiveApiBaseUrl(config);
     if (baseUrl.length === 0) {
       throw new OcmApiError({
@@ -707,13 +649,11 @@ export function createOcmApiClient(
         endpoint: endpointPath,
       });
     }
-    let parsedBaseUrl: URL;
     let requestUrl: URL;
     try {
-      parsedBaseUrl = new URL(baseUrl);
       if (!isAllowedApiUrl(baseUrl)) {
         throw new OcmApiError({
-          message: `Disallowed API base URL "${baseUrl}". API URLs must use https:// (or http://localhost / http://127.0.0.1 for local testing).`,
+          message: `Disallowed API base URL "${redactString(baseUrl, extraSecrets)}". API URLs must use https:// (or http://localhost / http://127.0.0.1 for local testing).`,
           category: 'network',
           httpStatus: null,
           endpoint: endpointPath,
@@ -725,7 +665,7 @@ export function createOcmApiClient(
         throw err;
       }
       throw new OcmApiError({
-        message: `Invalid API base URL "${baseUrl}"`,
+        message: `Invalid API base URL "${redactString(baseUrl, extraSecrets)}"`,
         category: 'network',
         httpStatus: null,
         endpoint: endpointPath,
@@ -734,36 +674,22 @@ export function createOcmApiClient(
     }
 
     const targetOrigin = normalizeApiOrigin(baseUrl);
-    const hasStoredCredentials =
-      secrets.apiKeyPassword.length > 0 || Object.keys(secrets.reverseProxyHeaders).length > 0;
-    if (
-      secrets.apiOrigin.trim().length > 0 &&
-      secrets.apiOrigin !== targetOrigin &&
-      hasStoredCredentials
-    ) {
+    const hasStoredCredentials = secrets.apiKeyPassword.length > 0;
+    if (hasStoredCredentials && (targetOrigin === null || secrets.apiOrigin !== targetOrigin)) {
       throw new OcmApiError({
         message:
-          'Stored credentials are bound to a different API origin. Re-enter your API key in Options -> Connection & Shift.',
+          'Stored credentials are not bound to this API origin. Re-enter your API key in Options -> Connection & Shift.',
         category: 'auth',
         httpStatus: null,
         endpoint: endpointPath,
       });
     }
 
-    const sendsCredentials =
-      config.apiKeyName.trim().length > 0 ||
-      secrets.apiKeyPassword.length > 0 ||
-      (config.proxyConfig.mode === 'reverse' &&
-        Object.keys(secrets.reverseProxyHeaders).length > 0);
-    if (
-      hasHostPermission !== undefined &&
-      !isLoopbackHostname(parsedBaseUrl.hostname) &&
-      sendsCredentials
-    ) {
+    if (hasHostPermission !== undefined) {
       const pattern = toChromeOriginPattern(baseUrl);
       if (pattern === null || !(await hasHostPermission(pattern))) {
         throw new OcmApiError({
-          message: `Host permission is not granted for ${pattern ?? baseUrl}. Click Grant Host Access in Options -> Connection & Shift before sending credentials.`,
+          message: `Host permission is not granted for ${pattern ?? redactString(baseUrl, extraSecrets)}. Click Grant Host Access in Options -> Connection & Shift before connecting.`,
           category: 'auth',
           httpStatus: null,
           endpoint: endpointPath,
@@ -780,8 +706,7 @@ export function createOcmApiClient(
       }
     }
 
-    const extraSecrets = collectExtraSecrets(secrets);
-    const headers = buildRequestHeaders(config, secrets, headerOptions);
+    const headers = buildRequestHeaders(config, secrets);
     if (extraHeaders !== undefined) {
       for (const [key, value] of Object.entries(extraHeaders)) {
         headers[key] = value;
@@ -813,19 +738,26 @@ export function createOcmApiClient(
         method,
         headers,
         credentials: 'omit',
-        redirect: 'error',
+        redirect: 'manual',
         ...(body !== undefined ? { body } : {}),
         signal: controller.signal,
       });
+      const isRedirectStatus =
+        response.status >= 300 && response.status < 400 && response.status !== 304;
+      const isAllowedPost303 = method === 'POST' && response.status === 303;
+      if (response.type === 'opaqueredirect' || (isRedirectStatus && !isAllowedPost303)) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new OcmApiError({
+          message:
+            'Request blocked: server attempted an HTTP redirect (credentials are never forwarded across redirects).',
+          category: 'network',
+          httpStatus: response.status >= 300 && response.status < 400 ? response.status : null,
+          endpoint: endpointPath,
+        });
+      }
       return { response, extraSecrets };
     } catch (err: unknown) {
-      throw classifyFetchException(
-        err,
-        endpointPath,
-        config.proxyConfig.mode,
-        timedOut,
-        extraSecrets,
-      );
+      throw classifyFetchException(err, endpointPath, timedOut, extraSecrets);
     } finally {
       clearTimeout(timer);
       if (signal !== undefined) {
@@ -840,7 +772,6 @@ export function createOcmApiClient(
     endpointPath: string,
     queryParams?: ServerQueryParams,
     signal?: AbortSignal,
-    headerOptions?: RequestHeaderOptions,
     validators?: QueryValidators,
     extraOptions?: HttpGetExtraOptions,
   ): Promise<HttpGetOutcome> => {
@@ -859,7 +790,6 @@ export function createOcmApiClient(
       endpointPath,
       queryParams,
       extraSearchParams: extraOptions?.extraSearchParams,
-      headerOptions,
       extraHeaders: validatorHeaders,
       signal,
     });
@@ -923,14 +853,12 @@ export function createOcmApiClient(
     endpointPath: string,
     bodyPayload: unknown,
     signal?: AbortSignal,
-    headerOptions?: RequestHeaderOptions,
   ): Promise<unknown> => {
     const { response, extraSecrets } = await executeHttpRequest({
       method: 'POST',
       config,
       secrets,
       endpointPath,
-      headerOptions,
       extraHeaders: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyPayload),
       signal,
@@ -996,16 +924,8 @@ export function createOcmApiClient(
     endpointPath: string,
     queryParams?: ServerQueryParams,
     signal?: AbortSignal,
-    headerOptions?: RequestHeaderOptions,
   ): Promise<unknown> => {
-    const res = await executeHttpGet(
-      config,
-      secrets,
-      endpointPath,
-      queryParams,
-      signal,
-      headerOptions,
-    );
+    const res = await executeHttpGet(config, secrets, endpointPath, queryParams, signal);
     return res.json;
   };
 
@@ -1067,11 +987,6 @@ export function createOcmApiClient(
       throw err;
     }
 
-    const headerOpts: RequestHeaderOptions | undefined =
-      options?.allowAuthorizationOverride !== undefined
-        ? { allowAuthorizationOverride: options.allowAuthorizationOverride }
-        : undefined;
-
     const maxPages =
       options?.maxPages !== undefined && Number.isFinite(options.maxPages)
         ? Math.max(1, Math.min(MAX_V2_PAGES, Math.floor(options.maxPages)))
@@ -1098,7 +1013,6 @@ export function createOcmApiClient(
           '/incidentquery/v2',
           pageParams,
           options?.signal,
-          headerOpts,
           isFirstPage ? options?.validators : undefined,
         );
 
@@ -1198,7 +1112,6 @@ export function createOcmApiClient(
           '/incidentquery/v1',
           v1Params,
           options?.signal,
-          headerOpts,
         );
         const v1Incidents = parseWithSchema('/incidentquery/v1', parseIncidentV1Response, v1Json);
         return {
@@ -1220,10 +1133,9 @@ export function createOcmApiClient(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly AttributeSpec[]> => {
     const endpoint = '/incidentquery/v1/incidentattributes';
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => AttributeListResponseSchema.parse(payload), json);
   };
 
@@ -1231,10 +1143,9 @@ export function createOcmApiClient(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly AttributeSpec[]> => {
     const endpoint = '/incidentquery/v1/eventattributes';
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => AttributeListResponseSchema.parse(payload), json);
   };
 
@@ -1243,12 +1154,11 @@ export function createOcmApiClient(
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<Incident> => {
     const endpointPattern = '/incidentquery/v1/{id}';
     const validId = validateIncidentIdOrThrow(incidentId, endpointPattern);
     const endpoint = `/incidentquery/v1/${encodeURIComponent(validId)}`;
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => IncidentSchema.parse(payload), json);
   };
 
@@ -1257,12 +1167,11 @@ export function createOcmApiClient(
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly Event[]> => {
     const endpointPattern = '/incidentquery/v1/{id}/events';
     const validId = validateIncidentIdOrThrow(incidentId, endpointPattern);
     const endpoint = `/incidentquery/v1/${encodeURIComponent(validId)}/events`;
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => EventsResponseSchema.parse(payload), json);
   };
 
@@ -1271,12 +1180,11 @@ export function createOcmApiClient(
     secrets: ExtensionSecrets,
     incidentId: string,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly TimelineEntry[]> => {
     const endpointPattern = '/incidentquery/v1/{id}/timeline';
     const validId = validateIncidentIdOrThrow(incidentId, endpointPattern);
     const endpoint = `/incidentquery/v1/${encodeURIComponent(validId)}/timeline`;
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => TimelineResponseSchema.parse(payload), json);
   };
 
@@ -1284,10 +1192,9 @@ export function createOcmApiClient(
     config: ExtensionConfig,
     secrets: ExtensionSecrets,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly OcmGroup[]> => {
     const endpoint = '/groups/v1';
-    const json = await fetchJson(config, secrets, endpoint, undefined, signal, options);
+    const json = await fetchJson(config, secrets, endpoint, undefined, signal);
     return parseWithSchema(endpoint, (payload) => GroupsListResponseSchema.parse(payload), json);
   };
 
@@ -1297,31 +1204,27 @@ export function createOcmApiClient(
     query: string,
     byId: boolean,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<OcmGroup | null> => {
     const trimmedQuery = query.trim();
-    if (trimmedQuery.length === 0) {
+    if (
+      trimmedQuery.length === 0 ||
+      trimmedQuery === '.' ||
+      trimmedQuery === '..' ||
+      trimmedQuery.includes('/') ||
+      trimmedQuery.includes('\\')
+    ) {
       throw new OcmApiError({
-        message: 'Group identifier query must not be empty.',
+        message: 'Group identifier query is empty or contains invalid path characters.',
         category: 'schema',
         httpStatus: null,
         endpoint: '/groups/v1/{query}',
       });
     }
     const endpoint = `/groups/v1/${encodeURIComponent(trimmedQuery)}`;
-    const res = await executeHttpGet(
-      config,
-      secrets,
-      endpoint,
-      undefined,
-      signal,
-      options,
-      undefined,
-      {
-        extraSearchParams: { groupId: byId ? 'true' : 'false' },
-        allowNotFound: true,
-      },
-    );
+    const res = await executeHttpGet(config, secrets, endpoint, undefined, signal, undefined, {
+      extraSearchParams: { groupId: byId ? 'true' : 'false' },
+      allowNotFound: true,
+    });
     if (res.notFound === true) {
       return null;
     }
@@ -1334,7 +1237,6 @@ export function createOcmApiClient(
     incidentId: string,
     payload: IncidentUpdatePayload,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<Incident | null> => {
     const endpointPattern = '/incimgmt/v1/{id}';
     const validId = validateIncidentIdOrThrow(incidentId, endpointPattern);
@@ -1351,14 +1253,7 @@ export function createOcmApiClient(
       });
     }
     const endpoint = `/incimgmt/v1/${encodeURIComponent(validId)}`;
-    const json = await executeHttpPost(
-      config,
-      secrets,
-      endpoint,
-      parsedPayload.data,
-      signal,
-      options,
-    );
+    const json = await executeHttpPost(config, secrets, endpoint, parsedPayload.data, signal);
     if (json === null) {
       return null;
     }
@@ -1370,21 +1265,11 @@ export function createOcmApiClient(
     secrets: ExtensionSecrets,
     groupId = true,
     signal?: AbortSignal,
-    options?: RequestHeaderOptions,
   ): Promise<readonly OcmUserSummary[]> => {
     const endpoint = '/users/v1';
-    const res = await executeHttpGet(
-      config,
-      secrets,
-      endpoint,
-      undefined,
-      signal,
-      options,
-      undefined,
-      {
-        extraSearchParams: { groupId: groupId ? 'true' : 'false' },
-      },
-    );
+    const res = await executeHttpGet(config, secrets, endpoint, undefined, signal, undefined, {
+      extraSearchParams: { groupId: groupId ? 'true' : 'false' },
+    });
     return parseWithSchema(endpoint, (payload) => UsersListResponseSchema.parse(payload), res.json);
   };
 
@@ -1393,27 +1278,16 @@ export function createOcmApiClient(
     secrets: ExtensionSecrets,
     options?: {
       readonly signal?: AbortSignal | undefined;
-      readonly proxyControlStatus?: ProxyControlLevel | undefined;
-      readonly allowAuthorizationOverride?: boolean | undefined;
     },
   ): Promise<ConnectionDiagnosticsOutput> => {
     const startedAt = nowFn();
     const endpoint = '/incidentquery/v1/incidentattributes';
-    const headerOpts: RequestHeaderOptions | undefined =
-      options?.allowAuthorizationOverride !== undefined
-        ? { allowAuthorizationOverride: options.allowAuthorizationOverride }
-        : undefined;
 
     try {
-      const incidentAttributes = await fetchIncidentAttributes(
-        config,
-        secrets,
-        options?.signal,
-        headerOpts,
-      );
+      const incidentAttributes = await fetchIncidentAttributes(config, secrets, options?.signal);
       let eventAttributes: readonly AttributeSpec[] = [];
       try {
-        eventAttributes = await fetchEventAttributes(config, secrets, options?.signal, headerOpts);
+        eventAttributes = await fetchEventAttributes(config, secrets, options?.signal);
       } catch (eventErr: unknown) {
         if (
           !(eventErr instanceof OcmApiError) ||
@@ -1430,12 +1304,8 @@ export function createOcmApiClient(
           latencyMs,
           httpStatus: 200,
           endpoint,
-          proxyMode: config.proxyConfig.mode,
           message: `Connected cleanly (${String(incidentAttributes.length)} incident attributes, ${String(eventAttributes.length)} event attributes synced).`,
           attributeCount: incidentAttributes.length,
-          ...(options?.proxyControlStatus !== undefined
-            ? { proxyControlStatus: options.proxyControlStatus }
-            : {}),
         },
         incidentAttributes,
         eventAttributes,
@@ -1445,9 +1315,8 @@ export function createOcmApiClient(
       const apiErr = classifyFetchException(
         err,
         endpoint,
-        config.proxyConfig.mode,
         false,
-        collectExtraSecrets(secrets),
+        collectExtraSecrets(config, secrets),
       );
       return {
         diagnostics: {
@@ -1455,13 +1324,9 @@ export function createOcmApiClient(
           latencyMs,
           httpStatus: apiErr.httpStatus,
           endpoint: apiErr.endpoint,
-          proxyMode: config.proxyConfig.mode,
           errorCategory: apiErr.category,
           message: apiErr.message,
           ...(apiErr.errors !== undefined ? { errors: apiErr.errors } : {}),
-          ...(options?.proxyControlStatus !== undefined
-            ? { proxyControlStatus: options.proxyControlStatus }
-            : {}),
         },
       };
     }

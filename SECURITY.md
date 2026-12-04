@@ -18,10 +18,10 @@ Please include as much of the following as possible:
 
 - Affected extension version and Chrome version / OS
 - Clear reproduction steps or proof-of-concept
-- Potential impact (e.g., credential exposure, PAC script injection, XSS, unintended host access, or secret leakage in logs/exports)
+- Potential impact (e.g., credential exposure, ReDoS, XSS, unintended host access, or secret leakage in logs/exports)
 - Suggested fix or mitigation, if any
 
-> **Important:** Never include real IBM On-Call Manager API keys, proxy passwords, or live corporate incident payloads in any report or screenshot.
+> **Important:** Never include real IBM On-Call Manager API keys or live corporate incident payloads in any report or screenshot.
 
 ## Response Targets
 
@@ -31,8 +31,8 @@ Please include as much of the following as possible:
 
 ## Security Architecture Summary
 
-- Strict Manifest V3 Content Security Policy (`script-src 'self'; object-src 'self'`) with zero remote code.
-- Credentials stored exclusively on-device (`chrome.storage.local` or optional `chrome.storage.session`), never in `chrome.storage.sync`.
-- API requests omit browser cookies (`credentials: 'omit'`) and never leak custom reverse-proxy credentials to unrelated hosts.
-- Host-scoped PAC generation validates hostnames strictly and routes all non-OCM browser traffic `DIRECT`.
-- Diagnostics export redacts passwords, Basic/Bearer authorization headers, and reverse-proxy header values automatically.
+- Strict Manifest V3 Content Security Policy (`script-src 'self'; object-src 'self'`) with zero remote code and zero `proxy`/`webRequest` permissions.
+- Credentials stored exclusively on-device (`chrome.storage.local` or optional `chrome.storage.session`), never in `chrome.storage.sync`, and strictly bound (fail-closed) to the configured API origin.
+- API requests require HTTPS (loopback HTTP allowed for local dev), enforce granted Chrome host permissions uniformly, omit browser cookies (`credentials: 'omit'`), block HTTP redirects without forwarding credentials (allowing HTTP 303 POST acks without following `Location`), and stream-bound responses to 5 MiB.
+- Alert-rule regular expressions execute in linear time via `re2js` (Google RE2) with strict schema validation on save and import.
+- Diagnostics export runs inside the background service worker to redact stored passwords, API key names, and Basic/Bearer authorization headers automatically.

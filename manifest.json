@@ -2,22 +2,12 @@
   "manifest_version": 3,
   "name": "ShiftAlert for IBM On-Call Manager",
   "short_name": "ShiftAlert",
-  "version": "1.0.2",
-  "description": "Unofficial third-party Chrome MV3 incident alerting, proxy routing, and triage console for IBM On-Call Manager.",
+  "version": "1.0.3",
+  "description": "Unofficial third-party Chrome MV3 incident alerting and triage console for IBM On-Call Manager.",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"
   },
-  "permissions": [
-    "alarms",
-    "notifications",
-    "storage",
-    "offscreen",
-    "idle",
-    "sidePanel",
-    "proxy",
-    "webRequest",
-    "webRequestAuthProvider"
-  ],
+  "permissions": ["alarms", "notifications", "storage", "offscreen", "idle", "sidePanel"],
   "optional_permissions": ["tabs"],
   "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
   "icons": {

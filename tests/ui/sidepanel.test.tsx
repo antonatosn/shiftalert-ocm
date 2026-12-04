@@ -41,10 +41,9 @@ function createRuntimeState(
       ...(overrides?.incidentWebUrlTemplate !== undefined
         ? { incidentWebUrlTemplate: overrides.incidentWebUrlTemplate }
         : {}),
-      proxyConfig: { mode: 'scoped', scheme: 'SOCKS5', host: 'proxy.corp.internal', port: 1080 },
       teamAliases: overrides?.teamAliases ?? { 'team-pay': 'Payments SRE' },
     },
-    hasSecrets: { apiKeyPassword: true, proxyPassword: false },
+    hasSecrets: { apiKeyPassword: true },
     incidentsById,
     watchdog: {
       ...createDefaultWatchdogState(),
@@ -778,6 +777,13 @@ describe('SidePanelApp', () => {
         team: 'toString',
         owner: 'john*doe',
       },
+      {
+        id: 'tl-mal-3',
+        type: 'comment',
+        timestamp: '`injected` [link](https://evil.example)',
+        commentBy: 'bot',
+        comment: 'Bad timestamp test',
+      },
     ];
 
     const md = buildIncidentMarkdownReport(targetItem, maliciousEvents, maliciousTimeline, {});
@@ -798,6 +804,9 @@ describe('SidePanelApp', () => {
     );
     expect(md).toContain('@jane\\[doe\\]: \\[Click here\\]\\(https://evil.example\\) \\> injected');
     expect(md).toContain('Assigned to toString / @john\\*doe');
+    // L8: invalid timestamps fall back to --:-- without backtick breakout
+    expect(md).toContain('- `--:--` @bot: Bad timestamp test');
+    expect(md).not.toContain('`injected`');
     expect(md).toContain('\\# NoteHeading \\!\\[note-img\\]\\(https://evil.example/n.gif\\)');
     // Verify no unescaped Markdown headings, images, or links were injected inside untrusted sections
     expect(md).not.toMatch(/^\s*# FakeHeading/m);
@@ -831,5 +840,45 @@ describe('SidePanelApp', () => {
       expect(screen.getByText('Assigned to toString / @john*doe')).toBeInTheDocument();
     });
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('displays destination hostname and cross-origin warning tooltips on external runbook links (L8)', async () => {
+    const state = createRuntimeState(createIncidents(), {
+      apiBaseUrl: 'https://ocm.example.com/api',
+    });
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: CHECKOUT_EVENTS,
+          timeline: CHECKOUT_TIMELINE,
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state });
+    });
+
+    render(
+      <SidePanelApp
+        initialState={state}
+        requestHandler={reqHandler}
+        initialTabsPermission={false}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('EVENTS (1)')).toBeInTheDocument();
+    });
+    const runbookLink = screen.getByRole('link', {
+      name: /Checkout DB Failover & Pool Drain/i,
+    });
+    expect(runbookLink).toHaveTextContent('runbooks.corp.internal');
+    expect(runbookLink.getAttribute('title')).toContain(
+      'External destination (runbooks.corp.internal)',
+    );
+    expect(runbookLink.getAttribute('title')).toContain(
+      'https://runbooks.corp.internal/checkout-db/failover',
+    );
   });
 });

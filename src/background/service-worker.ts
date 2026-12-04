@@ -1,5 +1,6 @@
 import { createDefaultChromeAdapters, type ChromeAdapters } from '../shared/chrome-adapters.js';
-import { ExtensionRequestSchema } from '../shared/schemas.js';
+import { buildRedactedDiagnosticsExport } from '../shared/redact.js';
+import { ExtensionRequestSchema, getOwnRecordValue } from '../shared/schemas.js';
 import { createStorageRepository, type StorageRepository } from '../shared/storage.js';
 import { assertNever, type ErrorCategory, type ExtensionResponse } from '../shared/types.js';
 import {
@@ -19,13 +20,11 @@ import {
   type NotificationHealthMonitor,
 } from './notification-health.js';
 import { createPollerController, type PollerController } from './poller.js';
-import { createProxyManager, type ProxyManager } from './proxy-manager.js';
 
 export interface ServiceWorkerDependencies {
   readonly adapters?: ChromeAdapters | undefined;
   readonly storage?: StorageRepository | undefined;
   readonly apiClient?: OcmApiClient | undefined;
-  readonly proxyManager?: ProxyManager | undefined;
   readonly alertManager?: AlertManager | undefined;
   readonly notificationHealthMonitor?: NotificationHealthMonitor | undefined;
   readonly poller?: PollerController | undefined;
@@ -36,7 +35,6 @@ export interface ServiceWorkerApp {
   readonly adapters: ChromeAdapters;
   readonly storage: StorageRepository;
   readonly apiClient: OcmApiClient;
-  readonly proxyManager: ProxyManager;
   readonly alertManager: AlertManager;
   readonly notificationHealthMonitor: NotificationHealthMonitor;
   readonly poller: PollerController;
@@ -44,6 +42,36 @@ export interface ServiceWorkerApp {
   handleRequest(rawMessage: unknown): Promise<ExtensionResponse>;
   handleNotificationClick(notificationId: string): Promise<void>;
   handleNotificationButtonClick(notificationId: string, buttonIndex: number): Promise<void>;
+}
+
+/**
+ * Verifies that a `chrome.runtime.onMessage` sender belongs exclusively to this extension's
+ * own internal pages/workers (failing closed on missing `sender.id`, foreign extensions, or
+ * non-extension origins/tabs).
+ */
+export function isTrustedExtensionSender(
+  sender: chrome.runtime.MessageSender | undefined,
+  expectedRuntimeId: string | undefined,
+  extensionBaseUrl?: string,
+): boolean {
+  const runtimeId = expectedRuntimeId?.trim() ?? '';
+  if (runtimeId.length === 0 || sender?.id !== runtimeId) {
+    return false;
+  }
+
+  const baseUrl = extensionBaseUrl?.trim() ?? '';
+  if (baseUrl.length > 0) {
+    if (typeof sender.url !== 'string' || !sender.url.startsWith(baseUrl)) {
+      return false;
+    }
+    if (sender.tab?.url !== undefined && !sender.tab.url.startsWith(baseUrl)) {
+      return false;
+    }
+  } else if (sender.tab !== undefined) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -60,7 +88,6 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
       hasHostPermission: (originPattern) =>
         adapters.permissions.contains({ origins: [originPattern] }),
     });
-  const proxyManager = deps.proxyManager ?? createProxyManager(adapters, storage, nowFn);
   const alertManager = deps.alertManager ?? createAlertManager(adapters, storage, nowFn);
   const notificationHealthMonitor =
     deps.notificationHealthMonitor ?? createNotificationHealthMonitor(adapters, storage, nowFn);
@@ -70,7 +97,6 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
       adapters,
       storage,
       apiClient,
-      proxyManager,
       alertManager,
       now: nowFn,
     });
@@ -142,7 +168,7 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
             ok: true,
             type: 'UPDATE_CONFIG',
             config: res.config,
-            ...(res.proxyConflict !== undefined ? { proxyConflict: res.proxyConflict } : {}),
+            hasSecrets: res.hasSecrets,
           };
         }
         case 'UPDATE_SECRETS': {
@@ -152,13 +178,6 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
         case 'TEST_CONNECTION': {
           const diagnostics = await poller.testConnection(req.configOverride, req.secretsOverride);
           return { ok: true, type: 'TEST_CONNECTION', diagnostics };
-        }
-        case 'TEST_PROXY': {
-          const diagnostics = await poller.testProxy(
-            req.proxyConfigOverride,
-            req.proxyPasswordOverride,
-          );
-          return { ok: true, type: 'TEST_PROXY', diagnostics };
         }
         case 'FETCH_INCIDENT_DETAILS': {
           const details = await poller.fetchIncidentDetails(req.incidentId, req.forceRefresh);
@@ -266,6 +285,50 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
             ...result,
           };
         }
+        case 'EXPORT_DIAGNOSTICS': {
+          const [storedConfig, incidentsById, watchdog, notificationHealth, pollLogs] =
+            await Promise.all([
+              storage.getConfig(),
+              storage.getIncidentsById(),
+              storage.getWatchdogState(),
+              storage.getNotificationHealth(),
+              storage.getPollLogs(),
+            ]);
+          const secrets = await storage.getSecrets(storedConfig.sessionOnlySecrets);
+          const effectiveConfig = req.configOverride ?? storedConfig;
+          const extraSecrets: string[] = [];
+          if (storedConfig.apiKeyName.trim().length > 0) {
+            extraSecrets.push(storedConfig.apiKeyName.trim());
+          }
+          if (req.draftApiKeyPassword !== undefined && req.draftApiKeyPassword.length > 0) {
+            extraSecrets.push(req.draftApiKeyPassword);
+          }
+
+          const records = Object.values(incidentsById);
+          const payload = buildRedactedDiagnosticsExport(
+            {
+              config: effectiveConfig,
+              secrets,
+              extraSecrets,
+              watchdog,
+              notificationHealth,
+              pollLogs,
+              incidentCounts: {
+                total: records.length,
+                triggered: records.filter((r) => r.triageBucket === 'triggered').length,
+                acknowledged: records.filter((r) => r.triageBucket === 'acknowledged').length,
+                resolved: records.filter((r) => r.triageBucket === 'resolved').length,
+              },
+            },
+            new Date(nowFn()),
+          );
+
+          return {
+            ok: true,
+            type: 'EXPORT_DIAGNOSTICS',
+            diagnosticsJson: JSON.stringify(payload, null, 2),
+          };
+        }
         default:
           return assertNever(req);
       }
@@ -299,7 +362,7 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
       storage.getConfig(),
       storage.getIncidentsById(),
     ]);
-    const record = incidentsById[incidentId];
+    const record = getOwnRecordValue(incidentsById, incidentId);
     if (record !== undefined) {
       await alertManager.openIncidentInTab(config, record.incident);
     }
@@ -339,7 +402,7 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
         storage.getConfig(),
         storage.getIncidentsById(),
       ]);
-      const record = incidentsById[incidentId];
+      const record = getOwnRecordValue(incidentsById, incidentId);
       if (record !== undefined) {
         await alertManager.openIncidentInTab(config, record.incident);
       }
@@ -351,7 +414,6 @@ export function createServiceWorkerApp(deps: ServiceWorkerDependencies = {}): Se
     adapters,
     storage,
     apiClient,
-    proxyManager,
     alertManager,
     notificationHealthMonitor,
     poller,
@@ -369,104 +431,11 @@ export function registerServiceWorkerListeners(
   chromeApi: typeof chrome,
   app: ServiceWorkerApp,
 ): void {
-  const permsApi = chromeApi.permissions as typeof chrome.permissions | undefined;
-  const webReqApi = chromeApi.webRequest as typeof chrome.webRequest | undefined;
-
-  const handleAuthRequired = (
-    details: chrome.webRequest.OnAuthRequiredDetails,
-    callback?: (response: chrome.webRequest.BlockingResponse) => void,
-  ): chrome.webRequest.BlockingResponse | undefined => {
-    if (callback === undefined) {
-      return {};
-    }
-    void app.proxyManager
-      .handleAuthRequired({
-        requestId: details.requestId,
-        isProxy: details.isProxy,
-        challenger: details.challenger,
-        url: details.url,
-        statusCode: details.statusCode,
-      })
-      .then((res) => {
-        callback(res);
-      })
-      .catch(() => {
-        callback({});
-      });
-    return undefined;
-  };
-
-  const handleCompleted = (details: { readonly requestId: string }): void => {
-    app.proxyManager.clearAuthAttempt(details.requestId);
-  };
-
-  const handleErrorOccurred = (details: { readonly requestId: string }): void => {
-    app.proxyManager.clearAuthAttempt(details.requestId);
-  };
-
-  const detachWebRequestListeners = (): void => {
-    if (webReqApi === undefined) {
-      return;
-    }
-    if (webReqApi.onAuthRequired.hasListener(handleAuthRequired)) {
-      webReqApi.onAuthRequired.removeListener(handleAuthRequired);
-    }
-    if (webReqApi.onCompleted.hasListener(handleCompleted)) {
-      webReqApi.onCompleted.removeListener(handleCompleted);
-    }
-    if (webReqApi.onErrorOccurred.hasListener(handleErrorOccurred)) {
-      webReqApi.onErrorOccurred.removeListener(handleErrorOccurred);
-    }
-  };
-
-  let webRequestSyncQueue: Promise<void> = Promise.resolve();
-
-  const runWebRequestSync = async (): Promise<void> => {
-    if (webReqApi === undefined) {
-      return;
-    }
-    if (permsApi === undefined || typeof (permsApi as { getAll?: unknown }).getAll !== 'function') {
-      detachWebRequestListeners();
-      return;
-    }
-
-    let grantedOrigins: string[];
-    try {
-      const current = await permsApi.getAll();
-      grantedOrigins = (current.origins ?? [])
-        .map((origin) => origin.trim())
-        .filter((origin) => origin.length > 0);
-    } catch {
-      return;
-    }
-
-    detachWebRequestListeners();
-    if (grantedOrigins.length === 0) {
-      return;
-    }
-
-    const filter: chrome.webRequest.RequestFilter = { urls: grantedOrigins };
-    try {
-      webReqApi.onAuthRequired.addListener(handleAuthRequired, filter, ['asyncBlocking']);
-      webReqApi.onCompleted.addListener(handleCompleted, filter);
-      webReqApi.onErrorOccurred.addListener(handleErrorOccurred, filter);
-    } catch {
-      detachWebRequestListeners();
-    }
-  };
-
-  const syncWebRequestListeners = (): Promise<void> => {
-    webRequestSyncQueue = webRequestSyncQueue.then(runWebRequestSync, runWebRequestSync);
-    return webRequestSyncQueue;
-  };
-
   chromeApi.runtime.onInstalled.addListener(() => {
-    void syncWebRequestListeners();
     void app.initializeOnLifecycleEvent(true);
   });
 
   chromeApi.runtime.onStartup.addListener(() => {
-    void syncWebRequestListeners();
     void app.initializeOnLifecycleEvent(true);
   });
 
@@ -497,25 +466,11 @@ export function registerServiceWorkerListeners(
     void app.poller.handleIdleStateChanged(newState);
   });
 
-  if (permsApi !== undefined) {
-    const rawPerms = permsApi as { readonly onAdded?: unknown; readonly onRemoved?: unknown };
-    if (typeof rawPerms.onAdded === 'object' && rawPerms.onAdded !== null) {
-      permsApi.onAdded.addListener(() => {
-        void syncWebRequestListeners();
-      });
-    }
-    if (typeof rawPerms.onRemoved === 'object' && rawPerms.onRemoved !== null) {
-      permsApi.onRemoved.addListener(() => {
-        void syncWebRequestListeners();
-      });
-    }
-  }
-
-  void syncWebRequestListeners();
+  const extensionBaseUrl =
+    typeof chromeApi.runtime.getURL === 'function' ? chromeApi.runtime.getURL('') : '';
 
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    const senderId = (sender as chrome.runtime.MessageSender | undefined)?.id;
-    if (senderId !== undefined && senderId !== chromeApi.runtime.id) {
+    if (!isTrustedExtensionSender(sender, chromeApi.runtime.id, extensionBaseUrl)) {
       return false;
     }
 

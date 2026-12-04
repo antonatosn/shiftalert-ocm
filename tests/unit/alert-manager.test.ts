@@ -3,8 +3,11 @@ import {
   buildIncidentWebUrl,
   createAlertManager,
   INCIDENT_NOTIFICATION_PREFIX,
+  MAX_NOTIFICATION_MESSAGE_LENGTH,
+  MAX_NOTIFICATION_TITLE_LENGTH,
   parseIncidentIdFromNotificationId,
   resolveEffectiveAlertPolicy,
+  sanitizeNotificationText,
   WATCHDOG_NOTIFICATION_ID,
 } from '../../src/background/alert-manager.js';
 import type {
@@ -579,5 +582,59 @@ describe('alert-manager', () => {
     const callOptions = h.spies.notifCreate.mock.calls[0]?.[1];
     expect(callOptions?.message).toContain('· constructor ·');
     expect(callOptions?.message).not.toContain('native code');
+  });
+
+  it('strips control characters and bounds title/message lengths on desktop notifications (L9)', async () => {
+    expect(sanitizeNotificationText('  Alert\r\n\t\u0007with\u001Fcontrols  ', 80)).toBe(
+      'Alert with controls',
+    );
+    const bounded = sanitizeNotificationText('A'.repeat(200), 40);
+    expect(bounded.length).toBeLessThanOrEqual(40);
+    expect(bounded.endsWith('…')).toBe(true);
+
+    const h = createAlertHarness();
+    const mgr = createAlertManager(h.adapters, h.storage, () => 1_764_410_400_000);
+    const noisyInc = makeIncident({
+      id: 'inc-noisy',
+      displayId: `INC-${'9'.repeat(160)}`,
+      summary: `Line1\r\n\u0000\u001B[31m${'X'.repeat(400)}`,
+      team: 'Core\tTeam\nOps',
+      priority: 1,
+    });
+
+    await mgr.dispatchAlerts([{ reason: 'new_incident', incident: noisyInc, priority: 1 }], {
+      config: createDefaultConfig(),
+      incidentsById: {
+        'inc-noisy': {
+          incident: noisyInc,
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastAlertedAt: '2026-11-29T10:00:00.000Z',
+          notes: [],
+        },
+      },
+      watchdog: createDefaultWatchdogState(),
+      activeAlarmIncidentIds: ['inc-noisy'],
+      highestActivePriority: 1,
+    });
+
+    // eslint-disable-next-line no-control-regex
+    const controlCharRegex = /[\r\n\u0000-\u001F\u007F]/;
+    const incNotif = h.spies.notifCreate.mock.calls[0]?.[1];
+    expect(incNotif?.title?.length ?? 0).toBeLessThanOrEqual(MAX_NOTIFICATION_TITLE_LENGTH);
+    expect(incNotif?.message?.length ?? 0).toBeLessThanOrEqual(MAX_NOTIFICATION_MESSAGE_LENGTH);
+    expect(incNotif?.message).not.toMatch(controlCharRegex);
+
+    await mgr.notifyWatchdogError({
+      ...createDefaultWatchdogState(),
+      status: 'offline',
+      lastErrorMessage: `Bad\n\r\u0007${'E'.repeat(400)}`,
+    });
+    const wdNotif = h.spies.notifCreate.mock.calls[1]?.[1];
+    expect(wdNotif?.title?.length ?? 0).toBeLessThanOrEqual(MAX_NOTIFICATION_TITLE_LENGTH);
+    expect(wdNotif?.message?.length ?? 0).toBeLessThanOrEqual(MAX_NOTIFICATION_MESSAGE_LENGTH);
+    expect(wdNotif?.message).not.toMatch(controlCharRegex);
   });
 });

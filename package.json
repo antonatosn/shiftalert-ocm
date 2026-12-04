@@ -1,9 +1,9 @@
 {
   "name": "shiftalert-ocm-extension",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "license": "MIT",
-  "description": "Unofficial third-party Chrome Manifest V3 extension for IBM On-Call Manager incident monitoring, proxy routing, and triage",
+  "description": "Unofficial third-party Chrome Manifest V3 extension for IBM On-Call Manager incident monitoring and triage",
   "homepage": "https://github.com/antonatosn/shiftalert-ocm#readme",
   "repository": {
     "type": "git",
@@ -27,6 +27,7 @@
     "verify": "npm run typecheck && npm run lint && npm run format:check && npm run test:coverage && npm run build && npm run test:e2e"
   },
   "dependencies": {
+    "re2js": "^2.10.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zod": "^4.6.7"

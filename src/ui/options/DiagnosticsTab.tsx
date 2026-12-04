@@ -1,8 +1,10 @@
-import { type ChangeEvent, useMemo, useState } from 'react';
+import { type ChangeEvent, useCallback, useMemo, useState } from 'react';
 import {
   applyImportedConfig,
   type ConfigImportMode,
   type ConfigImportParseSuccess,
+  describeImportAckDiff,
+  describeImportAlertingImpact,
   describeImportNetworkDiff,
   parseImportedConfigJson,
   serializeConfigExport,
@@ -62,7 +64,7 @@ async function readFileAsText(file: File): Promise<string> {
 
 /**
  * Diagnostics, Configuration Backup (Import / Export), & Poll Telemetry Tab
- * with secret-redacted diagnostics and credential-free config portability.
+ * with service-worker-backed secret redaction and hardened config import previews.
  */
 export function DiagnosticsTab({
   config,
@@ -72,6 +74,8 @@ export function DiagnosticsTab({
   onImportConfig,
 }: DiagnosticsTabProps) {
   const [showJsonPreview, setShowJsonPreview] = useState<boolean>(false);
+  const [serverRedactedJson, setServerRedactedJson] = useState<string | null>(null);
+  const [isExportingDiagnostics, setIsExportingDiagnostics] = useState<boolean>(false);
   const [isPolling, setIsPolling] = useState<boolean>(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
@@ -82,7 +86,8 @@ export function DiagnosticsTab({
   const [parsedImport, setParsedImport] = useState<ConfigImportParseSuccess | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importMode, setImportMode] = useState<ConfigImportMode>('replace');
-  const [includeNetworkAndProxy, setIncludeNetworkAndProxy] = useState<boolean>(false);
+  const [includeNetworkUrls, setIncludeNetworkUrls] = useState<boolean>(false);
+  const [includeAckBehavior, setIncludeAckBehavior] = useState<boolean>(false);
   const [configTransferStatus, setConfigTransferStatus] = useState<{
     readonly ok: boolean;
     readonly message: string;
@@ -93,7 +98,20 @@ export function DiagnosticsTab({
     [config, parsedImport],
   );
 
-  const redactedExportText = useMemo(() => {
+  const ackDiff = useMemo(
+    () => (parsedImport !== null ? describeImportAckDiff(config, parsedImport.config) : null),
+    [config, parsedImport],
+  );
+
+  const alertingImpact = useMemo(
+    () =>
+      parsedImport !== null
+        ? describeImportAlertingImpact(config, parsedImport.config, importMode)
+        : null,
+    [config, parsedImport, importMode],
+  );
+
+  const buildLocalFallbackDiagnosticsJson = useCallback((): string => {
     const records = Object.values(runtimeState.incidentsById);
     const incidentCounts = {
       total: records.length,
@@ -102,32 +120,63 @@ export function DiagnosticsTab({
       resolved: records.filter((r) => r.triageBucket === 'resolved').length,
     };
 
+    const extraSecrets: string[] = [];
+    if (draftSecrets.apiKeyPasswordTouched && draftSecrets.apiKeyPassword.length > 0) {
+      extraSecrets.push(draftSecrets.apiKeyPassword);
+    }
+
     const payload = buildRedactedDiagnosticsExport({
       config,
-      secrets: {
-        apiKeyPassword:
-          draftSecrets.apiKeyPassword.length > 0
-            ? draftSecrets.apiKeyPassword
-            : runtimeState.hasSecrets.apiKeyPassword
-              ? '[CONFIGURED]'
-              : '',
-        proxyPassword:
-          draftSecrets.proxyPassword.length > 0
-            ? draftSecrets.proxyPassword
-            : runtimeState.hasSecrets.proxyPassword
-              ? '[CONFIGURED]'
-              : '',
-        reverseProxyHeaders: { ...draftSecrets.reverseProxyHeaders },
-        apiOrigin: '',
-        proxyTarget: '',
-      },
+      extraSecrets,
       watchdog: runtimeState.watchdog,
       notificationHealth: runtimeState.notificationHealth,
       pollLogs: runtimeState.pollLogs,
       incidentCounts,
     });
-    return JSON.stringify(payload, null, 2);
+    return JSON.stringify(
+      {
+        ...payload,
+        secretsSummary: {
+          apiKeyPasswordConfigured:
+            (draftSecrets.apiKeyPasswordTouched && draftSecrets.apiKeyPassword.length > 0) ||
+            runtimeState.hasSecrets.apiKeyPassword,
+        },
+      },
+      null,
+      2,
+    );
   }, [config, draftSecrets, runtimeState]);
+
+  const fetchRedactedDiagnosticsJson = useCallback(async (): Promise<string> => {
+    const res = await sendExtensionRequest({
+      type: 'EXPORT_DIAGNOSTICS',
+      configOverride: config,
+      ...(draftSecrets.apiKeyPasswordTouched && draftSecrets.apiKeyPassword.length > 0
+        ? { draftApiKeyPassword: draftSecrets.apiKeyPassword }
+        : {}),
+    });
+    if (res.ok && res.type === 'EXPORT_DIAGNOSTICS') {
+      setServerRedactedJson(res.diagnosticsJson);
+      return res.diagnosticsJson;
+    }
+    const fallback = buildLocalFallbackDiagnosticsJson();
+    setServerRedactedJson(fallback);
+    return fallback;
+  }, [config, draftSecrets, buildLocalFallbackDiagnosticsJson]);
+
+  const handleTogglePreview = async (): Promise<void> => {
+    if (showJsonPreview) {
+      setShowJsonPreview(false);
+      return;
+    }
+    setIsExportingDiagnostics(true);
+    try {
+      await fetchRedactedDiagnosticsJson();
+      setShowJsonPreview(true);
+    } finally {
+      setIsExportingDiagnostics(false);
+    }
+  };
 
   const handlePollNow = async (): Promise<void> => {
     setIsPolling(true);
@@ -140,6 +189,7 @@ export function DiagnosticsTab({
       }
       if (res.type === 'POLL_NOW') {
         onStateUpdated(res.state);
+        setServerRedactedJson(null);
         setExportStatus('Manual poll completed.');
       }
     } finally {
@@ -147,12 +197,18 @@ export function DiagnosticsTab({
     }
   };
 
-  const handleDownloadJson = (): void => {
-    const filename = `shiftalert-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
-    if (!triggerJsonDownload(redactedExportText, filename)) {
-      return;
+  const handleDownloadJson = async (): Promise<void> => {
+    setIsExportingDiagnostics(true);
+    try {
+      const jsonText = await fetchRedactedDiagnosticsJson();
+      const filename = `shiftalert-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      if (!triggerJsonDownload(jsonText, filename)) {
+        return;
+      }
+      setExportStatus('Downloaded redacted diagnostics JSON.');
+    } finally {
+      setIsExportingDiagnostics(false);
     }
-    setExportStatus('Downloaded redacted diagnostics JSON.');
   };
 
   const handleOpenExportNotice = (): void => {
@@ -174,7 +230,7 @@ export function DiagnosticsTab({
     setConfigTransferStatus({
       ok: true,
       message:
-        'Downloaded credential-free configuration JSON (API keys, usernames, and secrets excluded).',
+        'Downloaded credential-free configuration JSON (API keys, user IDs, and secrets excluded).',
     });
   };
 
@@ -204,7 +260,8 @@ export function DiagnosticsTab({
 
   const processImportedText = (rawText: string, clearWhenEmpty: boolean): void => {
     setConfigTransferStatus(null);
-    setIncludeNetworkAndProxy(false);
+    setIncludeNetworkUrls(false);
+    setIncludeAckBehavior(false);
     if (clearWhenEmpty && rawText.length === 0) {
       setParsedImport(null);
       setImportError(null);
@@ -232,7 +289,8 @@ export function DiagnosticsTab({
       processImportedText(content, false);
     } catch (err: unknown) {
       setParsedImport(null);
-      setIncludeNetworkAndProxy(false);
+      setIncludeNetworkUrls(false);
+      setIncludeAckBehavior(false);
       setImportError(err instanceof Error ? err.message : 'Failed to read configuration file.');
     } finally {
       input.value = '';
@@ -245,27 +303,38 @@ export function DiagnosticsTab({
     setImportRawText('');
     setShowPasteImport(false);
     setImportMode('replace');
-    setIncludeNetworkAndProxy(false);
+    setIncludeNetworkUrls(false);
+    setIncludeAckBehavior(false);
   };
 
   const handleApplyImportedConfig = (): void => {
     if (parsedImport === null) {
       return;
     }
-    const applyNetworkAndProxy = importMode === 'replace' && includeNetworkAndProxy;
-    const appliedDiff = describeImportNetworkDiff(config, parsedImport.config);
-    const networkTargetChanged =
-      applyNetworkAndProxy && (appliedDiff.apiBaseUrlChanged || appliedDiff.proxyConfigChanged);
+    const applyNetworkUrls = importMode === 'replace' && includeNetworkUrls;
+    const applyAckBehavior = importMode === 'replace' && includeAckBehavior;
+    const appliedNetDiff = describeImportNetworkDiff(config, parsedImport.config);
+    const appliedAckDiff = describeImportAckDiff(config, parsedImport.config);
     const nextConfig = applyImportedConfig(config, parsedImport.config, importMode, {
-      includeNetworkAndProxy: applyNetworkAndProxy,
+      includeNetworkUrls: applyNetworkUrls,
+      includeAckBehavior: applyAckBehavior,
     });
     onImportConfig(nextConfig);
     resetPendingImport();
+
+    const notes: string[] = [];
+    if (applyNetworkUrls && appliedNetDiff.apiBaseUrlChanged) {
+      notes.push('API URL changed — re-enter credentials after saving');
+    }
+    if (applyAckBehavior && appliedAckDiff.hasAckChanges) {
+      notes.push('server-side Ack behavior updated');
+    }
     setConfigTransferStatus({
       ok: true,
-      message: networkTargetChanged
-        ? 'Imported configuration applied to draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.'
-        : 'Imported configuration applied to draft (network & local credentials untouched). Click Save Changes to persist.',
+      message:
+        notes.length > 0
+          ? `Imported configuration applied to draft (${notes.join('; ')}). Click Save Changes to persist.`
+          : 'Imported configuration applied to draft (API URL, Ack behavior, & local credentials untouched). Click Save Changes to persist.',
     });
   };
 
@@ -282,8 +351,8 @@ export function DiagnosticsTab({
               Configuration Backup (Import / Export)
             </h2>
             <p className="text-xs mt-0.5" style={{ color: 'var(--ext-muted)' }}>
-              Share alert rules, team aliases, and proxy routing safely across browsers. Credentials
-              and API keys are never exported.
+              Share alert rules and team aliases safely across browsers. Credentials, user IDs, and
+              API keys are never exported.
             </p>
           </div>
 
@@ -300,7 +369,7 @@ export function DiagnosticsTab({
           </div>
         </div>
 
-        {/* Pre-Download Credentials Exclusion Notice (shown after clicking Download Config JSON, before download) */}
+        {/* Pre-Download Credentials Exclusion Notice */}
         {showExportNotice && (
           <div
             role="alertdialog"
@@ -335,9 +404,7 @@ export function DiagnosticsTab({
             >
               <li>IBM API Key Name (apiKeyName)</li>
               <li>API Key Password (apiKeyPassword)</li>
-              <li>Proxy Username (proxyConfig.username)</li>
-              <li>Proxy Password (proxyPassword)</li>
-              <li>Reverse Proxy Custom Header values (reverseProxyHeaders)</li>
+              <li>Current IBM User ID (currentUserId)</li>
             </ul>
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -471,9 +538,12 @@ export function DiagnosticsTab({
                 <span>
                   Team aliases: {String(Object.keys(parsedImport.config.teamAliases).length)}
                 </span>
-                <span>Proxy mode: {parsedImport.config.proxyConfig.mode}</span>
                 <span>Poll interval: {String(parsedImport.config.pollIntervalSeconds)}s</span>
               </div>
+              <p className="text-[11px]" style={{ color: 'var(--ext-muted)' }}>
+                Local preferences (session-only secrets, on-duty toggle, low-urgency mute, siren
+                volume, and current user ID) are always preserved during import.
+              </p>
 
               {parsedImport.warnings.length > 0 && (
                 <ul
@@ -519,6 +589,60 @@ export function DiagnosticsTab({
                 </div>
               </fieldset>
 
+              {/* M2: Alerting & Filter Impact Warning (shown in both replace and merge modes) */}
+              {alertingImpact !== null && alertingImpact.hasImpact && (
+                <div
+                  data-testid="import-alerting-impact"
+                  className="p-2.5 rounded-[4px] border space-y-1.5"
+                  style={{
+                    background: 'var(--ext-warn-wash)',
+                    borderColor: 'var(--ext-hairline-strong)',
+                  }}
+                >
+                  <div className="text-xs font-semibold" style={{ color: 'var(--ext-warn)' }}>
+                    Alerting &amp; Filter Impact Detected
+                  </div>
+                  <ul
+                    className="list-disc pl-5 space-y-0.5 text-xs font-mono-ops"
+                    style={{ color: 'var(--ext-fg-2)' }}
+                  >
+                    {alertingImpact.enabledSuppressRuleNames.length > 0 && (
+                      <li>
+                        Enabled suppress rules (
+                        {String(alertingImpact.enabledSuppressRuleNames.length)}):{' '}
+                        {alertingImpact.enabledSuppressRuleNames.join(', ')}
+                      </li>
+                    )}
+                    {alertingImpact.serverIncidentFilterChanged && (
+                      <li>
+                        Server incident filter:{' '}
+                        {alertingImpact.currentServerIncidentFilter || '(empty)'} →{' '}
+                        {alertingImpact.importedServerIncidentFilter || '(empty)'}
+                      </li>
+                    )}
+                    {alertingImpact.eventFiltersChanged && (
+                      <li>
+                        Server event filters:{' '}
+                        {alertingImpact.currentEventFilters.length > 0
+                          ? alertingImpact.currentEventFilters.join('; ')
+                          : '(none)'}{' '}
+                        →{' '}
+                        {alertingImpact.importedEventFilters.length > 0
+                          ? alertingImpact.importedEventFilters.join('; ')
+                          : '(none)'}
+                      </li>
+                    )}
+                    {alertingImpact.priorityAlertReductions.length > 0 && (
+                      <li>
+                        Priority alerting reduced:{' '}
+                        {alertingImpact.priorityAlertReductions.join(' · ')}
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              )}
+
+              {/* Network URL Diff & Explicit Opt-In */}
               {importMode === 'replace' &&
                 networkDiff !== null &&
                 networkDiff.hasNetworkChanges && (
@@ -527,14 +651,12 @@ export function DiagnosticsTab({
                     className="p-2.5 rounded-[4px] border space-y-2"
                     style={{
                       background: 'var(--ext-surface)',
-                      borderColor: includeNetworkAndProxy
+                      borderColor: includeNetworkUrls
                         ? 'var(--ext-urgent)'
                         : 'var(--ext-hairline-strong)',
                     }}
                   >
-                    <div className="text-xs font-semibold">
-                      Network &amp; Proxy Changes Detected
-                    </div>
+                    <div className="text-xs font-semibold">API &amp; Web URL Changes Detected</div>
                     <ul
                       className="space-y-1 text-xs font-mono-ops"
                       style={{ color: 'var(--ext-fg-2)' }}
@@ -563,44 +685,88 @@ export function DiagnosticsTab({
                             : '(blank)'}
                         </li>
                       )}
-                      {networkDiff.proxyConfigChanged && (
-                        <li>
-                          Proxy: {networkDiff.currentProxySummary} →{' '}
-                          {networkDiff.importedProxySummary}
-                        </li>
-                      )}
                     </ul>
 
                     <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                       <input
                         type="checkbox"
-                        data-testid="import-include-network-proxy"
-                        checked={includeNetworkAndProxy}
+                        data-testid="import-include-network"
+                        checked={includeNetworkUrls}
                         onChange={(e) => {
-                          setIncludeNetworkAndProxy(e.target.checked);
+                          setIncludeNetworkUrls(e.target.checked);
                         }}
                       />
-                      <span>Also apply imported API URL &amp; Proxy settings</span>
+                      <span>Also apply imported API &amp; Incident Web URLs</span>
                     </label>
 
-                    {includeNetworkAndProxy ? (
+                    {includeNetworkUrls ? (
                       <p
                         data-testid="import-network-warning"
                         role="alert"
                         className="text-xs font-medium"
                         style={{ color: 'var(--ext-urgent)' }}
                       >
-                        Warning: Applying a different API host or proxy will clear stored passwords
+                        Warning: Applying a different API host will clear your stored API password
                         on Save. Only enable this for configs from a trusted source.
                       </p>
                     ) : (
                       <p className="text-xs" style={{ color: 'var(--ext-muted)' }}>
-                        Current API Base URL, Incident Web URL, and Proxy settings will remain
-                        untouched.
+                        Current API Base URL and Incident Web URL will remain untouched.
                       </p>
                     )}
                   </div>
                 )}
+
+              {/* H1: Server-Side Acknowledge Behavior Diff & Separate Explicit Opt-In */}
+              {importMode === 'replace' && ackDiff !== null && ackDiff.hasAckChanges && (
+                <div
+                  data-testid="import-ack-diff"
+                  className="p-2.5 rounded-[4px] border space-y-2"
+                  style={{
+                    background: 'var(--ext-surface)',
+                    borderColor: includeAckBehavior
+                      ? 'var(--ext-urgent)'
+                      : 'var(--ext-hairline-strong)',
+                  }}
+                >
+                  <div className="text-xs font-semibold">
+                    Acknowledge Button Behavior Changes Detected
+                  </div>
+                  <div className="text-xs font-mono-ops" style={{ color: 'var(--ext-fg-2)' }}>
+                    Ack behavior: {ackDiff.currentAckSummary} → {ackDiff.importedAckSummary}
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="import-include-ack"
+                      checked={includeAckBehavior}
+                      onChange={(e) => {
+                        setIncludeAckBehavior(e.target.checked);
+                      }}
+                    />
+                    <span>Also apply imported Acknowledge button behavior</span>
+                  </label>
+
+                  {includeAckBehavior ? (
+                    <p
+                      data-testid="import-ack-warning"
+                      role="alert"
+                      className="text-xs font-medium"
+                      style={{ color: 'var(--ext-urgent)' }}
+                    >
+                      {ackDiff.enablesServerWrites
+                        ? 'Warning: Imported Acknowledge behavior enables live IBM OCM server writes (POST /api/incimgmt/v1/{id}) when you click Acknowledge. Verify target state, team, and owner settings carefully.'
+                        : 'Imported Acknowledge behavior will overwrite your current setting on Save.'}
+                    </p>
+                  ) : (
+                    <p className="text-xs" style={{ color: 'var(--ext-muted)' }}>
+                      Current Acknowledge button behavior ({ackDiff.currentAckSummary}) will remain
+                      untouched.
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -650,8 +816,8 @@ export function DiagnosticsTab({
               Poll Telemetry &amp; Diagnostics
             </h2>
             <p className="text-xs mt-0.5" style={{ color: 'var(--ext-muted)' }}>
-              Ring buffer of recent polls (max 100). Credentials, Basic/Bearer headers, and tokens
-              are automatically redacted before export.
+              Ring buffer of recent polls (max 100). Credentials, Basic/Bearer headers, and stored
+              secrets are redacted by the background service worker before preview or export.
             </p>
           </div>
 
@@ -670,10 +836,11 @@ export function DiagnosticsTab({
 
             <button
               type="button"
+              disabled={isExportingDiagnostics}
               onClick={() => {
-                setShowJsonPreview((prev) => !prev);
+                void handleTogglePreview();
               }}
-              className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer"
+              className="px-2.5 py-1 rounded-[4px] border text-xs font-medium cursor-pointer disabled:opacity-50"
               style={{ borderColor: 'var(--ext-hairline-strong)', color: 'var(--ext-fg)' }}
             >
               {showJsonPreview ? 'Hide Redacted JSON' : 'Preview Redacted JSON'}
@@ -681,8 +848,11 @@ export function DiagnosticsTab({
 
             <button
               type="button"
-              onClick={handleDownloadJson}
-              className="px-2.5 py-1 rounded-[4px] text-xs font-medium cursor-pointer"
+              disabled={isExportingDiagnostics}
+              onClick={() => {
+                void handleDownloadJson();
+              }}
+              className="px-2.5 py-1 rounded-[4px] text-xs font-medium cursor-pointer disabled:opacity-50"
               style={{ background: 'var(--ext-action-bg)', color: 'var(--ext-action-fg)' }}
             >
               Download Redacted JSON
@@ -731,9 +901,6 @@ export function DiagnosticsTab({
                   Endpoint
                 </th>
                 <th scope="col" className="py-2 pr-3 font-medium">
-                  Proxy
-                </th>
-                <th scope="col" className="py-2 pr-3 font-medium">
                   Status
                 </th>
                 <th scope="col" className="py-2 pr-3 font-medium">
@@ -747,7 +914,7 @@ export function DiagnosticsTab({
             <tbody className="divide-y" style={{ borderColor: 'var(--ext-hairline)' }}>
               {runtimeState.pollLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-4 text-xs" style={{ color: 'var(--ext-muted)' }}>
+                  <td colSpan={5} className="py-4 text-xs" style={{ color: 'var(--ext-muted)' }}>
                     No poll telemetry recorded yet. Click Poll Now to run a poll.
                   </td>
                 </tr>
@@ -758,7 +925,6 @@ export function DiagnosticsTab({
                       {formatUtcTimestamp(entry.timestamp)}
                     </td>
                     <td className="py-2 pr-3">{entry.endpoint}</td>
-                    <td className="py-2 pr-3 uppercase">{entry.proxyMode}</td>
                     <td
                       className="py-2 pr-3 whitespace-nowrap"
                       style={{
@@ -767,9 +933,7 @@ export function DiagnosticsTab({
                             ? 'var(--ext-muted)'
                             : entry.ok
                               ? 'var(--ext-ok)'
-                              : entry.httpStatus === 407
-                                ? 'var(--ext-warn)'
-                                : 'var(--ext-urgent)',
+                              : 'var(--ext-urgent)',
                       }}
                     >
                       {entry.notModified === true
@@ -796,7 +960,7 @@ export function DiagnosticsTab({
               color: 'var(--ext-fg-2)',
             }}
           >
-            {redactedExportText}
+            {serverRedactedJson ?? buildLocalFallbackDiagnosticsJson()}
           </pre>
         )}
       </section>

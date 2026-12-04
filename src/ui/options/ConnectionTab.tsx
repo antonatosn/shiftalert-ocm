@@ -3,6 +3,7 @@ import {
   deriveIncidentWebUrlTemplate,
   inferUserFromApiKey,
   isAllowedApiUrl,
+  isAllowedIncidentWebUrlTemplate,
   toChromeOriginPattern,
 } from '../../shared/schemas.js';
 import type {
@@ -92,6 +93,7 @@ export function ConnectionTab({
 
   const apiUrlBlank = config.apiBaseUrl.trim().length === 0;
   const apiUrlValid = !apiUrlBlank && isAllowedApiUrl(config.apiBaseUrl);
+  const webUrlTemplateValid = isAllowedIncidentWebUrlTemplate(config.incidentWebUrlTemplate);
   const apiOriginPattern = useMemo(
     () => toChromeOriginPattern(config.apiBaseUrl),
     [config.apiBaseUrl],
@@ -249,30 +251,15 @@ export function ConnectionTab({
     setTestError(null);
 
     try {
-      const hasSecretOverrides =
-        draftSecrets.apiKeyPasswordTouched ||
-        draftSecrets.proxyPasswordTouched ||
-        draftSecrets.reverseProxyHeadersTouched;
-
-      const secretsOverride: {
-        apiKeyPassword?: string;
-        proxyPassword?: string;
-        reverseProxyHeaders?: Record<string, string>;
-      } = {};
-      if (draftSecrets.apiKeyPasswordTouched) {
-        secretsOverride.apiKeyPassword = draftSecrets.apiKeyPassword;
-      }
-      if (draftSecrets.proxyPasswordTouched) {
-        secretsOverride.proxyPassword = draftSecrets.proxyPassword;
-      }
-      if (draftSecrets.reverseProxyHeadersTouched) {
-        secretsOverride.reverseProxyHeaders = { ...draftSecrets.reverseProxyHeaders };
-      }
+      const hasSecretOverrides = draftSecrets.apiKeyPasswordTouched;
+      const secretsOverride = hasSecretOverrides
+        ? { apiKeyPassword: draftSecrets.apiKeyPassword }
+        : undefined;
 
       const res = await sendExtensionRequest({
         type: 'TEST_CONNECTION',
         configOverride: config,
-        ...(hasSecretOverrides ? { secretsOverride } : {}),
+        ...(secretsOverride !== undefined ? { secretsOverride } : {}),
       });
 
       if (!res.ok) {
@@ -439,6 +426,8 @@ export function ConnectionTab({
             id="conn-incident-url-template"
             type="text"
             value={config.incidentWebUrlTemplate}
+            aria-invalid={!webUrlTemplateValid}
+            aria-describedby={!webUrlTemplateValid ? 'conn-web-url-error' : undefined}
             onChange={(e) => {
               const incidentWebUrlTemplate = e.target.value;
               updateWebUrlLinked(false);
@@ -448,10 +437,23 @@ export function ConnectionTab({
             className="w-full px-2.5 py-1.5 rounded-[4px] text-xs font-mono-ops border outline-none"
             style={{
               background: 'var(--ext-input)',
-              borderColor: 'var(--ext-hairline-strong)',
+              borderColor: !webUrlTemplateValid
+                ? 'var(--ext-urgent)'
+                : 'var(--ext-hairline-strong)',
               color: 'var(--ext-fg)',
             }}
           />
+          {!webUrlTemplateValid && (
+            <p
+              id="conn-web-url-error"
+              data-testid="conn-web-url-error"
+              className="text-xs font-mono-ops"
+              style={{ color: 'var(--ext-urgent)' }}
+            >
+              Incident Web UI URL template must use https:// (http:// is allowed only for localhost
+              / 127.0.0.1) with no embedded credentials.
+            </p>
+          )}
         </div>
       </div>
 
@@ -689,9 +691,8 @@ export function ConnectionTab({
             Session-Only Secrets (<code className="font-mono-ops">chrome.storage.session</code>)
           </div>
           <div style={{ color: 'var(--ext-muted)' }}>
-            Keep API key and proxy passwords in browser session memory only (cleared when Chrome
-            closes). Credentials are never written to{' '}
-            <code className="font-mono-ops">storage.sync</code>.
+            Keep your API key password in browser session memory only (cleared when Chrome closes).
+            Credentials are never written to <code className="font-mono-ops">storage.sync</code>.
           </div>
         </label>
       </div>

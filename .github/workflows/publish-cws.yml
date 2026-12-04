@@ -62,8 +62,10 @@ jobs:
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const version = typeof manifest.version === 'string' ? manifest.version.trim() : '';
 
-          if (!version) {
-            throw new Error('manifest.json is missing a valid "version" string.');
+          if (!/^\d+(\.\d+){0,3}$/.test(version)) {
+            throw new Error(
+              `manifest.json "version" must match Chrome extension numeric format (/^\\d+(\\.\\d+){0,3}$/), got "${version}".`,
+            );
           }
           if (pkg.version !== version) {
             throw new Error(`Version mismatch: manifest.json (${version}) !== package.json (${pkg.version}).`);

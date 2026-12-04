@@ -1,4 +1,4 @@
-import type { NotificationPermissionLevel, ProxyControlLevel } from './types.js';
+import type { NotificationPermissionLevel } from './types.js';
 
 export interface ChromeStorageAreaAdapter {
   get(
@@ -19,18 +19,6 @@ export interface ChromeAlarmsAdapter {
   get(name: string): Promise<chrome.alarms.Alarm | undefined>;
   getAll(): Promise<readonly chrome.alarms.Alarm[]>;
   clear(name: string): Promise<boolean>;
-}
-
-export interface ProxySettingsGetResult {
-  readonly levelOfControl: ProxyControlLevel;
-  readonly value: unknown;
-}
-
-export interface ChromeProxyAdapter {
-  getSettings(): Promise<ProxySettingsGetResult>;
-  setPacScript(pacScriptData: string): Promise<void>;
-  setPacUrl(url: string): Promise<void>;
-  clear(): Promise<void>;
 }
 
 export interface ChromeNotificationsAdapter {
@@ -105,7 +93,6 @@ export interface HttpClient {
 export interface ChromeAdapters {
   readonly storage: ChromeStorageAdapter;
   readonly alarms: ChromeAlarmsAdapter;
-  readonly proxy: ChromeProxyAdapter;
   readonly notifications: ChromeNotificationsAdapter;
   readonly action: ChromeActionAdapter;
   readonly offscreen: ChromeOffscreenAdapter;
@@ -125,18 +112,6 @@ function getChromeOrThrow(): typeof chrome {
 
 function normalizePermissionLevel(level: string): NotificationPermissionLevel {
   return level === 'denied' ? 'denied' : 'granted';
-}
-
-function normalizeControlLevel(level: string): ProxyControlLevel {
-  switch (level) {
-    case 'not_controllable':
-    case 'controlled_by_other_extensions':
-    case 'controllable_by_this_extension':
-    case 'controlled_by_this_extension':
-      return level;
-    default:
-      return 'not_controllable';
-  }
 }
 
 function isStringArray(
@@ -195,45 +170,6 @@ export function createChromeAlarmsAdapter(): ChromeAlarmsAdapter {
     },
     getAll: async () => getChromeOrThrow().alarms.getAll(),
     clear: async (name) => getChromeOrThrow().alarms.clear(name),
-  };
-}
-
-export function createChromeProxyAdapter(): ChromeProxyAdapter {
-  return {
-    getSettings: async () => {
-      const res = await getChromeOrThrow().proxy.settings.get({});
-      return {
-        levelOfControl: normalizeControlLevel(res.levelOfControl),
-        value: res.value,
-      };
-    },
-    setPacScript: async (pacScriptData) => {
-      await getChromeOrThrow().proxy.settings.set({
-        scope: 'regular',
-        value: {
-          mode: 'pac_script',
-          pacScript: {
-            data: pacScriptData,
-            mandatory: false,
-          },
-        },
-      });
-    },
-    setPacUrl: async (url) => {
-      await getChromeOrThrow().proxy.settings.set({
-        scope: 'regular',
-        value: {
-          mode: 'pac_script',
-          pacScript: {
-            url,
-            mandatory: false,
-          },
-        },
-      });
-    },
-    clear: async () => {
-      await getChromeOrThrow().proxy.settings.clear({ scope: 'regular' });
-    },
   };
 }
 
@@ -381,7 +317,6 @@ export function createDefaultChromeAdapters(): ChromeAdapters {
   return {
     storage: createChromeStorageAdapter(),
     alarms: createChromeAlarmsAdapter(),
-    proxy: createChromeProxyAdapter(),
     notifications: createChromeNotificationsAdapter(),
     action: createChromeActionAdapter(),
     offscreen: createChromeOffscreenAdapter(),

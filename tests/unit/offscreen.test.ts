@@ -175,16 +175,26 @@ describe('offscreen audio controller', () => {
       removeListener: removeListenerSpy,
     } as unknown as typeof chrome.runtime.onMessage;
 
-    const unregister = registerOffscreenMessageListener(controller, fakeEvent);
+    const unregister = registerOffscreenMessageListener(
+      controller,
+      fakeEvent,
+      'test-ext-id',
+      'chrome-extension://test-ext-id/',
+    );
     expect(capturedListener).toBeDefined();
+
+    const validSender = {
+      id: 'test-ext-id',
+      url: 'chrome-extension://test-ext-id/service-worker.js',
+    } as chrome.runtime.MessageSender;
 
     // Ignores non-audio messages synchronously
     const sendRespIgnored = vi.fn();
-    expect(capturedListener?.({ type: 'POLL_NOW' }, {}, sendRespIgnored)).toBe(false);
+    expect(capturedListener?.({ type: 'POLL_NOW' }, validSender, sendRespIgnored)).toBe(false);
 
     // Handles STOP_SIREN asynchronously
     const sendRespStop = vi.fn();
-    const keepChannel = capturedListener?.({ type: 'STOP_SIREN' }, {}, sendRespStop);
+    const keepChannel = capturedListener?.({ type: 'STOP_SIREN' }, validSender, sendRespStop);
     expect(keepChannel).toBe(true);
     await vi.waitFor(() => {
       expect(sendRespStop).toHaveBeenCalledWith({ ok: true, type: 'STOP_SIREN' });
@@ -204,9 +214,14 @@ describe('offscreen audio controller', () => {
       }),
       removeListener: vi.fn(),
     } as unknown as typeof chrome.runtime.onMessage;
-    registerOffscreenMessageListener(throwingController, errEvent);
+    registerOffscreenMessageListener(
+      throwingController,
+      errEvent,
+      'test-ext-id',
+      'chrome-extension://test-ext-id/',
+    );
     const sendErrResp = vi.fn();
-    errListener?.({ type: 'PLAY_SIREN', priority: 1, volume: 0.8 }, {}, sendErrResp);
+    errListener?.({ type: 'PLAY_SIREN', priority: 1, volume: 0.8 }, validSender, sendErrResp);
     await vi.waitFor(() => {
       expect(sendErrResp).toHaveBeenCalledWith({
         ok: false,
@@ -275,9 +290,20 @@ describe('offscreen audio controller', () => {
       }),
       removeListener: vi.fn(),
     } as unknown as typeof chrome.runtime.onMessage;
-    registerOffscreenMessageListener(controller, fakeEvent);
+    registerOffscreenMessageListener(
+      controller,
+      fakeEvent,
+      'test-ext-id',
+      'chrome-extension://test-ext-id/',
+    );
     const sendResp = vi.fn();
-    expect(captured?.({ type: 'SET_FAST_POLL', intervalMs: 5000 }, {}, sendResp)).toBe(true);
+    expect(
+      captured?.(
+        { type: 'SET_FAST_POLL', intervalMs: 5000 },
+        { id: 'test-ext-id', url: 'chrome-extension://test-ext-id/service-worker.js' },
+        sendResp,
+      ),
+    ).toBe(true);
     await vi.waitFor(() => {
       expect(sendResp).toHaveBeenCalledWith({
         ok: true,
@@ -374,7 +400,7 @@ describe('offscreen audio controller', () => {
     expect(controller.getCurrentPriority()).toBeNull();
   });
 
-  it('ignores runtime messages from foreign sender IDs (I1)', async () => {
+  it('strictly verifies runtime message sender ID, URL prefix, and tab origin (L6)', async () => {
     const mockCtx = createMockAudioContext();
     const controller = createOffscreenAudioController(() => mockCtx.ctx);
     type MsgListener = (
@@ -390,21 +416,63 @@ describe('offscreen audio controller', () => {
       removeListener: vi.fn(),
     } as unknown as typeof chrome.runtime.onMessage;
 
-    registerOffscreenMessageListener(controller, fakeEvent, 'self-extension-id');
+    registerOffscreenMessageListener(
+      controller,
+      fakeEvent,
+      'self-extension-id',
+      'chrome-extension://self-extension-id/',
+    );
 
-    const foreignResp = vi.fn();
-    expect(
-      listener?.(
-        { type: 'PLAY_SIREN', priority: 1, volume: 0.9, loop: true },
-        { id: 'foreign-extension-id' },
-        foreignResp,
-      ),
-    ).toBe(false);
-    expect(foreignResp).not.toHaveBeenCalled();
+    const rejectedResp = vi.fn();
+    for (const badSender of [
+      {},
+      { id: 'foreign-extension-id', url: 'chrome-extension://foreign-extension-id/bg.js' },
+      { id: 'self-extension-id', url: 'https://evil.example.com/page.html' },
+      {
+        id: 'self-extension-id',
+        url: 'chrome-extension://self-extension-id/src/ui/options/options.html',
+        tab: { id: 1, url: 'https://evil.example.com/' } as chrome.tabs.Tab,
+      },
+    ]) {
+      expect(
+        listener?.(
+          { type: 'PLAY_SIREN', priority: 1, volume: 0.9, loop: true },
+          badSender,
+          rejectedResp,
+        ),
+      ).toBe(false);
+    }
+    expect(rejectedResp).not.toHaveBeenCalled();
     expect(controller.isPlaying()).toBe(false);
 
+    // Extension-origin Options tab is allowed to preview/stop sirens
+    const optionsTabResp = vi.fn();
+    expect(
+      listener?.(
+        { type: 'STOP_SIREN' },
+        {
+          id: 'self-extension-id',
+          url: 'chrome-extension://self-extension-id/src/ui/options/options.html',
+          tab: {
+            id: 2,
+            url: 'chrome-extension://self-extension-id/src/ui/options/options.html',
+          } as chrome.tabs.Tab,
+        },
+        optionsTabResp,
+      ),
+    ).toBe(true);
+    await vi.waitFor(() => {
+      expect(optionsTabResp).toHaveBeenCalledWith({ ok: true, type: 'STOP_SIREN' });
+    });
+
     const selfResp = vi.fn();
-    expect(listener?.({ type: 'STOP_SIREN' }, { id: 'self-extension-id' }, selfResp)).toBe(true);
+    expect(
+      listener?.(
+        { type: 'STOP_SIREN' },
+        { id: 'self-extension-id', url: 'chrome-extension://self-extension-id/service-worker.js' },
+        selfResp,
+      ),
+    ).toBe(true);
     await vi.waitFor(() => {
       expect(selfResp).toHaveBeenCalledWith({ ok: true, type: 'STOP_SIREN' });
     });

@@ -6,7 +6,11 @@ import {
 } from '../../shared/filter-validator.js';
 import { type BulkGroupEntry, parseBulkGroupInput } from '../../shared/group-bulk-parser.js';
 import { evaluateRules, type RuleIncidentLike } from '../../shared/rule-engine.js';
-import { buildEffectiveTeamAliases } from '../../shared/schemas.js';
+import {
+  buildEffectiveTeamAliases,
+  getOwnRecordValue,
+  isSafeRecordKey,
+} from '../../shared/schemas.js';
 import type {
   AlertRule,
   AlertRuleAction,
@@ -1390,12 +1394,15 @@ export function FiltersTab({
   const handleOverrideSyncedGroup = (group: OcmGroup): void => {
     const key =
       group.id !== undefined && group.id.trim().length > 0 ? group.id.trim() : group.name.trim();
+    if (!isSafeRecordKey(key)) {
+      return;
+    }
     const displayLabel = getGroupDisplayLabel(group);
     onChangeConfig((prev) => ({
       ...prev,
       teamAliases: {
         ...prev.teamAliases,
-        [key]: prev.teamAliases[key] ?? displayLabel,
+        [key]: getOwnRecordValue(prev.teamAliases, key) ?? displayLabel,
       },
     }));
   };
@@ -1434,15 +1441,19 @@ export function FiltersTab({
       const migratedToGuid = resolvedGuid.length > 0 && resolvedGuid !== trimmed;
 
       onChangeConfig((prev) => {
-        const currentAlias = prev.teamAliases[trimmed]?.trim() ?? '';
+        const currentAlias = getOwnRecordValue(prev.teamAliases, trimmed)?.trim() ?? '';
         const shouldUseOfficialLabel = currentAlias.length === 0 || currentAlias === trimmed;
         const resolvedAlias = shouldUseOfficialLabel ? displayName : currentAlias;
 
-        if (migratedToGuid) {
+        if (migratedToGuid && isSafeRecordKey(resolvedGuid)) {
           const nextAliases: Record<string, string> = {};
           for (const [k, v] of Object.entries(prev.teamAliases)) {
+            if (!isSafeRecordKey(k)) {
+              continue;
+            }
             if (k.trim() === trimmed) {
-              const existingCanonical = prev.teamAliases[resolvedGuid]?.trim() ?? '';
+              const existingCanonical =
+                getOwnRecordValue(prev.teamAliases, resolvedGuid)?.trim() ?? '';
               nextAliases[resolvedGuid] =
                 shouldUseOfficialLabel && existingCanonical.length > 0
                   ? existingCanonical
@@ -1451,13 +1462,13 @@ export function FiltersTab({
               nextAliases[k] = v;
             }
           }
-          if (!(resolvedGuid in nextAliases)) {
+          if (!Object.hasOwn(nextAliases, resolvedGuid)) {
             nextAliases[resolvedGuid] = resolvedAlias;
           }
           return { ...prev, teamAliases: nextAliases };
         }
 
-        if (shouldUseOfficialLabel && currentAlias !== displayName) {
+        if (shouldUseOfficialLabel && currentAlias !== displayName && isSafeRecordKey(trimmed)) {
           return {
             ...prev,
             teamAliases: {
@@ -2328,7 +2339,7 @@ export function FiltersTab({
                 const kind = classifyGroupId(trimmedId);
                 const observedCount = observedTeams.counts.get(trimmedId) ?? 0;
                 const enumVerified = observedTeams.enumValues.has(trimmedId);
-                const checkFeedback = groupCheckStatus[trimmedId];
+                const checkFeedback = getOwnRecordValue(groupCheckStatus, trimmedId);
 
                 let verificationLabel = 'Unchecked';
                 let verificationColor = 'var(--ext-muted)';

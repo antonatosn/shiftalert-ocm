@@ -410,12 +410,14 @@ function exceedsMissingCharBound(token: string, candidate: string, maxDist: numb
   return false;
 }
 
+const MAX_TYPO_WORD_LENGTH = 64;
+
 function matchTypoWord(
   lowerText: string,
   words: readonly WordSpan[],
   token: string,
 ): TokenFieldMatch | undefined {
-  if (token.length < 3) {
+  if (token.length < 3 || token.length > MAX_TYPO_WORD_LENGTH) {
     return undefined;
   }
 
@@ -424,6 +426,7 @@ function matchTypoWord(
 
   for (const word of words) {
     if (
+      word.text.length > MAX_TYPO_WORD_LENGTH ||
       Math.abs(word.text.length - token.length) > maxDist ||
       exceedsMissingCharBound(token, word.text, maxDist)
     ) {
@@ -509,8 +512,12 @@ function resolveServiceText(
     return incident.service;
   }
 
-  const events =
-    eventsByIncidentId?.[incident.id] ?? incident.cachedEvents ?? incident.events ?? [];
+  const eventsFromMap =
+    eventsByIncidentId !== undefined && Object.hasOwn(eventsByIncidentId, incident.id)
+      ? eventsByIncidentId[incident.id]
+      : undefined;
+  const events: readonly SearchableEventLike[] =
+    eventsFromMap ?? incident.cachedEvents ?? incident.events ?? [];
   const seen = new Set<string>();
   const parts: string[] = [];
 
@@ -547,7 +554,11 @@ function buildFieldValues(
   incident: SearchableIncidentLike,
   options?: FuzzySearchOptions,
 ): Readonly<Record<FuzzyFieldName, string>> {
-  const aliasFromMap = options?.teamAliases?.[incident.team];
+  const rawAliasFromMap =
+    options?.teamAliases !== undefined && Object.hasOwn(options.teamAliases, incident.team)
+      ? options.teamAliases[incident.team]
+      : undefined;
+  const aliasFromMap = typeof rawAliasFromMap === 'string' ? rawAliasFromMap : undefined;
   const teamAlias = incident.teamAlias ?? aliasFromMap ?? incident.team;
   return {
     displayId: incident.displayId,

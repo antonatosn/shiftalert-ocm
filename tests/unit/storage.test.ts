@@ -5,7 +5,6 @@ import {
   createChromeNotificationsAdapter,
   createChromeOffscreenAdapter,
   createChromePermissionsAdapter,
-  createChromeProxyAdapter,
   createChromeRuntimeAdapter,
   createChromeStorageAdapter,
   createChromeTabsAdapter,
@@ -147,10 +146,7 @@ describe('StorageRepository', () => {
 
     await repo.saveSecrets({
       apiKeyPassword: 'secret-api-password',
-      proxyPassword: 'secret-proxy-password',
-      reverseProxyHeaders: { 'X-Relay-Token': 'relay-secret' },
       apiOrigin: 'https://ocm.example.com',
-      proxyTarget: 'proxy.example.com:1080',
     });
 
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(true);
@@ -158,28 +154,23 @@ describe('StorageRepository', () => {
     const savedSecrets = await repo.getSecrets();
     expect(savedSecrets.apiKeyPassword).toBe('secret-api-password');
     expect(savedSecrets.apiOrigin).toBe('https://ocm.example.com');
-    expect(savedSecrets.proxyTarget).toBe('proxy.example.com:1080');
 
     const sessionCfg = { ...createDefaultConfig(), sessionOnlySecrets: true };
     await repo.saveConfig(sessionCfg);
 
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(false);
     expect(sessionStore.has(SECRETS_STORAGE_KEY)).toBe(true);
-    expect((await repo.getSecrets()).proxyPassword).toBe('secret-proxy-password');
+    expect((await repo.getSecrets()).apiKeyPassword).toBe('secret-api-password');
 
     const updated = await repo.updateSecrets({ apiKeyPassword: 'rotated-password' });
     expect(updated.apiKeyPassword).toBe('rotated-password');
-    expect(updated.proxyPassword).toBe('secret-proxy-password');
     expect(updated.apiOrigin).toBe('https://ocm.example.com');
-    expect(updated.proxyTarget).toBe('proxy.example.com:1080');
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(false);
 
     const rebound = await repo.updateSecrets({
       apiOrigin: 'https://ocm-eu.example.com',
-      proxyTarget: '',
     });
     expect(rebound.apiOrigin).toBe('https://ocm-eu.example.com');
-    expect(rebound.proxyTarget).toBe('');
 
     // Toggle back to persistent local storage
     await repo.saveConfig({ ...sessionCfg, sessionOnlySecrets: false });
@@ -196,6 +187,47 @@ describe('StorageRepository', () => {
     expect(localStore.has(SECRETS_STORAGE_KEY)).toBe(false);
   });
 
+  it('migrates legacy v1.0.1/v1.0.2 storage by backfilling apiOrigin, stripping proxy fields, and clearing orphaned secrets (M1)', async () => {
+    const { adapter, localStore, sessionStore } = createMemoryStorageAdapter();
+    const repo = createStorageRepository(adapter);
+
+    // Case 1: v1.0.1 upgrade with apiBaseUrl set, legacy proxyConfig, and unbound secrets
+    localStore.set(CONFIG_STORAGE_KEY, {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      proxyConfig: { mode: 'scoped', scheme: 'HTTP', host: 'proxy.example.com', port: 8080 },
+    });
+    localStore.set(SECRETS_STORAGE_KEY, {
+      apiKeyPassword: 'legacy-api-password',
+      proxyPassword: 'legacy-proxy-password',
+      reverseProxyHeaders: { 'X-Old': 'secret' },
+      apiOrigin: '',
+      proxyTarget: 'proxy.example.com:8080',
+    });
+    sessionStore.set(SECRETS_STORAGE_KEY, { apiKeyPassword: 'stale-session-copy', apiOrigin: '' });
+
+    await repo.migrateLegacyStorage();
+    repo.invalidateCache();
+
+    const migratedConfig = localStore.get(CONFIG_STORAGE_KEY) as Record<string, unknown>;
+    expect(Object.hasOwn(migratedConfig, 'proxyConfig')).toBe(false);
+
+    const migratedSecrets = localStore.get(SECRETS_STORAGE_KEY) as Record<string, unknown>;
+    expect(migratedSecrets).toEqual({
+      apiKeyPassword: 'legacy-api-password',
+      apiOrigin: 'https://ocm.example.com',
+    });
+    expect(sessionStore.has(SECRETS_STORAGE_KEY)).toBe(false);
+
+    // Case 2: Orphaned unbound secret with blank apiBaseUrl is scrubbed
+    repo.invalidateCache();
+    localStore.set(CONFIG_STORAGE_KEY, { ...createDefaultConfig(), apiBaseUrl: '' });
+    localStore.set(SECRETS_STORAGE_KEY, { apiKeyPassword: 'orphaned-secret', apiOrigin: '' });
+
+    await repo.migrateLegacyStorage();
+    expect(await repo.getSecrets()).toEqual({ apiKeyPassword: '', apiOrigin: '' });
+  });
+
   it('maintains bounded ring buffer for poll logs and persists incidents, attributes, watchdog, and notificationHealth', async () => {
     const { adapter } = createMemoryStorageAdapter();
     const repo = createStorageRepository(adapter);
@@ -205,7 +237,6 @@ describe('StorageRepository', () => {
         id: `poll-${String(i)}`,
         timestamp: `2026-11-29T16:00:0${String(i)}.000Z`,
         endpoint: '/incidentquery/v2',
-        proxyMode: 'system',
         httpStatus: 200,
         latencyMs: 50 + i,
         incidentCount: i,
@@ -284,7 +315,6 @@ describe('StorageRepository', () => {
 
     const state = await repo.getRuntimeState();
     expect(state.hasSecrets.apiKeyPassword).toBe(true);
-    expect(state.hasSecrets.proxyPassword).toBe(false);
     expect(Object.keys(state.incidentsById)).toHaveLength(1);
     expect(state.watchdog.status).toBe('degraded');
     expect(state.notificationHealth.desktopDeliveryStatus).toBe('verified');
@@ -362,7 +392,6 @@ describe('StorageRepository', () => {
       id: 'hot-1',
       timestamp: '2026-11-29T18:38:05.000Z',
       endpoint: '/incidentquery/v2',
-      proxyMode: 'system',
       httpStatus: 304,
       latencyMs: 9,
       incidentCount: 1,
@@ -411,9 +440,8 @@ describe('chrome-adapters', () => {
     await expect(storage.local.get('k')).rejects.toThrow('Chrome extension APIs are not available');
   });
 
-  it('wraps Chrome extension APIs including notifications, runtime, tabs, proxy, alarms, action, offscreen, windows, permissions, and fetch', async () => {
+  it('wraps Chrome extension APIs including notifications, runtime, tabs, alarms, action, offscreen, windows, permissions, and fetch', async () => {
     let permissionCb: ((level: string) => void) | undefined;
-    const proxySetSpy = vi.fn().mockResolvedValue(undefined);
     const mockLocal = {
       get: vi.fn().mockResolvedValue({ foo: 'bar' }),
       set: vi.fn().mockResolvedValue(undefined),
@@ -434,16 +462,6 @@ describe('chrome-adapters', () => {
         get: vi.fn().mockResolvedValue(undefined),
         getAll: vi.fn().mockResolvedValue([]),
         clear: vi.fn().mockResolvedValue(true),
-      },
-      proxy: {
-        settings: {
-          get: vi
-            .fn()
-            .mockResolvedValueOnce({ levelOfControl: 'controlled_by_this_extension', value: {} })
-            .mockResolvedValueOnce({ levelOfControl: 'unknown_value', value: {} }),
-          set: proxySetSpy,
-          clear: vi.fn().mockResolvedValue(undefined),
-        },
       },
       notifications: {
         create: vi.fn((_id: string, _opts: unknown, cb: (id: string) => void) => {
@@ -519,34 +537,6 @@ describe('chrome-adapters', () => {
     await adapters.alarms.get('poll');
     await adapters.alarms.getAll();
     await expect(adapters.alarms.clear('poll')).resolves.toBe(true);
-
-    expect((await adapters.proxy.getSettings()).levelOfControl).toBe(
-      'controlled_by_this_extension',
-    );
-    expect((await adapters.proxy.getSettings()).levelOfControl).toBe('not_controllable');
-    await adapters.proxy.setPacScript('function FindProxyForURL() { return "DIRECT"; }');
-    await adapters.proxy.setPacUrl('https://pac.corp.internal/proxy.pac');
-    await adapters.proxy.clear();
-    expect(proxySetSpy).toHaveBeenNthCalledWith(1, {
-      scope: 'regular',
-      value: {
-        mode: 'pac_script',
-        pacScript: {
-          data: 'function FindProxyForURL() { return "DIRECT"; }',
-          mandatory: false,
-        },
-      },
-    });
-    expect(proxySetSpy).toHaveBeenNthCalledWith(2, {
-      scope: 'regular',
-      value: {
-        mode: 'pac_script',
-        pacScript: {
-          url: 'https://pac.corp.internal/proxy.pac',
-          mandatory: false,
-        },
-      },
-    });
 
     await expect(
       adapters.notifications.create('n1', {
@@ -632,7 +622,6 @@ describe('chrome-adapters', () => {
 
     // Direct factory smoke checks
     expect(createChromeAlarmsAdapter()).toBeDefined();
-    expect(createChromeProxyAdapter()).toBeDefined();
     expect(createChromeNotificationsAdapter()).toBeDefined();
     expect(createChromeActionAdapter()).toBeDefined();
     expect(createChromeOffscreenAdapter()).toBeDefined();

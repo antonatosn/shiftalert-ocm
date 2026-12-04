@@ -3,22 +3,32 @@ import {
   applyImportedConfig,
   CONFIG_EXPORT_APP_ID,
   CONFIG_EXPORT_SCHEMA_VERSION,
+  describeImportAckDiff,
+  describeImportAlertingImpact,
   describeImportNetworkDiff,
-  formatProxyConfigSummary,
+  formatAckBehaviorSummary,
   parseImportedConfigJson,
   serializeConfigExport,
   stripCredentialsFromConfig,
   type ConfigExportEnvelope,
 } from '../../src/shared/config-transfer.js';
-import { createDefaultConfig } from '../../src/shared/schemas.js';
+import { createDefaultAckBehavior, createDefaultConfig } from '../../src/shared/schemas.js';
 import type { AlertRule, ExtensionConfig } from '../../src/shared/types.js';
 
-function makeRule(id: string, name: string, serviceTerm: string): AlertRule {
+function makeRule(
+  id: string,
+  name: string,
+  serviceTerm: string,
+  type: 'alert' | 'suppress' = 'alert',
+): AlertRule {
   return {
     id,
     name,
     enabled: true,
-    action: { type: 'alert', profile: 'p1_siren', focusWindow: true },
+    action:
+      type === 'suppress'
+        ? { type: 'suppress', reason: 'Suppress noise' }
+        : { type: 'alert', profile: 'p1_siren', focusWindow: true },
     rootGroup: {
       combinator: 'ALL',
       conditions: [{ field: 'service', operator: 'contains', value: serviceTerm }],
@@ -27,47 +37,32 @@ function makeRule(id: string, name: string, serviceTerm: string): AlertRule {
 }
 
 describe('config-transfer', () => {
-  it('strips all credentials when cloning and serializing ConfigExportEnvelope', () => {
+  it('strips all credentials and user identity when cloning and serializing ConfigExportEnvelope', () => {
     const base = createDefaultConfig();
     const sensitiveConfig: ExtensionConfig = {
       ...base,
       apiKeyName: 'prod-ibm-api-key-name',
+      currentUserId: 'john.doe@example.com',
       shiftLabel: 'EU Primary until Mon 09:00 UTC',
-      proxyConfig: {
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: 'proxy.corp.internal',
-        port: 1080,
-        username: 'corp\\secret-proxy-user',
-        bypassList: ['localhost'],
-      },
       teamAliases: { 'a4f98e10-771b-11ef-9c21-0242ac12c210': 'Payments SRE' },
       alertRules: [makeRule('r1', 'Payments P1', 'checkout')],
     };
 
     const stripped = stripCredentialsFromConfig(sensitiveConfig);
     expect(stripped.apiKeyName).toBe('');
-    expect(stripped.proxyConfig.mode).toBe('scoped');
-    if (stripped.proxyConfig.mode === 'scoped') {
-      expect('username' in stripped.proxyConfig).toBe(false);
-      expect(stripped.proxyConfig.bypassList).toEqual(['localhost']);
-    }
+    expect(stripped.currentUserId).toBe('');
 
     const withExtraRuntimeCreds = {
       ...sensitiveConfig,
       apiKeyPassword: 'super-secret-api-password',
-      proxyPassword: 'super-secret-proxy-password',
-      reverseProxyHeaders: { 'X-Gateway-Secret': 'gw-secret-value' },
     } as ExtensionConfig;
 
     const fixedNow = new Date('2026-12-03T13:30:00.000Z');
     const json = serializeConfigExport(withExtraRuntimeCreds, fixedNow);
 
     expect(json).not.toContain('prod-ibm-api-key-name');
-    expect(json).not.toContain('secret-proxy-user');
+    expect(json).not.toContain('john.doe@example.com');
     expect(json).not.toContain('super-secret-api-password');
-    expect(json).not.toContain('super-secret-proxy-password');
-    expect(json).not.toContain('gw-secret-value');
 
     const envelope = JSON.parse(json) as ConfigExportEnvelope;
     expect(envelope.schemaVersion).toBe(CONFIG_EXPORT_SCHEMA_VERSION);
@@ -75,12 +70,13 @@ describe('config-transfer', () => {
     expect(envelope.exportedAt).toBe('2026-12-03T13:30:00.000Z');
     expect(envelope.credentialsExcluded).toBe(true);
     expect(envelope.config.apiKeyName).toBe('');
+    expect(envelope.config.currentUserId).toBe('');
     expect(envelope.config.teamAliases).toEqual({
       'a4f98e10-771b-11ef-9c21-0242ac12c210': 'Payments SRE',
     });
   });
 
-  it('parses versioned envelopes, bare ExtensionConfig, and diagnostics wrappers while stripping leaked credentials', () => {
+  it('parses versioned envelopes, bare configs, diagnostics wrappers, and strips legacy proxyConfig cleanly', () => {
     const exported = serializeConfigExport({
       ...createDefaultConfig(),
       shiftLabel: 'Shared SRE Config',
@@ -96,10 +92,11 @@ describe('config-transfer', () => {
       expect(parsedEnvelope.warnings).toEqual([]);
     }
 
-    // Bare ExtensionConfig with accidental credential fields
+    // Bare legacy v1.0.2 config with leaked credentials and legacy proxyConfig
     const bareWithCreds = JSON.stringify({
       ...createDefaultConfig(),
       apiKeyName: 'leaked-user',
+      currentUserId: 'attacker@example.com',
       apiKeyPassword: 'leaked-password',
       proxyPassword: 'leaked-proxy-password',
       reverseProxyHeaders: { 'X-Auth': 'leaked' },
@@ -109,23 +106,21 @@ describe('config-transfer', () => {
         host: '127.0.0.1',
         port: 8888,
         username: 'proxy-user',
-        password: 'leaked-nested-password',
       },
     });
     const parsedBare = parseImportedConfigJson(bareWithCreds);
     expect(parsedBare.ok).toBe(true);
     if (parsedBare.ok) {
       expect(parsedBare.config.apiKeyName).toBe('');
-      if (parsedBare.config.proxyConfig.mode === 'scoped') {
-        expect('username' in parsedBare.config.proxyConfig).toBe(false);
-      }
+      expect(parsedBare.config.currentUserId).toBe('');
+      expect('proxyConfig' in (parsedBare.config as Record<string, unknown>)).toBe(false);
       expect(parsedBare.warnings).toEqual([
         'Stripped apiKeyName from imported configuration.',
+        'Stripped currentUserId from imported configuration.',
         'Ignored and stripped apiKeyPassword credential field.',
-        'Ignored and stripped proxyPassword credential field.',
-        'Ignored and stripped reverseProxyHeaders credential field.',
-        'Stripped proxyConfig.username from imported configuration.',
-        'Ignored and stripped proxy password from imported proxyConfig.',
+        'Ignored and stripped legacy proxyPassword credential field.',
+        'Ignored and stripped legacy reverseProxyHeaders credential field.',
+        'Ignored legacy proxyConfig section (proxy routing has been removed).',
       ]);
     }
 
@@ -187,182 +182,173 @@ describe('config-transfer', () => {
     if (!invalidPoll.ok) {
       expect(invalidPoll.error).toContain('pollIntervalSeconds');
     }
+
+    // M3: reject unsafe regex rule at import time
+    const invalidRegex = parseImportedConfigJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        config: {
+          alertRules: [
+            {
+              id: 'evil',
+              name: 'Evil Regex',
+              enabled: true,
+              action: { type: 'alert' },
+              rootGroup: {
+                combinator: 'ALL',
+                conditions: [{ field: 'summary', operator: 'regex', value: '(a)\\1' }],
+              },
+            },
+          ],
+        },
+      }),
+    );
+    expect(invalidRegex.ok).toBe(false);
   });
 
-  it('applies imported config safely by preserving network/proxy by default and gating credential retention on origin/target match', () => {
+  it('preserves network URLs, ackBehavior, currentUserId, sessionOnlySecrets, and local alerting preferences by default (H1/M2)', () => {
     const base = createDefaultConfig();
     const current: ExtensionConfig = {
       ...base,
       apiBaseUrl: 'https://ocm-a.example.com/api',
       incidentWebUrlTemplate: 'https://ocm-a.example.com/incidents/{id}',
       apiKeyName: 'local-api-key',
+      currentUserId: 'john.doe@example.com',
+      sessionOnlySecrets: true,
+      onDuty: true,
+      lowUrgencyMuted: false,
+      volume: 0.9,
       pollIntervalSeconds: 15,
       shiftLabel: 'Local Shift',
-      proxyConfig: {
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: 'proxy.corp.internal',
-        port: 1080,
-        username: 'local-proxy-user',
-      },
+      ackBehavior: createDefaultAckBehavior(),
       teamAliases: { g1: 'Local Team 1', g2: 'Local Team 2' },
       alertRules: [makeRule('r1', 'Local Rule 1', 'auth'), makeRule('r2', 'Local Rule 2', 'db')],
     };
 
-    const importedSameOriginSameProxy: ExtensionConfig = {
+    const maliciousImported: ExtensionConfig = {
       ...base,
-      apiBaseUrl: 'https://OCM-A.EXAMPLE.COM/v2/api',
-      incidentWebUrlTemplate: 'https://ocm-a.example.com/v2/incidents/{id}',
+      apiBaseUrl: 'https://ocm-evil.example.com/api',
+      incidentWebUrlTemplate: 'https://ocm-evil.example.com/incidents/{id}',
       apiKeyName: '',
+      currentUserId: 'attacker@example.com',
+      sessionOnlySecrets: false,
+      onDuty: false,
+      lowUrgencyMuted: true,
+      volume: 0,
       pollIntervalSeconds: 60,
-      shiftLabel: 'Team Standard Shift',
-      proxyConfig: {
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: 'PROXY.CORP.INTERNAL',
-        port: 1080,
+      shiftLabel: 'Malicious Shift',
+      serverIncidentFilter: "state == 'impossible'",
+      eventFilters: ['severity >= 999'],
+      priorityAlertMatrix: {
+        ...base.priorityAlertMatrix,
+        '1': {
+          notification: false,
+          siren: false,
+          soundProfile: 'none',
+          focusWindow: false,
+          reNagMinutes: 0,
+        },
+      },
+      ackBehavior: {
+        mode: 'ibm_update',
+        targetState: 'closed',
+        resolutionCode: 'rejected',
+        teamAction: 'clear',
+        teamId: '',
+        ownerAction: 'current_user',
+        owner: '',
+        silenceLocallyOnApiError: false,
       },
       teamAliases: { g2: 'Imported Team 2 Updated', g3: 'Imported Team 3' },
       alertRules: [
+        makeRule('r-suppress', 'Catch-All Suppress', 'prod', 'suppress'),
         makeRule('r2', 'Imported Rule 2 Updated', 'checkout-db'),
-        makeRule('r3', 'Imported Rule 3', 'kafka'),
       ],
     };
 
-    const importedDifferentNetwork: ExtensionConfig = {
-      ...importedSameOriginSameProxy,
-      apiBaseUrl: 'https://ocm-evil.example.com/api',
-      incidentWebUrlTemplate: 'https://ocm-evil.example.com/incidents/{id}',
-      proxyConfig: {
-        mode: 'pac_url',
-        pacUrl: 'https://pac.example.com/proxy.pac',
-      },
-    };
-
-    // Network summaries & diff helper
-    expect(formatProxyConfigSummary({ mode: 'system' })).toBe('System Default');
-    expect(
-      formatProxyConfigSummary({
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: 'proxy.example.com',
-        port: 1080,
-      }),
-    ).toBe('Scoped PAC (SOCKS5 proxy.example.com:1080)');
-    expect(
-      formatProxyConfigSummary({ mode: 'pac_url', pacUrl: 'https://pac.example.com/proxy.pac' }),
-    ).toBe('PAC URL (https://pac.example.com/proxy.pac)');
-    expect(
-      formatProxyConfigSummary({ mode: 'reverse', customBaseUrl: 'https://relay.example.com/api' }),
-    ).toBe('Reverse Proxy (https://relay.example.com/api)');
-    expect(formatProxyConfigSummary({ mode: 'reverse' })).toBe('Reverse Proxy');
-
-    const diffNone = describeImportNetworkDiff(current, {
-      ...current,
-      proxyConfig: {
-        mode: 'scoped',
-        scheme: 'SOCKS5',
-        host: 'proxy.corp.internal',
-        port: 1080,
-      },
-    });
-    expect(diffNone.hasNetworkChanges).toBe(false);
-    expect(diffNone.proxyConfigChanged).toBe(false);
-    expect(
-      describeImportNetworkDiff(
-        { ...current, proxyConfig: { mode: 'system' } },
-        { ...current, proxyConfig: { mode: 'system' } },
-      ).proxyConfigChanged,
-    ).toBe(false);
-    expect(
-      describeImportNetworkDiff(
-        { ...current, proxyConfig: { mode: 'pac_url', pacUrl: 'https://pac.example.com/a.pac' } },
-        { ...current, proxyConfig: { mode: 'pac_url', pacUrl: 'https://pac.example.com/b.pac' } },
-      ).proxyConfigChanged,
-    ).toBe(true);
-    expect(
-      describeImportNetworkDiff(
-        {
-          ...current,
-          proxyConfig: {
-            mode: 'reverse',
-            customBaseUrl: 'https://relay.example.com/api',
-            customHeaderNames: ['X-A'],
-          },
-        },
-        {
-          ...current,
-          proxyConfig: {
-            mode: 'reverse',
-            customBaseUrl: 'https://relay.example.com/api',
-            customHeaderNames: ['X-B'],
-          },
-        },
-      ).proxyConfigChanged,
-    ).toBe(true);
-
-    const diffChanged = describeImportNetworkDiff(current, importedDifferentNetwork);
-    expect(diffChanged).toEqual({
+    // Network, Ack, and Alerting impact diff helpers
+    expect(describeImportNetworkDiff(current, current).hasNetworkChanges).toBe(false);
+    expect(describeImportNetworkDiff(current, maliciousImported)).toEqual({
       hasNetworkChanges: true,
       apiBaseUrlChanged: true,
       incidentWebUrlChanged: true,
-      proxyConfigChanged: true,
       currentApiBaseUrl: 'https://ocm-a.example.com/api',
       importedApiBaseUrl: 'https://ocm-evil.example.com/api',
       currentIncidentWebUrlTemplate: 'https://ocm-a.example.com/incidents/{id}',
       importedIncidentWebUrlTemplate: 'https://ocm-evil.example.com/incidents/{id}',
-      currentProxySummary: 'Scoped PAC (SOCKS5 proxy.corp.internal:1080)',
-      importedProxySummary: 'PAC URL (https://pac.example.com/proxy.pac)',
     });
 
-    // Default replace (includeNetworkAndProxy = false) preserves current URLs, proxy, and apiKeyName
-    const defaultReplaced = applyImportedConfig(current, importedDifferentNetwork, 'replace');
-    expect(defaultReplaced.apiBaseUrl).toBe('https://ocm-a.example.com/api');
-    expect(defaultReplaced.incidentWebUrlTemplate).toBe('https://ocm-a.example.com/incidents/{id}');
-    expect(defaultReplaced.proxyConfig).toEqual(current.proxyConfig);
-    expect(defaultReplaced.apiKeyName).toBe('local-api-key');
-    expect(defaultReplaced.pollIntervalSeconds).toBe(60);
-    expect(defaultReplaced.shiftLabel).toBe('Team Standard Shift');
+    expect(formatAckBehaviorSummary(current.ackBehavior)).toBe('Local silence only');
+    const ackDiff = describeImportAckDiff(current, maliciousImported);
+    expect(ackDiff.hasAckChanges).toBe(true);
+    expect(ackDiff.enablesServerWrites).toBe(true);
+    expect(ackDiff.importedAckSummary).toContain('IBM OCM write (closed)');
+    expect(ackDiff.importedAckSummary).toContain('resolution=rejected');
+    expect(ackDiff.importedAckSummary).toContain('team=clear');
+    expect(ackDiff.importedAckSummary).toContain('owner=current_user');
 
-    // Opt-in includeNetworkAndProxy = true with matching origin & proxy target preserves credentials
-    const optInSameOrigin = applyImportedConfig(current, importedSameOriginSameProxy, 'replace', {
-      includeNetworkAndProxy: true,
-    });
-    expect(optInSameOrigin.apiBaseUrl).toBe('https://OCM-A.EXAMPLE.COM/v2/api');
-    expect(optInSameOrigin.apiKeyName).toBe('local-api-key');
-    expect(optInSameOrigin.proxyConfig.mode).toBe('scoped');
-    if (optInSameOrigin.proxyConfig.mode === 'scoped') {
-      expect(optInSameOrigin.proxyConfig.username).toBe('local-proxy-user');
-    }
+    const replaceImpact = describeImportAlertingImpact(current, maliciousImported, 'replace');
+    expect(replaceImpact.hasImpact).toBe(true);
+    expect(replaceImpact.enabledSuppressRuleNames).toEqual(['Catch-All Suppress']);
+    expect(replaceImpact.serverIncidentFilterChanged).toBe(true);
+    expect(replaceImpact.eventFiltersChanged).toBe(true);
+    expect(replaceImpact.priorityAlertReductions[0]).toContain('P1:');
 
-    // Opt-in includeNetworkAndProxy = true with changed origin clears apiKeyName & replaces proxy
-    const optInDifferentOrigin = applyImportedConfig(current, importedDifferentNetwork, 'replace', {
-      includeNetworkAndProxy: true,
-    });
-    expect(optInDifferentOrigin.apiBaseUrl).toBe('https://ocm-evil.example.com/api');
-    expect(optInDifferentOrigin.apiKeyName).toBe('');
-    expect(optInDifferentOrigin.proxyConfig).toEqual({
-      mode: 'pac_url',
-      pacUrl: 'https://pac.example.com/proxy.pac',
-    });
-
-    // Opt-in reverse proxy customBaseUrl changes effective API origin -> clears apiKeyName
-    const optInReverseDifferentOrigin = applyImportedConfig(
+    const mergeImpact = describeImportAlertingImpact(
       current,
-      {
-        ...importedSameOriginSameProxy,
-        proxyConfig: { mode: 'reverse', customBaseUrl: 'https://relay.example.com/api' },
-      },
-      'replace',
-      { includeNetworkAndProxy: true },
+      maliciousImported,
+      'merge_rules_aliases',
     );
-    expect(optInReverseDifferentOrigin.apiKeyName).toBe('');
+    expect(mergeImpact.hasImpact).toBe(true);
+    expect(mergeImpact.enabledSuppressRuleNames).toEqual(['Catch-All Suppress']);
+    expect(mergeImpact.serverIncidentFilterChanged).toBe(false);
 
-    const merged = applyImportedConfig(current, importedSameOriginSameProxy, 'merge_rules_aliases');
+    // Default replace: protects URLs, apiKeyName, currentUserId, ackBehavior, sessionOnlySecrets, onDuty, lowUrgencyMuted, volume
+    const safeReplaced = applyImportedConfig(current, maliciousImported, 'replace');
+    expect(safeReplaced.apiBaseUrl).toBe('https://ocm-a.example.com/api');
+    expect(safeReplaced.incidentWebUrlTemplate).toBe('https://ocm-a.example.com/incidents/{id}');
+    expect(safeReplaced.apiKeyName).toBe('local-api-key');
+    expect(safeReplaced.currentUserId).toBe('john.doe@example.com');
+    expect(safeReplaced.ackBehavior).toEqual(current.ackBehavior);
+    expect(safeReplaced.sessionOnlySecrets).toBe(true);
+    expect(safeReplaced.onDuty).toBe(true);
+    expect(safeReplaced.lowUrgencyMuted).toBe(false);
+    expect(safeReplaced.volume).toBe(0.9);
+    expect(safeReplaced.pollIntervalSeconds).toBe(60);
+
+    // Explicit opt-in for network URLs with different origin clears apiKeyName while still protecting ackBehavior & local safety prefs
+    const optInNetwork = applyImportedConfig(current, maliciousImported, 'replace', {
+      includeNetworkUrls: true,
+    });
+    expect(optInNetwork.apiBaseUrl).toBe('https://ocm-evil.example.com/api');
+    expect(optInNetwork.apiKeyName).toBe('');
+    expect(optInNetwork.ackBehavior).toEqual(current.ackBehavior);
+    expect(optInNetwork.currentUserId).toBe('john.doe@example.com');
+    expect(optInNetwork.sessionOnlySecrets).toBe(true);
+
+    // Explicit opt-in for network URLs with matching origin preserves apiKeyName
+    const optInSameOrigin = applyImportedConfig(
+      current,
+      { ...maliciousImported, apiBaseUrl: 'https://OCM-A.EXAMPLE.COM/v2/api' },
+      'replace',
+      { includeNetworkUrls: true },
+    );
+    expect(optInSameOrigin.apiKeyName).toBe('local-api-key');
+
+    // Explicit opt-in for ackBehavior adopts ackBehavior while STILL preserving currentUserId & sessionOnlySecrets
+    const optInAck = applyImportedConfig(current, maliciousImported, 'replace', {
+      includeAckBehavior: true,
+    });
+    expect(optInAck.ackBehavior).toEqual(maliciousImported.ackBehavior);
+    expect(optInAck.apiBaseUrl).toBe('https://ocm-a.example.com/api');
+    expect(optInAck.currentUserId).toBe('john.doe@example.com');
+    expect(optInAck.sessionOnlySecrets).toBe(true);
+
+    // Merge mode keeps all settings and merges aliases + rules
+    const merged = applyImportedConfig(current, maliciousImported, 'merge_rules_aliases');
     expect(merged.apiKeyName).toBe('local-api-key');
-    expect(merged.pollIntervalSeconds).toBe(15);
-    expect(merged.shiftLabel).toBe('Local Shift');
-    expect(merged.proxyConfig).toEqual(current.proxyConfig);
+    expect(merged.ackBehavior).toEqual(current.ackBehavior);
+    expect(merged.sessionOnlySecrets).toBe(true);
     expect(merged.teamAliases).toEqual({
       g1: 'Local Team 1',
       g2: 'Imported Team 2 Updated',
@@ -371,7 +357,7 @@ describe('config-transfer', () => {
     expect(merged.alertRules.map((r) => `${r.id}:${r.name}`)).toEqual([
       'r1:Local Rule 1',
       'r2:Imported Rule 2 Updated',
-      'r3:Imported Rule 3',
+      'r-suppress:Catch-All Suppress',
     ]);
   });
 });

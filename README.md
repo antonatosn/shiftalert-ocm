@@ -48,15 +48,10 @@ An independent, unofficial **Chrome Manifest V3** extension for monitoring, filt
 - **Two-Stage Mix-and-Match Alert Filters, Directory Sync & Bulk Alias Import**
   - Stage 1 server-side filter syntax linter (`incident_filter` and `event_filter_1..5`) for the IBM Cloud Event Management Swagger 2.0 API.
   - Stage 2 client-side nested `ALL`/`ANY` rule builder matching priority, service, owner, team (with friendly UUID alias mapping, IBM **Groups & Users API** sync, and **Bulk Group Alias Import** supporting `uuid = alias` + `#` comments), summary, and event fields—plus a live match preview.
-- **Corporate Proxy Support**
-  - **System Default** browser proxy
-  - **Scoped PAC** (HTTP, HTTPS, SOCKS4, SOCKS5) with optional HTTP `407` proxy authentication—strictly scoped to your configured OCM hostname(s) while routing all other browsing `DIRECT`
-  - **PAC URL**
-  - **Reverse Proxy** (custom API base URL and custom request headers)
-- **Local-Only Privacy, Dynamic Host Permissions & Credential-Free Backup**
-  - Zero static `host_permissions` bundled—host access is granted dynamically per user-entered URL via **Grant Host Access**.
+- **Local-Only Privacy, Minimal Permissions & Credential-Free Backup**
+  - Zero static `host_permissions` and no `proxy`/`webRequest` permissions—Chrome uses your system/corporate proxy automatically, and host access is requested dynamically per user-entered API origin via **Grant Host Access**.
   - Credentials and incident/directory snapshots stay strictly on-device in `chrome.storage.local` (or optional `chrome.storage.session` cleared on browser exit). Never uses `chrome.storage.sync`, external analytics, or remote code.
-  - **Credential-Free Config Import / Export** strips API keys, passwords, proxy usernames, and custom proxy headers (with a pre-download notice), and diagnostics export automatically redacts secrets. See [PRIVACY.md](./PRIVACY.md).
+  - **Credential-Free Config Import / Export** strips API keys, user IDs, and passwords (with a pre-download notice), preserves sensitive local settings by default on import with explicit opt-in diffs, and exports diagnostics redacted inside the background service worker. See [PRIVACY.md](./PRIVACY.md).
 
 ---
 
@@ -91,8 +86,8 @@ See [CHROME_WEB_STORE.md](./CHROME_WEB_STORE.md) for the store listing copy, per
    - Click **Test Connection & Sync Attributes** and **Save Changes**.
 3. Under **Alerts & Audio**:
    - Run **Test Desktop Delivery** to verify OS notifications aren't silenced by Focus Assist / Do Not Disturb, audition all **7 sirens** and chimes in **Siren & Sound Library**, and choose **Local only** or **Update incident in IBM On-Call Manager** for Acknowledge Button Behavior.
-4. Under **Alert Filters**, **Proxy Manager**, and **Privacy & Diagnostics** (optional):
-   - Sync groups/users or bulk-import team UUID aliases (`uuid = label`), configure mix-and-match alert rules or corporate proxy routing, and export/import credential-free configuration backups.
+4. Under **Alert Filters** and **Diagnostics** (optional):
+   - Sync groups/users or bulk-import team UUID aliases (`uuid = label`), configure mix-and-match alert rules (powered by linear-time RE2 regex matching), and export/import credential-free configuration backups.
 
 ---
 

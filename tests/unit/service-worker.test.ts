@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WATCHDOG_NOTIFICATION_ID } from '../../src/background/alert-manager.js';
 import {
   createServiceWorkerApp,
+  isTrustedExtensionSender,
   registerServiceWorkerListeners,
 } from '../../src/background/service-worker.js';
 import type {
@@ -11,7 +12,6 @@ import type {
   ChromeNotificationsAdapter,
   ChromeOffscreenAdapter,
   ChromePermissionsAdapter,
-  ChromeProxyAdapter,
   ChromeRuntimeAdapter,
   ChromeStorageAreaAdapter,
   ChromeTabsAdapter,
@@ -85,17 +85,6 @@ function createSwAdapters(incident: Incident) {
       get: vi.fn<ChromeAlarmsAdapter['get']>(() => Promise.resolve(undefined)),
       getAll: vi.fn<ChromeAlarmsAdapter['getAll']>(() => Promise.resolve([])),
       clear: vi.fn<ChromeAlarmsAdapter['clear']>(() => Promise.resolve(true)),
-    },
-    proxy: {
-      getSettings: vi.fn<ChromeProxyAdapter['getSettings']>(() =>
-        Promise.resolve({
-          levelOfControl: 'controllable_by_this_extension',
-          value: {},
-        }),
-      ),
-      setPacScript: vi.fn<ChromeProxyAdapter['setPacScript']>(() => Promise.resolve()),
-      setPacUrl: vi.fn<ChromeProxyAdapter['setPacUrl']>(() => Promise.resolve()),
-      clear: vi.fn<ChromeProxyAdapter['clear']>(() => Promise.resolve()),
     },
     notifications: {
       create: vi.fn<ChromeNotificationsAdapter['create']>((id) => Promise.resolve(id)),
@@ -302,7 +291,11 @@ describe('service-worker', () => {
         apiKeyName: 'ops',
       },
     });
-    expect(cfgUpdate).toMatchObject({ ok: true, type: 'UPDATE_CONFIG' });
+    expect(cfgUpdate).toMatchObject({
+      ok: true,
+      type: 'UPDATE_CONFIG',
+      hasSecrets: { apiKeyPassword: false },
+    });
 
     expect(
       await app.handleRequest({
@@ -317,11 +310,11 @@ describe('service-worker', () => {
       diagnostics: { ok: true },
     });
 
-    expect(await app.handleRequest({ type: 'TEST_PROXY' })).toMatchObject({
-      ok: true,
-      type: 'TEST_PROXY',
-      diagnostics: { ok: true },
-    });
+    const diagExport = await app.handleRequest({ type: 'EXPORT_DIAGNOSTICS' });
+    expect(diagExport).toMatchObject({ ok: true, type: 'EXPORT_DIAGNOSTICS' });
+    if (diagExport.ok && diagExport.type === 'EXPORT_DIAGNOSTICS') {
+      expect(diagExport.diagnosticsJson).not.toContain('secret-value');
+    }
 
     expect(await app.handleRequest({ type: 'POLL_NOW' })).toMatchObject({
       ok: true,
@@ -615,6 +608,8 @@ describe('service-worker', () => {
 
     const mockChrome = {
       runtime: {
+        id: 'ext',
+        getURL: vi.fn((p: string) => `chrome-extension://ext/${p}`),
         onInstalled: makeEvent('onInstalled'),
         onStartup: makeEvent('onStartup'),
         onMessage: makeEvent('onMessage'),
@@ -627,16 +622,6 @@ describe('service-worker', () => {
         onPermissionLevelChanged: makeEvent('onPermissionLevelChanged'),
       },
       idle: { onStateChanged: makeEvent('onStateChanged') },
-      permissions: {
-        getAll: vi.fn(() => Promise.resolve({ origins: ['https://ocm.example.com/*'] })),
-        onAdded: makeEvent('onPermAdded'),
-        onRemoved: makeEvent('onPermRemoved'),
-      },
-      webRequest: {
-        onAuthRequired: makeEvent('onAuthRequired'),
-        onCompleted: makeEvent('onCompleted'),
-        onErrorOccurred: makeEvent('onErrorOccurred'),
-      },
     } as unknown as typeof chrome;
 
     registerServiceWorkerListeners(mockChrome, app);
@@ -649,15 +634,7 @@ describe('service-worker', () => {
     expect(listeners['onClosed']).toHaveLength(1);
     expect(listeners['onPermissionLevelChanged']).toHaveLength(1);
     expect(listeners['onStateChanged']).toHaveLength(1);
-    expect(listeners['onPermAdded']).toHaveLength(1);
-    expect(listeners['onPermRemoved']).toHaveLength(1);
     expect(listeners['onMessage']).toHaveLength(1);
-
-    await vi.waitFor(() => {
-      expect(listeners['onAuthRequired']).toHaveLength(1);
-      expect(listeners['onCompleted']).toHaveLength(1);
-      expect(listeners['onErrorOccurred']).toHaveLength(1);
-    });
 
     const onMsg = listeners['onMessage']?.[0] as
       | ((
@@ -666,27 +643,23 @@ describe('service-worker', () => {
           sendResponse: (res: unknown) => void,
         ) => boolean)
       | undefined;
-    expect(onMsg?.({ type: 'PLAY_SIREN', priority: 1, volume: 0.5 }, {}, vi.fn())).toBe(false);
-    expect(onMsg?.({ type: 'SET_FAST_POLL', intervalMs: 5000 }, {}, vi.fn())).toBe(false);
+    const trustedSender: chrome.runtime.MessageSender = {
+      id: 'ext',
+      url: 'chrome-extension://ext/src/ui/popup/popup.html',
+    };
+    expect(onMsg?.({ type: 'PLAY_SIREN', priority: 1, volume: 0.5 }, trustedSender, vi.fn())).toBe(
+      false,
+    );
+    expect(onMsg?.({ type: 'SET_FAST_POLL', intervalMs: 5000 }, trustedSender, vi.fn())).toBe(
+      false,
+    );
 
     const sendResponse = vi.fn();
-    expect(onMsg?.({ type: 'GET_STATE' }, {}, sendResponse)).toBe(true);
+    expect(onMsg?.({ type: 'GET_STATE' }, trustedSender, sendResponse)).toBe(true);
     await vi.waitFor(() => {
       expect(sendResponse).toHaveBeenCalledWith(
         expect.objectContaining({ ok: true, type: 'GET_STATE' }),
       );
-    });
-
-    const onAuth = listeners['onAuthRequired']?.[0] as
-      | ((
-          details: { requestId: string; isProxy: boolean },
-          cb?: (res: chrome.webRequest.BlockingResponse) => void,
-        ) => unknown)
-      | undefined;
-    const authCb = vi.fn();
-    onAuth?.({ requestId: 'r-1', isProxy: false }, authCb);
-    await vi.waitFor(() => {
-      expect(authCb).toHaveBeenCalledWith({});
     });
 
     (listeners['onInstalled']?.[0] as (() => void) | undefined)?.();
@@ -708,12 +681,6 @@ describe('service-worker', () => {
     (listeners['onStateChanged']?.[0] as ((s: `${chrome.idle.IdleState}`) => void) | undefined)?.(
       'idle',
     );
-    (listeners['onCompleted']?.[0] as ((d: { requestId: string }) => void) | undefined)?.({
-      requestId: 'r-1',
-    });
-    (listeners['onErrorOccurred']?.[0] as ((d: { requestId: string }) => void) | undefined)?.({
-      requestId: 'r-1',
-    });
 
     await app.poller.updateConfig({
       ...createDefaultConfig(),
@@ -723,7 +690,6 @@ describe('service-worker', () => {
     await app.initializeOnLifecycleEvent(true);
     await app.handleNotificationButtonClick(WATCHDOG_NOTIFICATION_ID, 0);
     await app.handleNotificationClick('unrelated-notification-id');
-    expect(onAuth?.({ requestId: 'r-sync', isProxy: false }, undefined)).toEqual({});
     const errRes = await app.handleRequest({
       type: 'ADD_INCIDENT_NOTE',
       incidentId: 'missing-id',
@@ -752,211 +718,7 @@ describe('service-worker', () => {
     expect(listeners['onInstalled']?.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('does not register webRequest listeners when permissions.getAll has zero granted origins or is absent', async () => {
-    const inc = makeIncident();
-    const { adapters } = createSwAdapters(inc);
-    const app = createServiceWorkerApp({ adapters });
-
-    const makeSpyEvent = () => {
-      const fns: ((...args: never[]) => unknown)[] = [];
-      const addListener = vi.fn((fn: (...args: never[]) => unknown) => {
-        fns.push(fn);
-      });
-      const hasListener = vi.fn((fn: (...args: never[]) => unknown) => fns.includes(fn));
-      const removeListener = vi.fn((fn: (...args: never[]) => unknown) => {
-        const idx = fns.indexOf(fn);
-        if (idx >= 0) {
-          fns.splice(idx, 1);
-        }
-      });
-      return { addListener, hasListener, removeListener, fns };
-    };
-
-    const onAuthReq = makeSpyEvent();
-    const onComp = makeSpyEvent();
-    const onErrOcc = makeSpyEvent();
-    const getAllSpy = vi.fn(() => Promise.resolve({ origins: [] as string[] }));
-
-    const mockChromeEmpty = {
-      runtime: {
-        onInstalled: makeSpyEvent(),
-        onStartup: makeSpyEvent(),
-        onMessage: makeSpyEvent(),
-      },
-      alarms: { onAlarm: makeSpyEvent() },
-      notifications: {
-        onClicked: makeSpyEvent(),
-        onButtonClicked: makeSpyEvent(),
-        onClosed: makeSpyEvent(),
-        onPermissionLevelChanged: makeSpyEvent(),
-      },
-      idle: { onStateChanged: makeSpyEvent() },
-      permissions: {
-        getAll: getAllSpy,
-        onAdded: makeSpyEvent(),
-        onRemoved: makeSpyEvent(),
-      },
-      webRequest: {
-        onAuthRequired: onAuthReq,
-        onCompleted: onComp,
-        onErrorOccurred: onErrOcc,
-      },
-    } as unknown as typeof chrome;
-
-    registerServiceWorkerListeners(mockChromeEmpty, app);
-    await vi.waitFor(() => {
-      expect(getAllSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(onAuthReq.addListener).not.toHaveBeenCalled();
-    expect(onComp.addListener).not.toHaveBeenCalled();
-    expect(onErrOcc.addListener).not.toHaveBeenCalled();
-
-    // Missing permissions.getAll API returns cleanly without throwing or registering
-    const mockChromeNoPerms = {
-      ...mockChromeEmpty,
-      permissions: undefined,
-    } as unknown as typeof chrome;
-    registerServiceWorkerListeners(mockChromeNoPerms, app);
-    await Promise.resolve();
-    expect(onAuthReq.addListener).not.toHaveBeenCalled();
-  });
-
-  it('registers scoped webRequest listeners for granted origins and re-syncs dynamically on onAdded / onRemoved', async () => {
-    const inc = makeIncident();
-    const { adapters } = createSwAdapters(inc);
-    const app = createServiceWorkerApp({ adapters });
-
-    const handleAuthSpy = vi
-      .spyOn(app.proxyManager, 'handleAuthRequired')
-      .mockResolvedValue({ authCredentials: { username: 'p', password: 's' } });
-    const clearAuthSpy = vi.spyOn(app.proxyManager, 'clearAuthAttempt');
-
-    const makeSpyEvent = () => {
-      const fns: ((...args: never[]) => unknown)[] = [];
-      const addListener = vi.fn((fn: (...args: never[]) => unknown) => {
-        fns.push(fn);
-      });
-      const hasListener = vi.fn((fn: (...args: never[]) => unknown) => fns.includes(fn));
-      const removeListener = vi.fn((fn: (...args: never[]) => unknown) => {
-        const idx = fns.indexOf(fn);
-        if (idx >= 0) {
-          fns.splice(idx, 1);
-        }
-      });
-      return { addListener, hasListener, removeListener, fns };
-    };
-
-    const onAuthReq = makeSpyEvent();
-    const onComp = makeSpyEvent();
-    const onErrOcc = makeSpyEvent();
-    const onAdded = makeSpyEvent();
-    const onRemoved = makeSpyEvent();
-
-    let grantedOrigins: string[] = ['https://ocm.example.com/*'];
-    const getAllSpy = vi.fn(() => Promise.resolve({ origins: grantedOrigins }));
-
-    const mockChromeDynamic = {
-      runtime: {
-        onInstalled: makeSpyEvent(),
-        onStartup: makeSpyEvent(),
-        onMessage: makeSpyEvent(),
-      },
-      alarms: { onAlarm: makeSpyEvent() },
-      notifications: {
-        onClicked: makeSpyEvent(),
-        onButtonClicked: makeSpyEvent(),
-        onClosed: makeSpyEvent(),
-        onPermissionLevelChanged: makeSpyEvent(),
-      },
-      idle: { onStateChanged: makeSpyEvent() },
-      permissions: {
-        getAll: getAllSpy,
-        onAdded,
-        onRemoved,
-      },
-      webRequest: {
-        onAuthRequired: onAuthReq,
-        onCompleted: onComp,
-        onErrorOccurred: onErrOcc,
-      },
-    } as unknown as typeof chrome;
-
-    registerServiceWorkerListeners(mockChromeDynamic, app);
-
-    await vi.waitFor(() => {
-      expect(onAuthReq.addListener).toHaveBeenCalledTimes(1);
-    });
-    expect(onAuthReq.addListener).toHaveBeenLastCalledWith(
-      expect.any(Function),
-      { urls: ['https://ocm.example.com/*'] },
-      ['asyncBlocking'],
-    );
-    expect(onComp.addListener).toHaveBeenLastCalledWith(expect.any(Function), {
-      urls: ['https://ocm.example.com/*'],
-    });
-    expect(onErrOcc.addListener).toHaveBeenLastCalledWith(expect.any(Function), {
-      urls: ['https://ocm.example.com/*'],
-    });
-
-    // Verify delegation to proxyManager
-    const registeredAuth = onAuthReq.fns[0] as
-      | ((
-          details: chrome.webRequest.OnAuthRequiredDetails,
-          cb?: (res: chrome.webRequest.BlockingResponse) => void,
-        ) => unknown)
-      | undefined;
-    const authCb = vi.fn();
-    registeredAuth?.(
-      { requestId: 'req-dyn-1', isProxy: true } as chrome.webRequest.OnAuthRequiredDetails,
-      authCb,
-    );
-    await vi.waitFor(() => {
-      expect(handleAuthSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ requestId: 'req-dyn-1', isProxy: true }),
-      );
-      expect(authCb).toHaveBeenCalledWith({ authCredentials: { username: 'p', password: 's' } });
-    });
-
-    const registeredComp = onComp.fns[0] as ((d: { requestId: string }) => void) | undefined;
-    const registeredErr = onErrOcc.fns[0] as ((d: { requestId: string }) => void) | undefined;
-    registeredComp?.({ requestId: 'req-dyn-1' });
-    registeredErr?.({ requestId: 'req-dyn-2' });
-    expect(clearAuthSpy).toHaveBeenCalledWith('req-dyn-1');
-    expect(clearAuthSpy).toHaveBeenCalledWith('req-dyn-2');
-
-    // Grant new host via permissions.onAdded -> detaches old & re-registers with updated urls
-    grantedOrigins = ['https://ocm.example.com/*', 'https://relay.internal/*'];
-    const permAddedCb = onAdded.fns[0] as ((p: chrome.permissions.Permissions) => void) | undefined;
-    permAddedCb?.({ origins: ['https://relay.internal/*'] });
-    await vi.waitFor(() => {
-      expect(onAuthReq.addListener).toHaveBeenCalledTimes(2);
-    });
-    expect(onAuthReq.removeListener).toHaveBeenCalledTimes(1);
-    expect(onComp.removeListener).toHaveBeenCalledTimes(1);
-    expect(onErrOcc.removeListener).toHaveBeenCalledTimes(1);
-    expect(onAuthReq.addListener).toHaveBeenLastCalledWith(
-      expect.any(Function),
-      { urls: ['https://ocm.example.com/*', 'https://relay.internal/*'] },
-      ['asyncBlocking'],
-    );
-
-    // Revoke all hosts via permissions.onRemoved -> removes all listeners and does not re-add
-    grantedOrigins = [];
-    const permRemovedCb = onRemoved.fns[0] as
-      ((p: chrome.permissions.Permissions) => void) | undefined;
-    permRemovedCb?.({ origins: ['https://ocm.example.com/*', 'https://relay.internal/*'] });
-    await vi.waitFor(() => {
-      expect(onAuthReq.removeListener).toHaveBeenCalledTimes(2);
-    });
-    expect(onComp.removeListener).toHaveBeenCalledTimes(2);
-    expect(onErrOcc.removeListener).toHaveBeenCalledTimes(2);
-    expect(onAuthReq.addListener).toHaveBeenCalledTimes(2);
-    expect(onAuthReq.fns).toHaveLength(0);
-    expect(onComp.fns).toHaveLength(0);
-    expect(onErrOcc.fns).toHaveLength(0);
-  });
-
-  it('rejects runtime messages from foreign senders (I1) and enforces host permission before API requests (H1)', async () => {
+  it('redacts real stored secrets and draft passwords in EXPORT_DIAGNOSTICS (L2) and verifies trusted extension senders strictly (L6)', async () => {
     const noFetch = vi.fn<HttpClient['fetch']>(() => {
       throw new Error('fetch must not run without host permission');
     });
@@ -974,13 +736,37 @@ describe('service-worker', () => {
     await app.storage.saveConfig({
       ...createDefaultConfig(),
       apiBaseUrl: 'https://ocm.example.com/api',
-      apiKeyName: 'john.doe@example.com',
+      apiKeyName: 'john.doe-key-name',
     });
     await app.storage.saveSecrets({
-      apiKeyPassword: 'secret-password',
-      proxyPassword: '',
-      reverseProxyHeaders: {},
+      apiKeyPassword: 'real-stored-api-password',
+      apiOrigin: 'https://ocm.example.com',
     });
+    await app.storage.appendPollLog({
+      id: 'log-secret-1',
+      timestamp: '2026-11-29T10:00:00.000Z',
+      ok: false,
+      httpStatus: 500,
+      endpoint: '/incidentquery/v2',
+      latencyMs: 120,
+      incidentCount: 0,
+      errorCategory: 'server',
+      errorMessage:
+        'Failed for john.doe-key-name with real-stored-api-password and draft-secret-999',
+    });
+
+    // L2: EXPORT_DIAGNOSTICS redacts real stored apiKeyPassword, apiKeyName, and draft password
+    const exportRes = await app.handleRequest({
+      type: 'EXPORT_DIAGNOSTICS',
+      draftApiKeyPassword: 'draft-secret-999',
+    });
+    expect(exportRes).toMatchObject({ ok: true, type: 'EXPORT_DIAGNOSTICS' });
+    if (exportRes.ok && exportRes.type === 'EXPORT_DIAGNOSTICS') {
+      expect(exportRes.diagnosticsJson).not.toContain('real-stored-api-password');
+      expect(exportRes.diagnosticsJson).not.toContain('draft-secret-999');
+      expect(exportRes.diagnosticsJson).not.toContain('john.doe-key-name');
+      expect(exportRes.diagnosticsJson).toContain('[REDACTED]');
+    }
 
     const diagRes = await app.handleRequest({ type: 'TEST_CONNECTION' });
     expect(diagRes).toMatchObject({ ok: true, type: 'TEST_CONNECTION' });
@@ -990,6 +776,55 @@ describe('service-worker', () => {
       expect(diagRes.diagnostics.message).toContain('Host permission is not granted');
     }
     expect(noFetch).not.toHaveBeenCalled();
+
+    // L6 unit assertions on isTrustedExtensionSender
+    const baseUrl = 'chrome-extension://self-extension-id/';
+    expect(isTrustedExtensionSender(undefined, 'self-extension-id', baseUrl)).toBe(false);
+    expect(isTrustedExtensionSender({ id: 'self-extension-id' }, undefined, baseUrl)).toBe(false);
+    expect(
+      isTrustedExtensionSender(
+        { id: 'other-evil-extension', url: 'chrome-extension://other-evil-extension/p.html' },
+        'self-extension-id',
+        baseUrl,
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedExtensionSender(
+        { id: 'self-extension-id', url: 'https://evil.example/page' },
+        'self-extension-id',
+        baseUrl,
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedExtensionSender(
+        {
+          id: 'self-extension-id',
+          url: `${baseUrl}src/ui/options/options.html`,
+          tab: { id: 1, url: 'https://evil.example/' } as chrome.tabs.Tab,
+        },
+        'self-extension-id',
+        baseUrl,
+      ),
+    ).toBe(false);
+    // Extension-origin options tab and popup page are allowed
+    expect(
+      isTrustedExtensionSender(
+        {
+          id: 'self-extension-id',
+          url: `${baseUrl}src/ui/options/options.html`,
+          tab: { id: 1, url: `${baseUrl}src/ui/options/options.html` } as chrome.tabs.Tab,
+        },
+        'self-extension-id',
+        baseUrl,
+      ),
+    ).toBe(true);
+    expect(
+      isTrustedExtensionSender(
+        { id: 'self-extension-id', url: `${baseUrl}src/ui/popup/popup.html` },
+        'self-extension-id',
+        baseUrl,
+      ),
+    ).toBe(true);
 
     const makeEvent = () => ({
       addListener: vi.fn(),
@@ -1007,6 +842,7 @@ describe('service-worker', () => {
     const mockChrome = {
       runtime: {
         id: 'self-extension-id',
+        getURL: vi.fn((p: string) => `${baseUrl}${p}`),
         onInstalled: makeEvent(),
         onStartup: makeEvent(),
         onMessage: {
@@ -1031,29 +867,25 @@ describe('service-worker', () => {
         onPermissionLevelChanged: makeEvent(),
       },
       idle: { onStateChanged: makeEvent() },
-      permissions: { getAll: vi.fn(() => Promise.resolve({ origins: [] })) },
-      webRequest: {
-        onAuthRequired: makeEvent(),
-        onCompleted: makeEvent(),
-        onErrorOccurred: makeEvent(),
-      },
     } as unknown as typeof chrome;
 
     registerServiceWorkerListeners(mockChrome, app);
 
     const foreignSendResponse = vi.fn();
-    const foreignAccepted = capturedMsgListener?.(
-      { type: 'GET_STATE' },
-      { id: 'other-evil-extension' },
-      foreignSendResponse,
-    );
-    expect(foreignAccepted).toBe(false);
+    expect(
+      capturedMsgListener?.(
+        { type: 'GET_STATE' },
+        { id: 'other-evil-extension' },
+        foreignSendResponse,
+      ),
+    ).toBe(false);
+    expect(capturedMsgListener?.({ type: 'GET_STATE' }, {}, foreignSendResponse)).toBe(false);
     expect(foreignSendResponse).not.toHaveBeenCalled();
 
     const selfSendResponse = vi.fn();
     const selfAccepted = capturedMsgListener?.(
       { type: 'GET_STATE' },
-      { id: 'self-extension-id' },
+      { id: 'self-extension-id', url: `${baseUrl}src/ui/sidepanel/sidepanel.html` },
       selfSendResponse,
     );
     expect(selfAccepted).toBe(true);

@@ -71,7 +71,7 @@ function coerceTypedResponse(parsed: ParsedResponse): ExtensionResponse {
         ok: true,
         type: 'UPDATE_CONFIG',
         config: parsed.config,
-        ...(parsed.proxyConflict !== undefined ? { proxyConflict: parsed.proxyConflict } : {}),
+        ...(parsed.hasSecrets !== undefined ? { hasSecrets: parsed.hasSecrets } : {}),
       };
     }
     case 'UPDATE_SECRETS':
@@ -86,8 +86,7 @@ function coerceTypedResponse(parsed: ParsedResponse): ExtensionResponse {
       }
       return { ok: true, type: 'SET_FAST_POLL', intervalMs: parsed.intervalMs };
     }
-    case 'TEST_CONNECTION':
-    case 'TEST_PROXY': {
+    case 'TEST_CONNECTION': {
       if (parsed.diagnostics === undefined) {
         return { ok: false, error: `Missing diagnostics payload for ${parsed.type}` };
       }
@@ -220,6 +219,16 @@ function coerceTypedResponse(parsed: ParsedResponse): ExtensionResponse {
         type: 'SYNC_USERS',
         cachedUsers: parsed.cachedUsers,
         latencyMs: parsed.latencyMs,
+      };
+    }
+    case 'EXPORT_DIAGNOSTICS': {
+      if (parsed.diagnosticsJson === undefined) {
+        return { ok: false, error: 'Missing diagnosticsJson for EXPORT_DIAGNOSTICS' };
+      }
+      return {
+        ok: true,
+        type: 'EXPORT_DIAGNOSTICS',
+        diagnosticsJson: parsed.diagnosticsJson,
       };
     }
     default:

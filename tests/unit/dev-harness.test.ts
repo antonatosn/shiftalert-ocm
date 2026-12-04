@@ -1,7 +1,5 @@
 // @vitest-environment node
 import { Buffer } from 'node:buffer';
-import http from 'node:http';
-import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createDefaultSeedIncidents,
@@ -20,10 +18,6 @@ import {
   type MockUserSummary,
 } from '../../dev-harness/mock-ocm-server.js';
 import {
-  createMockProxyServer,
-  type MockProxyServer,
-} from '../../dev-harness/mock-proxy-server.js';
-import {
   AttributeListResponseSchema,
   ErrorResponseSchema,
   EventsResponseSchema,
@@ -38,145 +32,10 @@ function basicAuthHeader(username: string, password: string): string {
   return `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
 }
 
-interface SimpleHttpResponse {
-  readonly statusCode: number;
-  readonly headers: http.IncomingHttpHeaders;
-  readonly body: string;
-}
-
-function httpViaProxy(
-  proxyPort: number,
-  targetUrl: string,
-  headers: Readonly<Record<string, string>> = {},
-): Promise<SimpleHttpResponse> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port: proxyPort,
-        path: targetUrl,
-        method: 'GET',
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => {
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf8'),
-          });
-        });
-      },
-    );
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-interface ConnectTunnelResult {
-  readonly connectStatusCode: number;
-  readonly connectHeadersRaw: string;
-  readonly tunneledResponse: string | null;
-}
-
-function connectTunnelHttpGet(
-  proxyPort: number,
-  targetHost: string,
-  targetPort: number,
-  httpPath: string,
-  proxyHeaders: readonly string[] = [],
-  upstreamHeaders: readonly string[] = [],
-): Promise<ConnectTunnelResult> {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: '127.0.0.1', port: proxyPort });
-    let buffer = Buffer.alloc(0);
-    let connectDone = false;
-    let connectStatusCode = 0;
-    let connectHeadersRaw = '';
-
-    socket.on('error', reject);
-
-    socket.on('connect', () => {
-      const connectLines = [
-        `CONNECT ${targetHost}:${String(targetPort)} HTTP/1.1`,
-        `Host: ${targetHost}:${String(targetPort)}`,
-        ...proxyHeaders,
-        '',
-        '',
-      ];
-      socket.write(connectLines.join('\r\n'));
-    });
-
-    socket.on('data', (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-
-      if (!connectDone) {
-        const headerEndIdx = buffer.indexOf('\r\n\r\n');
-        if (headerEndIdx === -1) {
-          return;
-        }
-        connectDone = true;
-        connectHeadersRaw = buffer.subarray(0, headerEndIdx).toString('utf8');
-        const statusLine = connectHeadersRaw.split('\r\n')[0] ?? '';
-        const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
-        connectStatusCode =
-          statusMatch?.[1] !== undefined ? Number.parseInt(statusMatch[1], 10) : 0;
-
-        buffer = buffer.subarray(headerEndIdx + 4);
-
-        if (connectStatusCode !== 200) {
-          socket.end();
-          resolve({
-            connectStatusCode,
-            connectHeadersRaw,
-            tunneledResponse: null,
-          });
-          return;
-        }
-
-        const getLines = [
-          `GET ${httpPath} HTTP/1.1`,
-          `Host: ${targetHost}:${String(targetPort)}`,
-          ...upstreamHeaders,
-          'Connection: close',
-          '',
-          '',
-        ];
-        socket.write(getLines.join('\r\n'));
-      }
-    });
-
-    socket.on('end', () => {
-      if (!connectDone) {
-        reject(new Error('Proxy socket closed before CONNECT response completed'));
-        return;
-      }
-      if (connectStatusCode === 200) {
-        resolve({
-          connectStatusCode,
-          connectHeadersRaw,
-          tunneledResponse: buffer.toString('utf8'),
-        });
-      }
-    });
-  });
-}
-
-describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
+describe('dev-harness: mock-ocm-server', () => {
   const ocmServers: MockOcmServer[] = [];
-  const proxyServers: MockProxyServer[] = [];
 
   afterEach(async () => {
-    while (proxyServers.length > 0) {
-      const proxy = proxyServers.pop();
-      if (proxy !== undefined) {
-        await proxy.close();
-      }
-    }
     while (ocmServers.length > 0) {
       const server = ocmServers.pop();
       if (server !== undefined) {
@@ -191,14 +50,6 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
     const server = await createMockOcmServer(options);
     ocmServers.push(server);
     return server;
-  }
-
-  async function startProxy(
-    options?: Parameters<typeof createMockProxyServer>[0],
-  ): Promise<MockProxyServer> {
-    const proxy = await createMockProxyServer(options);
-    proxyServers.push(proxy);
-    return proxy;
   }
 
   it('enforces HTTP Basic Auth (401/403) and responds to CORS preflight', async () => {
@@ -597,112 +448,7 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
     expect(ocm.getIncidents()).toHaveLength(createDefaultSeedIncidents().length);
   });
 
-  it('forwards HTTP proxy requests and enforces 407 Proxy-Authorization when configured', async () => {
-    const ocm = await startOcm({ seedDefaultData: true });
-    const ocmAuth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
-
-    // Unauthenticated proxy
-    const openProxy = await startProxy();
-    const openResp = await httpViaProxy(openProxy.port, `${ocm.url}/api/incidentquery/v2`, {
-      Authorization: ocmAuth,
-    });
-    expect(openResp.statusCode).toBe(200);
-    const parsedOpen = JSON.parse(openResp.body) as { incidents: MockIncident[] };
-    expect(parsedOpen.incidents).toHaveLength(3);
-    expect(openProxy.getProxiedRequests()).toHaveLength(1);
-    expect(openProxy.getProxiedRequests()[0]?.type).toBe('http');
-
-    // Authenticated proxy
-    const authProxy = await startProxy({
-      auth: { username: 'proxy-user', password: 'proxy-secret' },
-    });
-
-    const missingProxyAuth = await httpViaProxy(authProxy.port, `${ocm.url}/api/incidentquery/v2`, {
-      Authorization: ocmAuth,
-    });
-    expect(missingProxyAuth.statusCode).toBe(407);
-    expect(missingProxyAuth.headers['proxy-authenticate']).toBe('Basic realm="MockProxy"');
-
-    const badProxyAuth = await httpViaProxy(authProxy.port, `${ocm.url}/api/incidentquery/v2`, {
-      Authorization: ocmAuth,
-      'Proxy-Authorization': basicAuthHeader('proxy-user', 'bad-secret'),
-    });
-    expect(badProxyAuth.statusCode).toBe(407);
-
-    const goodProxyAuth = await httpViaProxy(authProxy.port, `${ocm.url}/api/incidentquery/v2`, {
-      Authorization: ocmAuth,
-      'Proxy-Authorization': basicAuthHeader('proxy-user', 'proxy-secret'),
-    });
-    expect(goodProxyAuth.statusCode).toBe(200);
-    const parsedAuthed = JSON.parse(goodProxyAuth.body) as { incidents: MockIncident[] };
-    expect(parsedAuthed.incidents).toHaveLength(3);
-    expect(authProxy.getProxiedRequests().map((r) => r.statusCode)).toEqual([407, 407, 200]);
-
-    authProxy.reset();
-    expect(authProxy.getRequestCount()).toBe(0);
-  });
-
-  it('handles HTTPS/TCP CONNECT tunneling and 407 Proxy Authentication Required', async () => {
-    const ocm = await startOcm({ seedDefaultData: true });
-    const ocmAuth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
-
-    // Unauthenticated CONNECT tunnel
-    const openProxy = await startProxy();
-    const openTunnel = await connectTunnelHttpGet(
-      openProxy.port,
-      '127.0.0.1',
-      ocm.port,
-      '/api/incidentquery/v2',
-      [],
-      [`Authorization: ${ocmAuth}`],
-    );
-    expect(openTunnel.connectStatusCode).toBe(200);
-    expect(openTunnel.tunneledResponse).toContain('HTTP/1.1 200 OK');
-    expect(openTunnel.tunneledResponse).toContain('INC-94821');
-    expect(openProxy.getProxiedRequests()[0]?.type).toBe('connect');
-
-    // Authenticated CONNECT tunnel
-    const authProxy = await startProxy({
-      username: 'corp-user',
-      password: 'corp-password',
-    });
-
-    const unauthedTunnel = await connectTunnelHttpGet(
-      authProxy.port,
-      '127.0.0.1',
-      ocm.port,
-      '/api/incidentquery/v2',
-    );
-    expect(unauthedTunnel.connectStatusCode).toBe(407);
-    expect(unauthedTunnel.connectHeadersRaw).toContain(
-      'Proxy-Authenticate: Basic realm="MockProxy"',
-    );
-    expect(unauthedTunnel.tunneledResponse).toBeNull();
-
-    const wrongCredsTunnel = await connectTunnelHttpGet(
-      authProxy.port,
-      '127.0.0.1',
-      ocm.port,
-      '/api/incidentquery/v2',
-      [`Proxy-Authorization: ${basicAuthHeader('corp-user', 'nope')}`],
-    );
-    expect(wrongCredsTunnel.connectStatusCode).toBe(407);
-
-    const authedTunnel = await connectTunnelHttpGet(
-      authProxy.port,
-      '127.0.0.1',
-      ocm.port,
-      '/api/incidentquery/v2',
-      [`Proxy-Authorization: ${basicAuthHeader('corp-user', 'corp-password')}`],
-      [`Authorization: ${ocmAuth}`],
-    );
-    expect(authedTunnel.connectStatusCode).toBe(200);
-    expect(authedTunnel.tunneledResponse).toContain('HTTP/1.1 200 OK');
-    expect(authedTunnel.tunneledResponse).toContain('INC-94821');
-    expect(authProxy.getProxiedRequests().map((r) => r.statusCode)).toEqual([407, 407, 200]);
-  });
-
-  it('produces responses valid against src/shared/schemas.ts and handles control updates and proxy 502s', async () => {
+  it('produces responses valid against src/shared/schemas.ts and handles control updates', async () => {
     const ocm = await startOcm({ seedDefaultData: true });
     const auth = basicAuthHeader(DEFAULT_MOCK_OCM_USERNAME, DEFAULT_MOCK_OCM_PASSWORD);
 
@@ -773,18 +519,6 @@ describe('dev-harness: mock-ocm-server & mock-proxy-server', () => {
       requests: unknown[];
     };
     expect(ctrlReqs.requests.length).toBeGreaterThanOrEqual(7);
-
-    // Closed upstream port returns 502 from proxy
-    const deadOcm = await createMockOcmServer();
-    const deadPort = deadOcm.port;
-    await deadOcm.close();
-
-    const proxy = await startProxy();
-    const badGatewayRes = await httpViaProxy(
-      proxy.port,
-      `http://127.0.0.1:${String(deadPort)}/api/incidentquery/v2`,
-    );
-    expect(badGatewayRes.statusCode).toBe(502);
   });
 
   it('emits ETag on /api/incidentquery/v2, returns 304 Not Modified on matching If-None-Match, and invalidates on mutations', async () => {

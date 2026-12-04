@@ -4,8 +4,9 @@ import { redactString } from '../shared/redact.js';
 import {
   buildEffectiveTeamAliases,
   buildIncidentUpdatePayload,
+  getOwnRecordValue,
+  isSafeRecordKey,
   normalizeApiOrigin,
-  normalizeProxyTarget,
   resolveCurrentUserId,
 } from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
@@ -25,8 +26,6 @@ import type {
   OcmGroup,
   PollLogEntry,
   Priority,
-  ProxyConfig,
-  ProxyControlLevel,
   TimelineEntry,
   WatchdogState,
   WatchdogStatus,
@@ -47,7 +46,6 @@ import {
   rulesRequireEventData,
   SIMULATED_INCIDENT_PREFIX,
 } from './diff-engine.js';
-import type { ProxyManager } from './proxy-manager.js';
 
 export const POLL_ALARM_NAME = 'ibm-ocm-poll';
 export const MIN_POLL_INTERVAL_SECONDS = 5;
@@ -65,8 +63,6 @@ const UUID_GROUP_QUERY_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 
 export interface SecretsPatch {
   readonly apiKeyPassword?: string | undefined;
-  readonly proxyPassword?: string | undefined;
-  readonly reverseProxyHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
 export type IdleStateValue = `${chrome.idle.IdleState}` | chrome.idle.IdleState;
@@ -92,16 +88,12 @@ export interface PollerController {
   silenceAlarm(incidentId?: string): Promise<ExtensionRuntimeState>;
   updateConfig(config: ExtensionConfig): Promise<{
     readonly config: ExtensionConfig;
-    readonly proxyConflict?: ProxyControlLevel | undefined;
+    readonly hasSecrets: { readonly apiKeyPassword: boolean };
   }>;
   updateSecrets(patch: SecretsPatch): Promise<void>;
   testConnection(
     configOverride?: ExtensionConfig,
     secretsOverride?: SecretsPatch,
-  ): Promise<DiagnosticsResult>;
-  testProxy(
-    proxyConfigOverride?: ProxyConfig,
-    proxyPasswordOverride?: string,
   ): Promise<DiagnosticsResult>;
   fetchIncidentDetails(
     incidentId: string,
@@ -187,22 +179,16 @@ export function buildQueryCacheKey(config: ExtensionConfig, bucketNowMs: number)
     config.serverIncidentFilter,
     config.eventCombiner,
     config.eventFilters,
-    config.proxyConfig.mode,
   ]);
 }
 
-function collectSecretValues(secrets: ExtensionSecrets): string[] {
+function collectSecretValues(config: ExtensionConfig, secrets: ExtensionSecrets): string[] {
   const out: string[] = [];
+  if (config.apiKeyName.trim().length > 0) {
+    out.push(config.apiKeyName.trim());
+  }
   if (secrets.apiKeyPassword.length > 0) {
     out.push(secrets.apiKeyPassword);
-  }
-  if (secrets.proxyPassword.length > 0) {
-    out.push(secrets.proxyPassword);
-  }
-  for (const val of Object.values(secrets.reverseProxyHeaders)) {
-    if (val.length > 0) {
-      out.push(val);
-    }
   }
   return out;
 }
@@ -313,11 +299,10 @@ export function createPollerController(params: {
   readonly adapters: Pick<ChromeAdapters, 'alarms'>;
   readonly storage: StorageRepository;
   readonly apiClient: OcmApiClient;
-  readonly proxyManager: ProxyManager;
   readonly alertManager: AlertManager;
   readonly now?: (() => number) | undefined;
 }): PollerController {
-  const { adapters, storage, apiClient, proxyManager, alertManager } = params;
+  const { adapters, storage, apiClient, alertManager } = params;
   const nowFn = params.now ?? ((): number => Date.now());
 
   let inFlightPoll: Promise<ExtensionRuntimeState> | null = null;
@@ -336,41 +321,24 @@ export function createPollerController(params: {
     const savedOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(storedConfig));
     const targetOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(effectiveConfig));
     const originMismatch =
+      targetOrigin === null ||
       targetOrigin !== savedOrigin ||
-      (storedSecrets.apiOrigin.trim().length > 0 && storedSecrets.apiOrigin !== targetOrigin);
+      (storedSecrets.apiKeyPassword.length > 0 && storedSecrets.apiOrigin !== targetOrigin);
 
     const baseApiPassword = originMismatch ? '' : storedSecrets.apiKeyPassword;
-    const baseReverseHeaders = originMismatch ? {} : storedSecrets.reverseProxyHeaders;
 
     if (secretsOverride === undefined && !originMismatch) {
       return { config: effectiveConfig, secrets: storedSecrets };
     }
 
     const apiKeyPassword = secretsOverride?.apiKeyPassword ?? baseApiPassword;
-    const reverseProxyHeaders = secretsOverride?.reverseProxyHeaders ?? baseReverseHeaders;
-    const proxyPassword = secretsOverride?.proxyPassword ?? storedSecrets.proxyPassword;
-    const hasApiCredentials =
-      apiKeyPassword.length > 0 || Object.keys(reverseProxyHeaders).length > 0;
-    const apiOrigin = hasApiCredentials
-      ? (targetOrigin ?? '')
-      : originMismatch
-        ? ''
-        : storedSecrets.apiOrigin;
-    const proxyTarget =
-      secretsOverride?.proxyPassword !== undefined
-        ? proxyPassword.length > 0
-          ? (normalizeProxyTarget(effectiveConfig.proxyConfig) ?? '')
-          : ''
-        : storedSecrets.proxyTarget;
+    const apiOrigin = apiKeyPassword.length > 0 ? (targetOrigin ?? '') : '';
 
     return {
       config: effectiveConfig,
       secrets: {
         apiKeyPassword,
-        proxyPassword,
-        reverseProxyHeaders,
         apiOrigin,
-        proxyTarget,
       },
     };
   };
@@ -418,7 +386,7 @@ export function createPollerController(params: {
         status: isForbidden ? 'forbidden' : 'error',
         errorMessage: isForbidden
           ? GROUPS_FORBIDDEN_MESSAGE
-          : redactString(rawMessage, collectSecretValues(effectiveSecrets)),
+          : redactString(rawMessage, collectSecretValues(effectiveConfig, effectiveSecrets)),
       };
       await storage.saveCachedGroups(nextCached);
       return { cachedGroups: nextCached, latencyMs };
@@ -452,7 +420,7 @@ export function createPollerController(params: {
       await storage.saveCachedUsers(nextCached);
       return { cachedUsers: nextCached, latencyMs: 0 };
     }
-    const extraSecrets = collectSecretValues(effectiveSecrets);
+    const extraSecrets = collectSecretValues(effectiveConfig, effectiveSecrets);
     const startedAt = nowFn();
 
     try {
@@ -556,10 +524,10 @@ export function createPollerController(params: {
 
     const needFetch: Incident[] = [];
     for (const inc of incidents) {
-      if (inc.state === 'resolved' || inc.state === 'closed') {
+      if (inc.state === 'resolved' || inc.state === 'closed' || !isSafeRecordKey(inc.id)) {
         continue;
       }
-      const prev = previousById[inc.id];
+      const prev = getOwnRecordValue(previousById, inc.id);
       if (
         prev !== undefined &&
         isCacheFreshForIncident(
@@ -583,7 +551,7 @@ export function createPollerController(params: {
             const events = await apiClient.fetchIncidentEvents(config, secrets, inc.id);
             eventsByIncidentId[inc.id] = events;
           } catch {
-            const prevEvents = previousById[inc.id]?.cachedEvents;
+            const prevEvents = getOwnRecordValue(previousById, inc.id)?.cachedEvents;
             if (prevEvents !== undefined) {
               eventsByIncidentId[inc.id] = prevEvents;
             }
@@ -619,7 +587,7 @@ export function createPollerController(params: {
       storage.getCachedGroups(),
     ]);
     const secrets = await storage.getSecrets(config.sessionOnlySecrets);
-    const extraSecrets = collectSecretValues(secrets);
+    const extraSecrets = collectSecretValues(config, secrets);
 
     if (resolveEffectiveApiBaseUrl(config).length === 0) {
       const wasUnhealthy =
@@ -734,7 +702,6 @@ export function createPollerController(params: {
           id: `poll-${String(finishMs)}`,
           timestamp: finishIso,
           endpoint: queryRes.endpointUsed,
-          proxyMode: config.proxyConfig.mode,
           httpStatus: 304,
           latencyMs: queryRes.latencyMs,
           incidentCount: Object.keys(previousIncidentsById).length,
@@ -828,7 +795,6 @@ export function createPollerController(params: {
         id: `poll-${String(finishMs)}`,
         timestamp: finishIso,
         endpoint: queryRes.endpointUsed,
-        proxyMode: config.proxyConfig.mode,
         httpStatus: 200,
         latencyMs: queryRes.latencyMs,
         incidentCount: queryRes.incidents.length,
@@ -856,23 +822,7 @@ export function createPollerController(params: {
       const failMs = nowFn();
       const failIso = new Date(failMs).toISOString();
 
-      let apiErr = classifyFetchException(
-        err,
-        '/incidentquery/v2',
-        config.proxyConfig.mode,
-        false,
-        extraSecrets,
-      );
-
-      if (proxyManager.consumeRecentProxyAuthFailure(attemptStartedMs)) {
-        apiErr = new OcmApiError({
-          message: 'Proxy authentication failed (HTTP 407): verify proxy username and password.',
-          category: 'proxy_auth',
-          httpStatus: 407,
-          endpoint: apiErr.endpoint,
-          cause: err,
-        });
-      }
+      const apiErr = classifyFetchException(err, '/incidentquery/v2', false, extraSecrets);
 
       const consecutiveFailures = previousWatchdog.consecutiveFailures + 1;
       const errorCategory: ErrorCategory = apiErr.category;
@@ -907,7 +857,6 @@ export function createPollerController(params: {
         id: `poll-${String(failMs)}`,
         timestamp: failIso,
         endpoint: apiErr.endpoint,
-        proxyMode: config.proxyConfig.mode,
         httpStatus: apiErr.httpStatus,
         latencyMs: Math.max(0, failMs - attemptStartedMs),
         incidentCount: 0,
@@ -946,12 +895,12 @@ export function createPollerController(params: {
   };
 
   const initialize = async (): Promise<void> => {
+    await storage.migrateLegacyStorage();
     const [config, incidentsById, watchdog] = await Promise.all([
       storage.getConfig(),
       storage.getIncidentsById(),
       storage.getWatchdogState(),
     ]);
-    await proxyManager.applyProxyConfig(config);
     await ensurePollAlarm();
     await syncFastPollLifecycle(config, watchdog.consecutiveFailures);
     await alertManager.syncToolbarState(config, incidentsById, watchdog);
@@ -1036,7 +985,7 @@ export function createPollerController(params: {
       storage.getWatchdogState(),
     ]);
 
-    const existing = incidentsById[incidentId];
+    const existing = getOwnRecordValue(incidentsById, incidentId);
     if (existing === undefined) {
       throw new Error(`Incident "${incidentId}" was not found in local state.`);
     }
@@ -1081,7 +1030,7 @@ export function createPollerController(params: {
       storage.getIncidentsById(),
     ]);
 
-    const existing = incidentsById[incidentId];
+    const existing = getOwnRecordValue(incidentsById, incidentId);
     if (existing === undefined) {
       throw new Error(`Incident "${incidentId}" was not found in local state.`);
     }
@@ -1117,7 +1066,7 @@ export function createPollerController(params: {
       throw new Error(built.error);
     }
 
-    const extraSecrets = collectSecretValues(secrets);
+    const extraSecrets = collectSecretValues(config, secrets);
 
     try {
       const apiResult = await apiClient.updateIncident(config, secrets, incidentId, built.payload);
@@ -1237,7 +1186,7 @@ export function createPollerController(params: {
     config: ExtensionConfig,
   ): Promise<{
     readonly config: ExtensionConfig;
-    readonly proxyConflict?: ProxyControlLevel | undefined;
+    readonly hasSecrets: { readonly apiKeyPassword: boolean };
   }> => {
     const [previousConfig, cachedGroups, cachedUsers] = await Promise.all([
       storage.getConfig(),
@@ -1247,11 +1196,7 @@ export function createPollerController(params: {
     const prevEffectiveUrl = resolveEffectiveApiBaseUrl(previousConfig).trim();
     const prevOrigin = normalizeApiOrigin(prevEffectiveUrl);
     const nextOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(config));
-    const apiOriginChanged = prevEffectiveUrl.length > 0 && prevOrigin !== nextOrigin;
-    const prevProxyTarget = normalizeProxyTarget(previousConfig.proxyConfig);
-    const nextProxyTarget = normalizeProxyTarget(config.proxyConfig);
-    const proxyTargetChanged =
-      prevProxyTarget !== null && prevProxyTarget.length > 0 && prevProxyTarget !== nextProxyTarget;
+    const apiOriginChanged = prevOrigin !== nextOrigin;
 
     const apiTargetOrCredsChanged =
       resolveEffectiveApiBaseUrl(previousConfig) !== resolveEffectiveApiBaseUrl(config) ||
@@ -1261,17 +1206,18 @@ export function createPollerController(params: {
       apiTargetOrCredsChanged && cachedGroups.status === 'forbidden';
     const shouldResetForbiddenUsers = apiTargetOrCredsChanged && cachedUsers.status === 'forbidden';
 
+    // Clear mismatched secrets BEFORE persisting the new config so concurrent polls
+    // or session->local migrations can never expose previous-origin credentials.
+    if (apiOriginChanged) {
+      await storage.updateSecrets(
+        { apiKeyPassword: '', apiOrigin: '' },
+        previousConfig.sessionOnlySecrets,
+      );
+    }
+
     await storage.saveConfig(config);
 
-    const secretClearPatch: Partial<ExtensionSecrets> = {
-      ...(apiOriginChanged ? { apiKeyPassword: '', reverseProxyHeaders: {}, apiOrigin: '' } : {}),
-      ...(proxyTargetChanged ? { proxyPassword: '', proxyTarget: '' } : {}),
-    };
-
     await Promise.all([
-      ...(apiOriginChanged || proxyTargetChanged
-        ? [storage.updateSecrets(secretClearPatch, config.sessionOnlySecrets)]
-        : []),
       storage.clearHttpCache(),
       ...(shouldResetForbiddenGroups
         ? [
@@ -1296,10 +1242,10 @@ export function createPollerController(params: {
       lastGroupSyncAttemptMs = null;
     }
 
-    const [applyResult, incidentsById, watchdog] = await Promise.all([
-      proxyManager.applyProxyConfig(config),
+    const [incidentsById, watchdog, currentSecrets] = await Promise.all([
       storage.getIncidentsById(),
       storage.getWatchdogState(),
+      storage.getSecrets(config.sessionOnlySecrets),
     ]);
 
     const sirenPlaying = await alertManager.reconcileActiveAudio(config, incidentsById, nowFn());
@@ -1314,7 +1260,9 @@ export function createPollerController(params: {
 
     return {
       config,
-      proxyConflict: applyResult.levelOfControl,
+      hasSecrets: {
+        apiKeyPassword: currentSecrets.apiKeyPassword.length > 0,
+      },
     };
   };
 
@@ -1327,44 +1275,28 @@ export function createPollerController(params: {
     const previousSecrets = await storage.getSecrets(config.sessionOnlySecrets);
 
     const nextApiKeyPassword = patch.apiKeyPassword ?? previousSecrets.apiKeyPassword;
-    const nextReverseHeaders = patch.reverseProxyHeaders ?? previousSecrets.reverseProxyHeaders;
-    const nextProxyPassword = patch.proxyPassword ?? previousSecrets.proxyPassword;
-    const apiSecretUpdated =
-      patch.apiKeyPassword !== undefined || patch.reverseProxyHeaders !== undefined;
-    const hasApiSecret =
-      nextApiKeyPassword.length > 0 || Object.keys(nextReverseHeaders).length > 0;
-    const boundApiOrigin = apiSecretUpdated
-      ? hasApiSecret
-        ? (normalizeApiOrigin(resolveEffectiveApiBaseUrl(config)) ?? '')
-        : ''
-      : undefined;
-    const proxySecretUpdated = patch.proxyPassword !== undefined;
-    const boundProxyTarget = proxySecretUpdated
-      ? nextProxyPassword.length > 0
-        ? (normalizeProxyTarget(config.proxyConfig) ?? '')
-        : ''
-      : undefined;
+    let boundApiOrigin: string | undefined;
+    if (patch.apiKeyPassword !== undefined) {
+      if (nextApiKeyPassword.length > 0) {
+        const currentOrigin = normalizeApiOrigin(resolveEffectiveApiBaseUrl(config));
+        if (currentOrigin === null) {
+          throw new Error('Configure a valid API Base URL before saving an API key password.');
+        }
+        boundApiOrigin = currentOrigin;
+      } else {
+        boundApiOrigin = '';
+      }
+    }
 
     const cleanPatch: Partial<ExtensionSecrets> = {
       ...(patch.apiKeyPassword !== undefined ? { apiKeyPassword: patch.apiKeyPassword } : {}),
-      ...(patch.proxyPassword !== undefined ? { proxyPassword: patch.proxyPassword } : {}),
-      ...(patch.reverseProxyHeaders !== undefined
-        ? { reverseProxyHeaders: patch.reverseProxyHeaders }
-        : {}),
       ...(boundApiOrigin !== undefined ? { apiOrigin: boundApiOrigin } : {}),
-      ...(boundProxyTarget !== undefined ? { proxyTarget: boundProxyTarget } : {}),
     };
 
     const apiKeyChanged =
       patch.apiKeyPassword !== undefined && patch.apiKeyPassword !== previousSecrets.apiKeyPassword;
-    const headersChanged =
-      patch.reverseProxyHeaders !== undefined &&
-      JSON.stringify(patch.reverseProxyHeaders) !==
-        JSON.stringify(previousSecrets.reverseProxyHeaders);
-    const shouldResetForbiddenGroups =
-      (apiKeyChanged || headersChanged) && cachedGroups.status === 'forbidden';
-    const shouldResetForbiddenUsers =
-      (apiKeyChanged || headersChanged) && cachedUsers.status === 'forbidden';
+    const shouldResetForbiddenGroups = apiKeyChanged && cachedGroups.status === 'forbidden';
+    const shouldResetForbiddenUsers = apiKeyChanged && cachedUsers.status === 'forbidden';
 
     await Promise.all([
       storage.updateSecrets(cleanPatch),
@@ -1388,7 +1320,7 @@ export function createPollerController(params: {
           ]
         : []),
     ]);
-    if (apiKeyChanged || headersChanged) {
+    if (apiKeyChanged) {
       lastGroupSyncAttemptMs = null;
     }
   };
@@ -1400,10 +1332,7 @@ export function createPollerController(params: {
     const { config: effectiveConfig, secrets: effectiveSecrets } =
       await resolveEffectiveConfigAndSecrets(configOverride, secretsOverride);
 
-    const proxyControlStatus = await proxyManager.detectConflict();
-    const result = await apiClient.testConnection(effectiveConfig, effectiveSecrets, {
-      proxyControlStatus,
-    });
+    const result = await apiClient.testConnection(effectiveConfig, effectiveSecrets);
 
     if (result.diagnostics.ok) {
       if (result.incidentAttributes !== undefined) {
@@ -1429,15 +1358,6 @@ export function createPollerController(params: {
     return result.diagnostics;
   };
 
-  const testProxy = async (
-    proxyConfigOverride?: ProxyConfig,
-    proxyPasswordOverride?: string,
-  ): Promise<DiagnosticsResult> =>
-    proxyManager.testProxy(apiClient, {
-      proxyConfigOverride,
-      proxyPasswordOverride,
-    });
-
   const fetchIncidentDetails = async (
     incidentId: string,
     forceRefresh = false,
@@ -1450,7 +1370,7 @@ export function createPollerController(params: {
       storage.getConfig(),
       storage.getIncidentsById(),
     ]);
-    const existing = incidentsById[incidentId];
+    const existing = getOwnRecordValue(incidentsById, incidentId);
 
     if (incidentId.startsWith(SIMULATED_INCIDENT_PREFIX)) {
       return {
@@ -1545,7 +1465,7 @@ export function createPollerController(params: {
 
   const addIncidentNote = async (incidentId: string, text: string): Promise<IncidentNote> => {
     const incidentsById = await storage.getIncidentsById();
-    const existing = incidentsById[incidentId];
+    const existing = getOwnRecordValue(incidentsById, incidentId);
     if (existing === undefined) {
       throw new Error(`Cannot add note: incident "${incidentId}" does not exist.`);
     }
@@ -1730,7 +1650,7 @@ export function createPollerController(params: {
         matchedCount: 0,
         latencyMs,
         ...(httpStatus !== undefined ? { httpStatus } : {}),
-        message: redactString(rawMessage, collectSecretValues(secrets)),
+        message: redactString(rawMessage, collectSecretValues(config, secrets)),
       };
     }
   };
@@ -1768,7 +1688,7 @@ export function createPollerController(params: {
       };
     }
     const secrets = await storage.getSecrets(config.sessionOnlySecrets);
-    const extraSecrets = collectSecretValues(secrets);
+    const extraSecrets = collectSecretValues(config, secrets);
     const preferId = byId ?? UUID_GROUP_QUERY_REGEX.test(trimmed);
     const startedAt = nowFn();
 
@@ -1850,7 +1770,6 @@ export function createPollerController(params: {
     updateConfig,
     updateSecrets,
     testConnection,
-    testProxy,
     fetchIncidentDetails,
     addIncidentNote,
     toggleLowUrgencyMute,

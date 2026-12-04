@@ -221,4 +221,29 @@ describe('searchIncidents', () => {
     expect(res[0]?.item.id).toBe('inc-420');
     expect(elapsedMs).toBeLessThan(250);
   });
+
+  it('safely handles Object.prototype incident IDs/teams and skips Damerau-Levenshtein on oversized words (M4/L7)', () => {
+    const protoIncident: SearchableIncidentLike = {
+      id: 'toString',
+      displayId: 'INC-PROTO',
+      summary: `Outage on ${'a'.repeat(120)} cluster`,
+      team: 'valueOf',
+      owner: 'john.doe',
+      state: 'unassigned',
+      priority: 1,
+      eventSources: ['prometheus'],
+    };
+
+    const results = searchIncidents([protoIncident], 'inc-proto', {
+      eventsByIncidentId: {},
+      teamAliases: {},
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0]?.item.id).toBe('toString');
+
+    // L7: oversized typo token (>64 chars) does not allocate huge DP matrices
+    const longTokenQuery = `${'a'.repeat(90)}z`;
+    expect(() => searchIncidents([protoIncident], longTokenQuery)).not.toThrow();
+    expect(searchIncidents([protoIncident], longTokenQuery)).toHaveLength(0);
+  });
 });

@@ -4,8 +4,12 @@ import type {
   HighlightRange,
   SearchableIncidentLike,
 } from '../../shared/fuzzy-search.js';
-import { resolveIncidentWebUrl } from '../../shared/schemas.js';
-import type { Incident, LocalIncidentRecord, ProxyConfig } from '../../shared/types.js';
+import {
+  getOwnRecordValue,
+  normalizeApiOrigin,
+  resolveIncidentWebUrl,
+} from '../../shared/schemas.js';
+import type { Incident, LocalIncidentRecord } from '../../shared/types.js';
 import { HighlightText } from './HighlightText.js';
 
 export interface SearchableIncidentRecord extends SearchableIncidentLike {
@@ -75,16 +79,7 @@ export function deriveServiceSlug(record: LocalIncidentRecord): string {
   return fromSource ?? 'ocm-service';
 }
 
-/**
- * Safely reads an own-property from a plain object dictionary, returning `undefined`
- * for inherited `Object.prototype` keys such as `'constructor'`, `'toString'`, or `'__proto__'`.
- */
-export function getOwnRecordValue<T>(
-  record: Readonly<Record<string, T>>,
-  key: string,
-): T | undefined {
-  return Object.hasOwn(record, key) ? record[key] : undefined;
-}
+export { getOwnRecordValue };
 
 /**
  * Resolves a human-friendly team alias when configured, falling back to raw team or Default.
@@ -245,18 +240,20 @@ export function formatAckMetadata(record: LocalIncidentRecord, nowMs: number): s
 }
 
 /**
- * Formats short proxy mode indicator for compact headers.
+ * Extracts destination hostname and cross-origin status relative to the configured `apiBaseUrl`,
+ * helping users spot external or phishing runbook/incident URLs before clicking.
  */
-export function formatProxyModeTag(proxyConfig: ProxyConfig): string {
-  switch (proxyConfig.mode) {
-    case 'system':
-      return 'SYS';
-    case 'scoped':
-      return proxyConfig.scheme;
-    case 'pac_url':
-      return 'PAC';
-    case 'reverse':
-      return 'RELAY';
+export function describeExternalLink(
+  rawUrl: string,
+  apiBaseUrl?: string,
+): { readonly hostname: string; readonly isCrossOrigin: boolean } {
+  try {
+    const parsed = new URL(rawUrl);
+    const configuredOrigin = apiBaseUrl !== undefined ? normalizeApiOrigin(apiBaseUrl) : null;
+    const isCrossOrigin = configuredOrigin !== null && parsed.origin !== configuredOrigin;
+    return { hostname: parsed.hostname, isCrossOrigin };
+  } catch {
+    return { hostname: '', isCrossOrigin: false };
   }
 }
 
@@ -324,7 +321,7 @@ export function openExternalUrl(url: string | undefined): void {
 }
 
 /**
- * Opens the extension Options Studio page, optionally deep-linking to a hash tab (`#alerts`, `#proxy`, etc.).
+ * Opens the extension Options Studio page, optionally deep-linking to a hash tab (`#alerts`, `#connection`, etc.).
  */
 export function openExtensionOptionsPage(hash?: string): void {
   const chromeApi = getChromeApi();

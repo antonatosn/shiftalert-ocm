@@ -2,12 +2,14 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { axe } from 'vitest-axe';
+import { buildRedactedDiagnosticsExport } from '../../src/shared/redact.js';
 import {
   createDefaultCachedGroups,
   createDefaultCachedUsers,
   createDefaultConfig,
   createDefaultNotificationHealth,
   createDefaultWatchdogState,
+  normalizeApiOrigin,
 } from '../../src/shared/schemas.js';
 import type {
   DiagnosticsResult,
@@ -17,7 +19,6 @@ import type {
   LocalIncidentRecord,
   NotificationHealth,
   PollLogEntry,
-  ProxyControlLevel,
 } from '../../src/shared/types.js';
 import { OptionsApp } from '../../src/ui/options/OptionsApp.js';
 
@@ -88,7 +89,6 @@ function createSamplePollLogs(): PollLogEntry[] {
       id: 'log-1',
       timestamp: '2026-11-29T16:34:30.000Z',
       endpoint: '/api/incidentquery/v2',
-      proxyMode: 'scoped',
       httpStatus: 200,
       latencyMs: 138,
       incidentCount: 2,
@@ -98,7 +98,6 @@ function createSamplePollLogs(): PollLogEntry[] {
       id: 'log-304',
       timestamp: '2026-11-29T16:34:25.000Z',
       endpoint: '/api/incidentquery/v2',
-      proxyMode: 'scoped',
       httpStatus: 304,
       latencyMs: 19,
       incidentCount: 0,
@@ -109,13 +108,12 @@ function createSamplePollLogs(): PollLogEntry[] {
       id: 'log-2',
       timestamp: '2026-11-29T16:34:00.000Z',
       endpoint: '/api/incidentquery/v2',
-      proxyMode: 'scoped',
-      httpStatus: 407,
+      httpStatus: 401,
       latencyMs: 392,
       incidentCount: 0,
       ok: false,
-      errorCategory: 'proxy_auth',
-      errorMessage: 'Proxy auth failed for Basic dXNlcjpzZWNyZXQ=',
+      errorCategory: 'auth',
+      errorMessage: 'Auth failed for Basic dXNlcjpzZWNyZXQ= with stored-worker-secret-42',
     },
   ];
 }
@@ -186,7 +184,6 @@ function createSampleState(overrides?: Partial<ExtensionRuntimeState>): Extensio
     config,
     hasSecrets: {
       apiKeyPassword: true,
-      proxyPassword: false,
     },
     incidentsById: createSampleLocalIncidents(),
     watchdog: createDefaultWatchdogState(),
@@ -226,7 +223,6 @@ function createSampleState(overrides?: Partial<ExtensionRuntimeState>): Extensio
 
 interface ChromeMockHarness {
   readonly requests: ExtensionRequest[];
-  readonly setProxyConflict: (level: ProxyControlLevel | undefined) => void;
   readonly setNotificationHealth: (health: NotificationHealth) => void;
   readonly setState: (next: ExtensionRuntimeState) => void;
   readonly triggerStorageChange: (areaName?: 'local' | 'session') => void;
@@ -237,7 +233,6 @@ interface ChromeMockHarness {
 
 function installChromeMock(initialState: ExtensionRuntimeState): ChromeMockHarness {
   let state = initialState;
-  let proxyConflict: ProxyControlLevel | undefined;
   let health = initialState.notificationHealth;
   const requests: ExtensionRequest[] = [];
   const storageListeners = new Set<
@@ -256,14 +251,20 @@ function installChromeMock(initialState: ExtensionRuntimeState): ChromeMockHarne
         return Promise.resolve({ ok: true, type: 'GET_STATE', state });
       case 'POLL_NOW':
         return Promise.resolve({ ok: true, type: 'POLL_NOW', state });
-      case 'UPDATE_CONFIG':
-        state = { ...state, config: req.config };
+      case 'UPDATE_CONFIG': {
+        const prevOrigin = normalizeApiOrigin(state.config.apiBaseUrl);
+        const nextOrigin = normalizeApiOrigin(req.config.apiBaseUrl);
+        const nextHasSecrets = {
+          apiKeyPassword: prevOrigin !== nextOrigin ? false : state.hasSecrets.apiKeyPassword,
+        };
+        state = { ...state, config: req.config, hasSecrets: nextHasSecrets };
         return Promise.resolve({
           ok: true,
           type: 'UPDATE_CONFIG',
           config: req.config,
-          ...(proxyConflict !== undefined ? { proxyConflict } : {}),
+          hasSecrets: nextHasSecrets,
         });
+      }
       case 'UPDATE_SECRETS':
         state = {
           ...state,
@@ -272,37 +273,48 @@ function installChromeMock(initialState: ExtensionRuntimeState): ChromeMockHarne
               req.secrets.apiKeyPassword !== undefined
                 ? req.secrets.apiKeyPassword.length > 0
                 : state.hasSecrets.apiKeyPassword,
-            proxyPassword:
-              req.secrets.proxyPassword !== undefined
-                ? req.secrets.proxyPassword.length > 0
-                : state.hasSecrets.proxyPassword,
           },
         };
         return Promise.resolve({ ok: true, type: 'UPDATE_SECRETS' });
-      case 'TEST_PROXY': {
-        const mode = req.proxyConfigOverride?.mode ?? state.config.proxyConfig.mode;
-        const diagnostics: DiagnosticsResult = {
-          ok: true,
-          latencyMs: 156,
-          httpStatus: 200,
-          endpoint: '/api/incidentquery/v1/incidentattributes',
-          proxyMode: mode,
-          message: 'Proxy route healthy',
-          ...(proxyConflict !== undefined ? { proxyControlStatus: proxyConflict } : {}),
-        };
-        return Promise.resolve({ ok: true, type: 'TEST_PROXY', diagnostics });
-      }
       case 'TEST_CONNECTION': {
         const diagnostics: DiagnosticsResult = {
           ok: true,
           latencyMs: 138,
           httpStatus: 200,
           endpoint: '/api/incidentquery/v1/incidentattributes',
-          proxyMode: req.configOverride?.proxyConfig.mode ?? state.config.proxyConfig.mode,
           message: 'Connection OK',
           attributeCount: 24,
         };
         return Promise.resolve({ ok: true, type: 'TEST_CONNECTION', diagnostics });
+      }
+      case 'EXPORT_DIAGNOSTICS': {
+        const records = Object.values(state.incidentsById);
+        const extraSecrets: string[] = ['stored-worker-secret-42'];
+        if (req.draftApiKeyPassword !== undefined && req.draftApiKeyPassword.length > 0) {
+          extraSecrets.push(req.draftApiKeyPassword);
+        }
+        const payload = buildRedactedDiagnosticsExport({
+          config: req.configOverride ?? state.config,
+          secrets: {
+            apiKeyPassword: state.hasSecrets.apiKeyPassword ? 'stored-worker-secret-42' : '',
+            apiOrigin: normalizeApiOrigin(state.config.apiBaseUrl) ?? '',
+          },
+          extraSecrets,
+          watchdog: state.watchdog,
+          notificationHealth: state.notificationHealth,
+          pollLogs: state.pollLogs,
+          incidentCounts: {
+            total: records.length,
+            triggered: records.filter((r) => r.triageBucket === 'triggered').length,
+            acknowledged: records.filter((r) => r.triageBucket === 'acknowledged').length,
+            resolved: records.filter((r) => r.triageBucket === 'resolved').length,
+          },
+        });
+        return Promise.resolve({
+          ok: true,
+          type: 'EXPORT_DIAGNOSTICS',
+          diagnosticsJson: JSON.stringify(payload, null, 2),
+        });
       }
       case 'CHECK_NOTIFICATION_HEALTH':
         return Promise.resolve({
@@ -502,9 +514,6 @@ function installChromeMock(initialState: ExtensionRuntimeState): ChromeMockHarne
 
   return {
     requests,
-    setProxyConflict: (level) => {
-      proxyConflict = level;
-    },
     setNotificationHealth: (nextHealth) => {
       health = nextHealth;
       state = { ...state, notificationHealth: nextHealth };
@@ -538,12 +547,14 @@ describe('Options Studio UI & Accessibility', () => {
     vi.restoreAllMocks();
   });
 
-  it('loads via GET_STATE, deep-links via URL hash, switches theme, discards/saves, and preserves dirty drafts on background updates', async () => {
+  it('loads via GET_STATE, deep-links via URL hash (including legacy #proxy -> Connection), switches theme, discards/saves, and preserves dirty drafts on background updates', async () => {
     window.location.hash = '#proxy';
     const user = userEvent.setup();
 
     const { container } = render(<OptionsApp />);
-    expect(await screen.findByRole('heading', { name: 'Proxy Manager' })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Connection, Auth & Shift Metadata' }),
+    ).toBeInTheDocument();
 
     // Switch theme to Light -> Discard -> Dark
     await user.click(screen.getByRole('button', { name: 'Light' }));
@@ -574,7 +585,6 @@ describe('Options Studio UI & Accessibility', () => {
           id: 'log-new',
           timestamp: '2026-11-29T16:40:00.000Z',
           endpoint: '/api/incidentquery/v2',
-          proxyMode: 'system',
           httpStatus: 200,
           latencyMs: 95,
           incidentCount: 1,
@@ -947,89 +957,6 @@ describe('Options Studio UI & Accessibility', () => {
     expect(await axe(container)).toHaveNoViolations();
   }, 15000);
 
-  it('supports all 4 proxy modes, PAC preview + validation, reverse proxy permissions/headers, conflict banner, and Test Proxy Route', async () => {
-    window.location.hash = '#proxy';
-    harness.setProxyConflict('controlled_by_other_extensions');
-    const user = userEvent.setup();
-    const { container } = render(<OptionsApp />);
-
-    expect(await screen.findByRole('heading', { name: 'Proxy Manager' })).toBeInTheDocument();
-
-    // Switch to Scoped PAC -> verify live PAC preview
-    await user.click(screen.getByRole('radio', { name: /Scoped PAC/ }));
-    expect(screen.getByTestId('pac-script-preview')).toHaveTextContent(
-      'SOCKS5 proxy.corp.internal:1080',
-    );
-    expect(screen.getByTestId('pac-script-preview')).toHaveTextContent('ocm.example.com');
-
-    await user.selectOptions(screen.getByLabelText('Proxy Scheme'), 'HTTP');
-    const hostInput = screen.getByLabelText('Proxy Host');
-    await user.clear(hostInput);
-    await user.click(hostInput);
-    await user.paste('swg.internal');
-    expect(screen.getByTestId('pac-script-preview')).toHaveTextContent('PROXY swg.internal:1080');
-
-    // Invalid host shows inline PAC validation error
-    await user.clear(hostInput);
-    await user.click(hostInput);
-    await user.paste('bad;host');
-    expect(screen.getByTestId('pac-validation-error')).toBeInTheDocument();
-
-    await user.clear(hostInput);
-    await user.click(hostInput);
-    await user.paste('swg.internal');
-
-    const bypassInput = screen.getByLabelText(/Bypass List/);
-    await user.click(bypassInput);
-    await user.paste('localhost, 127.0.0.1');
-    expect(screen.getByTestId('pac-script-preview')).toHaveTextContent('localhost');
-
-    await user.click(screen.getByLabelText('407 Proxy Username (optional)'));
-    await user.paste('corp\\john.doe');
-    const proxyPw = screen.getByLabelText('407 Proxy Password (optional)');
-    await user.click(proxyPw);
-    await user.paste('proxy-pass-1');
-    await user.click(screen.getByRole('button', { name: 'Show proxy password' }));
-    expect(proxyPw).toHaveAttribute('type', 'text');
-
-    // Test Proxy Route triggers conflict banner when controlled_by_other_extensions is returned
-    await user.click(screen.getByRole('button', { name: 'Test Proxy Route' }));
-    expect(await screen.findByTestId('proxy-conflict-banner')).toBeInTheDocument();
-    expect(screen.getByTestId('proxy-test-result')).toHaveTextContent('200 OK · 156ms');
-
-    // Switch to PAC URL
-    await user.click(screen.getByRole('radio', { name: /PAC URL/ }));
-    expect(screen.getByLabelText('Corporate PAC File URL')).toHaveValue(
-      'https://pac.corp.internal/proxy.pac',
-    );
-
-    // Switch to Reverse Proxy -> test custom headers + dynamic host permission request
-    await user.click(screen.getByRole('radio', { name: /Reverse Proxy/ }));
-    const relayUrl = screen.getByLabelText('Reverse Proxy / Gateway API Base URL');
-    await user.clear(relayUrl);
-    await user.click(relayUrl);
-    await user.paste('https://ocm-relay.corp.internal/api');
-
-    await user.click(screen.getByRole('button', { name: 'Request Host Permission' }));
-    await waitFor(() => {
-      expect(harness.permissionsRequest).toHaveBeenCalledWith({
-        origins: ['https://ocm-relay.corp.internal/*'],
-      });
-    });
-
-    await user.click(screen.getByLabelText('New custom header name'));
-    await user.paste('X-Relay-Secret');
-    await user.click(screen.getByLabelText('New custom header value'));
-    await user.paste('secret-header-val');
-    await user.click(screen.getByRole('button', { name: '+ Add Header' }));
-    expect(screen.getByDisplayValue('X-Relay-Secret')).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Reveal Values' }));
-    expect(screen.getByLabelText('Custom header value 1')).toHaveAttribute('type', 'text');
-
-    expect(await axe(container)).toHaveNoViolations();
-  }, 15000);
-
   it('manages connection credentials, session-only toggle, validation, and Test Connection & Sync Attributes', async () => {
     window.location.hash = '#connection';
     const user = userEvent.setup();
@@ -1211,16 +1138,18 @@ describe('Options Studio UI & Accessibility', () => {
 
       expect(screen.getByText('16:34:30 UTC')).toBeInTheDocument();
       expect(screen.getByText('304 Cached')).toBeInTheDocument();
-      expect(screen.getByText('407 proxy_auth')).toBeInTheDocument();
+      expect(screen.getByText('401 auth')).toBeInTheDocument();
 
       await user.click(screen.getByRole('button', { name: 'Poll Now' }));
       expect(await screen.findByText('Manual poll completed.')).toBeInTheDocument();
 
-      // Preview Redacted JSON
+      // Preview Redacted JSON requests EXPORT_DIAGNOSTICS from service worker (L2)
       await user.click(screen.getByRole('button', { name: 'Preview Redacted JSON' }));
-      const preview = screen.getByTestId('redacted-json-preview');
+      const preview = await screen.findByTestId('redacted-json-preview');
+      expect(harness.requests.some((r) => r.type === 'EXPORT_DIAGNOSTICS')).toBe(true);
       expect(preview).toHaveTextContent('[REDACTED]');
       expect(preview).not.toHaveTextContent('super-top-secret-password');
+      expect(preview).not.toHaveTextContent('stored-worker-secret-42');
       expect(preview).not.toHaveTextContent('dXNlcjpzZWNyZXQ=');
 
       // Download Redacted JSON
@@ -1228,7 +1157,9 @@ describe('Options Studio UI & Accessibility', () => {
         .spyOn(HTMLAnchorElement.prototype, 'click')
         .mockImplementation(() => undefined);
       await user.click(screen.getByRole('button', { name: 'Download Redacted JSON' }));
-      expect(createObjectUrl).toHaveBeenCalledTimes(1);
+      await waitFor(() => {
+        expect(createObjectUrl).toHaveBeenCalledTimes(1);
+      });
       expect(anchorClickSpy).toHaveBeenCalledTimes(1);
       expect(revokeObjectUrl).toHaveBeenCalledWith('blob:mock-diag');
 
@@ -1256,7 +1187,7 @@ describe('Options Studio UI & Accessibility', () => {
       },
       incidentsById: {},
       pollLogs: [],
-      hasSecrets: { apiKeyPassword: false, proxyPassword: false },
+      hasSecrets: { apiKeyPassword: false },
       config: {
         ...createDefaultConfig(),
         sessionOnlySecrets: true,
@@ -1265,11 +1196,6 @@ describe('Options Studio UI & Accessibility', () => {
         serverIncidentFilter: '',
         teamAliases: {},
         alertRules: [],
-        proxyConfig: {
-          mode: 'reverse',
-          customBaseUrl: 'https://relay.internal/api',
-          customHeaderNames: ['X-Token'],
-        },
       },
     });
     harness.setState(emptyState);
@@ -1363,7 +1289,6 @@ describe('Options Studio UI & Accessibility', () => {
         latencyMs: 42,
         httpStatus: 401,
         endpoint: '/api/incidentquery/v1/incidentattributes',
-        proxyMode: 'reverse',
         errorCategory: 'auth',
         message: 'Unauthorized API key',
       },
@@ -1381,10 +1306,10 @@ describe('Options Studio UI & Accessibility', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Save transport failure');
   }, 15000);
 
-  it('covers Proxy error states, Reverse header removal, System mode, and Alerts error/denied/matrix controls', async () => {
+  it('covers legacy rule groups, password clearing, Alerts error/denied/matrix controls, and invalid diagnostics timestamps', async () => {
     const customState = createSampleState({
       watchdog: { ...createDefaultWatchdogState(), status: 'offline' },
-      hasSecrets: { apiKeyPassword: true, proxyPassword: true },
+      hasSecrets: { apiKeyPassword: true },
       notificationHealth: {
         ...createDefaultNotificationHealth(),
         platform: 'mac',
@@ -1400,7 +1325,6 @@ describe('Options Studio UI & Accessibility', () => {
           id: 'err-null-status',
           timestamp: 'not-a-date',
           endpoint: '/api/incidentquery/v2',
-          proxyMode: 'system',
           httpStatus: null,
           latencyMs: 500,
           incidentCount: 0,
@@ -1411,11 +1335,6 @@ describe('Options Studio UI & Accessibility', () => {
       ],
       config: {
         ...createDefaultConfig(),
-        proxyConfig: {
-          mode: 'reverse',
-          customBaseUrl: 'https://relay.example.com/api',
-          customHeaderNames: ['X-Auth'],
-        },
         alertRules: [
           {
             id: 'legacy-rule',
@@ -1449,42 +1368,6 @@ describe('Options Studio UI & Accessibility', () => {
     // Switch to Connection and clear saved API key password
     await user.click(screen.getByRole('button', { name: 'Connection & Shift' }));
     await user.click(screen.getByRole('button', { name: 'Clear saved password' }));
-
-    // Switch to Proxy (Reverse mode already active) -> edit & remove header, test permission denied, test proxy error
-    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
-    await waitFor(() => {
-      expect(screen.getByText(/Granted/)).toBeInTheDocument();
-    });
-    await user.click(screen.getByRole('button', { name: 'Request Host Permission' }));
-    await waitFor(() => {
-      expect(screen.getByText(/Permission denied/)).toBeInTheDocument();
-    });
-    fireEvent.change(screen.getByLabelText('Custom header name 1'), {
-      target: { value: 'X-Auth-2' },
-    });
-    fireEvent.change(screen.getByLabelText('Custom header value 1'), {
-      target: { value: 'val-2' },
-    });
-    await user.click(screen.getByRole('button', { name: 'Remove' }));
-
-    harness.sendMessage.mockResolvedValueOnce({
-      ok: true,
-      type: 'TEST_PROXY',
-      diagnostics: {
-        ok: false,
-        latencyMs: 88,
-        httpStatus: 407,
-        endpoint: '/api/incidentquery/v1/incidentattributes',
-        proxyMode: 'reverse',
-        errorCategory: 'proxy_auth',
-        message: '407 auth rejected',
-      },
-    });
-    await user.click(screen.getByRole('button', { name: 'Test Proxy Route' }));
-    expect(await screen.findByTestId('proxy-test-result')).toHaveTextContent('[proxy_auth]');
-
-    await user.click(screen.getByRole('radio', { name: /System Default/ }));
-    expect(screen.getByText(/Inherits OS \/ Chrome active proxy settings/)).toBeInTheDocument();
 
     // Switch to Alerts -> macOS default, denied issues, matrix inputs, volume, watchdog, failed requests
     await user.click(screen.getByRole('button', { name: 'Alerts & Audio' }));
@@ -1889,16 +1772,10 @@ describe('Options Studio UI & Accessibility', () => {
       config: {
         ...base.config,
         apiKeyName: 'sre-watcher-prod',
+        currentUserId: 'john.doe@example.com',
         pollIntervalSeconds: 30,
-        proxyConfig: {
-          mode: 'scoped',
-          scheme: 'HTTPS',
-          host: 'swg.internal',
-          port: 8443,
-          username: 'corp\\john.doe',
-        },
       },
-      hasSecrets: { apiKeyPassword: true, proxyPassword: true },
+      hasSecrets: { apiKeyPassword: true },
     });
     harness.setState(stateWithCreds);
 
@@ -1958,7 +1835,7 @@ describe('Options Studio UI & Accessibility', () => {
       expect(notice).toBeInTheDocument();
       expect(notice).toHaveTextContent(/No credentials or API keys are stored/i);
       expect(notice).toHaveTextContent(/IBM API Key Name/i);
-      expect(notice).toHaveTextContent(/Proxy Username/i);
+      expect(notice).toHaveTextContent(/Current IBM User ID/i);
       expect(notice).toHaveTextContent(/re-entered/i);
       expect(createObjectUrl).not.toHaveBeenCalled();
       expect(anchorClickSpy).not.toHaveBeenCalled();
@@ -1982,13 +1859,10 @@ describe('Options Studio UI & Accessibility', () => {
       const exportedText = exportedPayloads[0] ?? '';
       expect(exportedText).toContain('"credentialsExcluded": true');
       expect(exportedText).not.toContain('sre-watcher-prod');
+      expect(exportedText).not.toContain('john.doe@example.com');
       expect(exportedText).not.toContain('super-secret-ibm-pw');
-      expect(exportedText).not.toContain('corp\\\\john.doe');
-      expect(exportedText).not.toContain('corp\\john.doe');
-      expect(exportedText).not.toContain('"username"');
       expect(exportedText).not.toContain('apiKeyPassword');
-      expect(exportedText).not.toContain('proxyPassword');
-      expect(exportedText).not.toContain('reverseProxyHeaders');
+      expect(exportedText).not.toContain('proxyConfig');
 
       // Re-open notice -> Continue & Copy JSON writes credential-free JSON to clipboard
       await user.click(screen.getByTestId('export-config-trigger'));
@@ -2057,13 +1931,12 @@ describe('Options Studio UI & Accessibility', () => {
       const preview = screen.getByTestId('import-config-preview');
       expect(preview).toHaveTextContent('Rules: 1');
       expect(preview).toHaveTextContent('Team aliases: 1');
-      expect(preview).toHaveTextContent('Proxy mode: scoped');
       expect(preview).toHaveTextContent('Poll interval: 15s');
 
       const warningsList = screen.getByTestId('import-config-warnings');
       expect(warningsList).toHaveTextContent(/Stripped apiKeyName/);
       expect(warningsList).toHaveTextContent(/apiKeyPassword/);
-      expect(warningsList).toHaveTextContent(/proxyConfig\.username/);
+      expect(warningsList).toHaveTextContent(/legacy proxyConfig/i);
 
       // Re-open Export notice simultaneously with Import preview and assert 0 axe violations
       await user.click(screen.getByTestId('export-config-trigger'));
@@ -2405,14 +2278,6 @@ describe('Options Studio UI & Accessibility', () => {
     expect(webInput).toHaveValue('https://ocm3.example.com/incidents/{id}');
 
     expect(await axe(container)).toHaveNoViolations();
-
-    // Verify ProxyTab Scoped PAC handles blank apiBaseUrl gracefully and has neutral copy
-    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
-    expect(screen.getByText(/your configured IBM On-Call Manager host/)).toBeInTheDocument();
-    await user.click(screen.getByRole('radio', { name: /Scoped PAC/ }));
-    expect(screen.getByTestId('pac-validation-error')).toHaveTextContent(
-      'Set API Base URL in Connection & Shift to generate a host-scoped PAC script.',
-    );
   }, 15000);
 
   it('configures Current User in ConnectionTab and supports Assign to current user with API-key inference in AlertsTab', async () => {
@@ -2642,7 +2507,7 @@ describe('Options Studio UI & Accessibility', () => {
     expect(await axe(container)).toHaveNoViolations();
   }, 15000);
 
-  it('displays import network/proxy diff, leaves network untouched by default, warns & clears apiKeyName when opted in, and checks vitest-axe', async () => {
+  it('displays API URL diff, Ack behavior opt-in diff (H1), and alerting impact warnings (M2), preserves local settings by default, and checks vitest-axe', async () => {
     window.location.hash = '#diagnostics';
     const user = userEvent.setup();
     const { container } = render(<OptionsApp />);
@@ -2654,29 +2519,65 @@ describe('Options Studio UI & Accessibility', () => {
     await user.click(screen.getByRole('button', { name: 'Paste JSON' }));
     const pasteArea = screen.getByTestId('import-config-textarea');
 
-    const differentNetworkPayload = JSON.stringify({
+    const baseDefault = createDefaultConfig();
+    const riskyPayload = JSON.stringify({
       schemaVersion: 1,
       app: 'shiftalert-ocm',
       exportedAt: '2026-12-03T18:00:00.000Z',
       credentialsExcluded: true,
       config: {
-        ...createDefaultConfig(),
+        ...baseDefault,
         apiBaseUrl: 'https://ocm-new.example.com/api',
         incidentWebUrlTemplate: 'https://ocm-new.example.com/incidents/{id}',
         pollIntervalSeconds: 60,
-        proxyConfig: {
-          mode: 'scoped',
-          scheme: 'HTTPS',
-          host: 'swg.internal',
-          port: 8443,
+        serverIncidentFilter: "priority == 5 and state == 'closed'",
+        ackBehavior: {
+          mode: 'ibm_update',
+          targetState: 'resolved',
+          resolutionCode: 'rejected',
+          teamAction: 'keep',
+          teamId: '',
+          ownerAction: 'keep',
+          owner: '',
+          silenceLocallyOnApiError: false,
         },
+        priorityAlertMatrix: {
+          ...baseDefault.priorityAlertMatrix,
+          '1': {
+            ...baseDefault.priorityAlertMatrix['1'],
+            notification: false,
+            siren: false,
+            focusWindow: false,
+          },
+        },
+        alertRules: [
+          {
+            id: 'suppress-all-p1',
+            name: 'Silence P1 Pages',
+            enabled: true,
+            rootGroup: {
+              kind: 'group',
+              combinator: 'ALL',
+              items: [{ kind: 'condition', field: 'priority', operator: 'is', value: '1' }],
+            },
+            action: { type: 'suppress', reason: 'Suppressed by import' },
+          },
+        ],
       },
     });
 
-    fireEvent.change(pasteArea, { target: { value: differentNetworkPayload } });
+    fireEvent.change(pasteArea, { target: { value: riskyPayload } });
 
+    // M2: Alerting & Filter Impact Warning
+    const impactBlock = screen.getByTestId('import-alerting-impact');
+    expect(impactBlock).toHaveTextContent('Alerting & Filter Impact Detected');
+    expect(impactBlock).toHaveTextContent('Enabled suppress rules (1): Silence P1 Pages');
+    expect(impactBlock).toHaveTextContent("priority == 5 and state == 'closed'");
+    expect(impactBlock).toHaveTextContent('P1: notification off, siren off, focus window off');
+
+    // API & Web URL diff
     const diffBlock = screen.getByTestId('import-network-diff');
-    expect(diffBlock).toHaveTextContent('Network & Proxy Changes Detected');
+    expect(diffBlock).toHaveTextContent('API & Web URL Changes Detected');
     expect(diffBlock).toHaveTextContent(
       'API Base URL: https://ocm.example.com/api → https://ocm-new.example.com/api',
     );
@@ -2684,32 +2585,43 @@ describe('Options Studio UI & Accessibility', () => {
       'Incident Web URL: https://ocm.example.com/incidents/{id} → https://ocm-new.example.com/incidents/{id}',
     );
     expect(diffBlock).toHaveTextContent(
-      'Proxy: System Default → Scoped PAC (HTTPS swg.internal:8443)',
-    );
-    expect(diffBlock).toHaveTextContent(
-      'Current API Base URL, Incident Web URL, and Proxy settings will remain untouched.',
+      'Current API Base URL and Incident Web URL will remain untouched.',
     );
 
-    const optInCheckbox = screen.getByTestId('import-include-network-proxy');
-    expect(optInCheckbox).not.toBeChecked();
+    const optInNetwork = screen.getByTestId('import-include-network');
+    expect(optInNetwork).not.toBeChecked();
     expect(screen.queryByTestId('import-network-warning')).not.toBeInTheDocument();
+
+    // H1: Separate Ack Behavior diff & opt-in
+    const ackDiffBlock = screen.getByTestId('import-ack-diff');
+    expect(ackDiffBlock).toHaveTextContent('Acknowledge Button Behavior Changes Detected');
+    expect(ackDiffBlock).toHaveTextContent('Local silence only');
+    expect(ackDiffBlock).toHaveTextContent('IBM OCM write (resolved), resolution=rejected');
+
+    const optInAck = screen.getByTestId('import-include-ack');
+    expect(optInAck).not.toBeChecked();
+    expect(screen.queryByTestId('import-ack-warning')).not.toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
 
-    // Switching to merge mode hides network diff block, switching back keeps opt-in unchecked
+    // Switching to merge mode hides network & ack diffs while keeping alerting impact visible
     await user.click(screen.getByRole('radio', { name: 'Merge Alert Rules & Team Aliases only' }));
     expect(screen.queryByTestId('import-network-diff')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('import-ack-diff')).not.toBeInTheDocument();
+    expect(screen.getByTestId('import-alerting-impact')).toHaveTextContent('Silence P1 Pages');
+
     await user.click(
       screen.getByRole('radio', { name: 'Replace settings (keep local credentials)' }),
     );
-    expect(screen.getByTestId('import-include-network-proxy')).not.toBeChecked();
+    expect(screen.getByTestId('import-include-network')).not.toBeChecked();
+    expect(screen.getByTestId('import-include-ack')).not.toBeChecked();
 
-    // Apply without opt-in -> preserves API URL, Incident Web URL, Proxy mode, and apiKeyName
+    // Apply without opt-in -> preserves API URL, Web URL, Ack behavior (local_only), and apiKeyName
     await user.click(screen.getByTestId('apply-import-config'));
     expect(screen.getByTestId('config-transfer-status')).toHaveTextContent(
-      'Imported configuration applied to draft (network & local credentials untouched). Click Save Changes to persist.',
+      'Imported configuration applied to draft (API URL, Ack behavior, & local credentials untouched). Click Save Changes to persist.',
     );
     expect(screen.getByTestId('draft-feedback-banner')).toHaveTextContent(
-      'Imported configuration loaded into draft (network & local credentials untouched). Click Save Changes to persist.',
+      'Imported configuration loaded into draft (API URL, Ack behavior, & local credentials untouched). Click Save Changes to persist.',
     );
 
     await user.click(screen.getByRole('button', { name: 'Connection & Shift' }));
@@ -2717,57 +2629,62 @@ describe('Options Studio UI & Accessibility', () => {
     expect(screen.getByLabelText('API Key Name')).toHaveValue('sre-watcher-prod');
     expect(screen.getByLabelText('Poll Interval')).toHaveValue('60');
 
-    // Return to Diagnostics, paste payload again -> opt-in resets to unchecked, then opt in
+    await user.click(screen.getByRole('button', { name: 'Alerts & Audio' }));
+    expect(screen.getByTestId('ack-mode-local')).toBeChecked();
+
+    // Return to Diagnostics, paste again, opt in to BOTH API URLs and Ack behavior
     await user.click(screen.getByRole('button', { name: 'Diagnostics' }));
     await user.click(screen.getByRole('button', { name: 'Paste JSON' }));
     fireEvent.change(screen.getByTestId('import-config-textarea'), {
-      target: { value: differentNetworkPayload },
+      target: { value: riskyPayload },
     });
 
-    const resetCheckbox = screen.getByTestId('import-include-network-proxy');
-    expect(resetCheckbox).not.toBeChecked();
-
-    await user.click(resetCheckbox);
-    expect(resetCheckbox).toBeChecked();
+    await user.click(screen.getByTestId('import-include-network'));
     expect(screen.getByTestId('import-network-warning')).toHaveTextContent(
-      'Warning: Applying a different API host or proxy will clear stored passwords on Save. Only enable this for configs from a trusted source.',
+      'Warning: Applying a different API host will clear your stored API password on Save. Only enable this for configs from a trusted source.',
+    );
+    await user.click(screen.getByTestId('import-include-ack'));
+    expect(screen.getByTestId('import-ack-warning')).toHaveTextContent(
+      'Warning: Imported Acknowledge behavior enables live IBM OCM server writes (POST /api/incimgmt/v1/{id})',
     );
     expect(await axe(container)).toHaveNoViolations();
 
-    // Pasting new JSON resets opt-in back to false before applying
+    // Pasting new JSON resets both opt-ins back to unchecked
     const secondPayload = JSON.stringify({
       schemaVersion: 1,
       app: 'shiftalert-ocm',
       config: {
-        ...createDefaultConfig(),
+        ...baseDefault,
         apiBaseUrl: 'https://ocm-third.example.com/api',
         incidentWebUrlTemplate: 'https://ocm-third.example.com/incidents/{id}',
-        proxyConfig: {
-          mode: 'scoped',
-          scheme: 'HTTPS',
-          host: 'swg.internal',
-          port: 8443,
+        ackBehavior: {
+          mode: 'ibm_update',
+          targetState: 'inProgress',
+          resolutionCode: '',
+          teamAction: 'keep',
+          teamId: '',
+          ownerAction: 'keep',
+          owner: '',
+          silenceLocallyOnApiError: false,
         },
       },
     });
     fireEvent.change(screen.getByTestId('import-config-textarea'), {
       target: { value: secondPayload },
     });
-    expect(screen.getByTestId('import-include-network-proxy')).not.toBeChecked();
-    expect(screen.queryByTestId('import-network-warning')).not.toBeInTheDocument();
+    expect(screen.getByTestId('import-include-network')).not.toBeChecked();
+    expect(screen.getByTestId('import-include-ack')).not.toBeChecked();
 
-    await user.click(screen.getByTestId('import-include-network-proxy'));
+    await user.click(screen.getByTestId('import-include-network'));
+    await user.click(screen.getByTestId('import-include-ack'));
     await user.click(screen.getByTestId('apply-import-config'));
 
     expect(screen.getByTestId('config-transfer-status')).toHaveTextContent(
-      'Imported configuration applied to draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.',
-    );
-    expect(screen.getByTestId('draft-feedback-banner')).toHaveTextContent(
-      'Imported configuration loaded into draft (API/proxy target changed — re-enter credentials after saving). Click Save Changes to persist.',
+      'API URL changed — re-enter credentials after saving; server-side Ack behavior updated',
     );
     expect(await axe(container)).toHaveNoViolations();
 
-    // Verify new API URL, Web URL, Proxy mode applied and apiKeyName cleared on origin change
+    // Verify new API URL, Web URL, cleared apiKeyName, and opted-in Ack mode
     await user.click(screen.getByRole('button', { name: 'Connection & Shift' }));
     expect(screen.getByLabelText('API Base URL')).toHaveValue('https://ocm-third.example.com/api');
     expect(screen.getByLabelText(/Incident Web UI URL Template/)).toHaveValue(
@@ -2775,11 +2692,16 @@ describe('Options Studio UI & Accessibility', () => {
     );
     expect(screen.getByLabelText('API Key Name')).toHaveValue('');
 
-    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
-    expect(screen.getByRole('radio', { name: /Scoped PAC/ })).toBeChecked();
+    // Save Changes refreshes hasSecrets -> false after origin change (M1)
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(await screen.findByText('Configuration saved locally.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear saved password' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Alerts & Audio' }));
+    expect(screen.getByTestId('ack-mode-ibm')).toBeChecked();
   }, 20000);
 
-  it('enforces strict https:// or loopback http:// URLs, portless canonical host patterns, and safe https:// PAC URL validation across ConnectionTab & ProxyTab', async () => {
+  it('enforces strict https:// or loopback http:// URLs, portless canonical host patterns, and Incident Web UI URL validation in ConnectionTab (L4, L8)', async () => {
     window.location.hash = '#connection';
     const base = createSampleState();
     harness.setState(
@@ -2800,6 +2722,7 @@ describe('Options Studio UI & Accessibility', () => {
     ).toBeInTheDocument();
 
     const apiInput = screen.getByLabelText('API Base URL');
+    const webInput = screen.getByLabelText(/Incident Web UI URL Template/);
 
     // 1) Reject cleartext non-loopback http://
     fireEvent.change(apiInput, { target: { value: 'http://remote.example.com/api' } });
@@ -2844,49 +2767,16 @@ describe('Options Studio UI & Accessibility', () => {
       });
     });
 
-    // 4) ProxyTab PAC URL rejects data:/http: schemes and states honest browser-wide fail-open copy
-    await user.click(screen.getByRole('button', { name: /Proxy Manager/ }));
-    await user.click(screen.getByRole('radio', { name: /PAC URL/ }));
+    // 4) L8: Incident Web UI URL Template rejects non-HTTPS remote URLs & javascript: schemes
+    fireEvent.change(webInput, { target: { value: 'http://phish.example.com/incidents/{id}' } });
+    expect(screen.getByTestId('conn-web-url-error')).toBeInTheDocument();
 
-    expect(screen.getByTestId('pac-url-helper')).toHaveTextContent(
-      'Browser-wide PAC URL (https:// only): Chrome applies PAC URLs to all browser traffic (fail-open: mandatory=false).',
-    );
-    const pacUrlInput = screen.getByLabelText('Corporate PAC File URL');
-
-    fireEvent.change(pacUrlInput, {
-      target: { value: 'data:text/plain,function FindProxyForURL(){return "DIRECT";}' },
-    });
-    expect(screen.getByTestId('pac-url-error')).toHaveTextContent(
-      'PAC URL must use https:// (data:, http:, and file: URLs are blocked).',
-    );
-
-    fireEvent.change(pacUrlInput, { target: { value: 'http://pac.example.com/proxy.pac' } });
-    expect(screen.getByTestId('pac-url-error')).toHaveTextContent(
-      'PAC URL must use https:// (data:, http:, and file: URLs are blocked).',
-    );
+    fireEvent.change(webInput, { target: { value: 'javascript:alert(1)' } });
+    expect(screen.getByTestId('conn-web-url-error')).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
 
-    fireEvent.change(pacUrlInput, { target: { value: 'https://pac.example.com/proxy.pac' } });
-    expect(screen.queryByTestId('pac-url-error')).not.toBeInTheDocument();
-
-    // 5) ProxyTab Reverse Proxy rejects cleartext non-loopback http:// and requests canonical portless origin
-    await user.click(screen.getByRole('radio', { name: /Reverse Proxy/ }));
-    const relayInput = screen.getByLabelText('Reverse Proxy / Gateway API Base URL');
-    fireEvent.change(relayInput, { target: { value: 'http://relay.example.com/api' } });
-    expect(screen.getByTestId('reverse-url-error')).toHaveTextContent(
-      'Reverse proxy URL must use https:// (http:// allowed only for localhost / 127.0.0.1).',
-    );
-    expect(screen.getByRole('button', { name: 'Request Host Permission' })).toBeDisabled();
-
-    fireEvent.change(relayInput, { target: { value: 'https://relay.example.com:9443/api' } });
-    expect(screen.queryByTestId('reverse-url-error')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Request Host Permission' }));
-    await waitFor(() => {
-      expect(harness.permissionsRequest).toHaveBeenCalledWith({
-        origins: ['https://relay.example.com/*'],
-      });
-    });
-
+    fireEvent.change(webInput, { target: { value: 'https://ocm.example.com/incidents/{id}' } });
+    expect(screen.queryByTestId('conn-web-url-error')).not.toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
   }, 20000);
 });

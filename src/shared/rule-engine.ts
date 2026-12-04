@@ -7,6 +7,7 @@
  * `severity`, `flapping`).
  */
 
+import { RE2JS } from 're2js';
 import { fuzzyMatchText } from './fuzzy-search.js';
 
 export type RuleField =
@@ -129,6 +130,8 @@ export interface RuleEvaluationResult {
 export const MAX_REGEX_PATTERN_LENGTH = 200;
 export const MAX_REGEX_INPUT_LENGTH = 2000;
 export const MAX_REGEX_CACHE_ENTRIES = 256;
+export const MAX_REGEX_BRACE_COUNT = 50;
+export const MAX_REGEX_BRACE_PRODUCT = 100;
 
 const NEGATED_OPERATORS = new Set<RuleOperator>(['is_not', 'not_contains', 'not_in']);
 
@@ -141,16 +144,11 @@ const SEVERITY_NAME_MAP: Readonly<Record<string, number>> = {
   critical: 100,
 };
 
-const REGEX_CACHE = new Map<string, RegExp | null>();
-
-interface QuantifierGroupState {
-  hasQuantifier: boolean;
-  hasAlternation: boolean;
-}
+const REGEX_CACHE = new Map<string, RE2JS | null>();
 
 interface ParsedBraceQuantifier {
   readonly nextIndex: number;
-  readonly isRepeating: boolean;
+  readonly maxRepeat: number;
 }
 
 function parseBraceQuantifier(
@@ -172,10 +170,10 @@ function parseBraceQuantifier(
     return undefined;
   }
 
+  const firstVal = Number(firstNum);
   const nextCh = pattern[idx];
   if (nextCh === '}') {
-    const exact = Number(firstNum);
-    return { nextIndex: idx, isRepeating: exact > 1 };
+    return { nextIndex: idx, maxRepeat: firstVal };
   }
   if (nextCh !== ',') {
     return undefined;
@@ -196,192 +194,87 @@ function parseBraceQuantifier(
     return undefined;
   }
 
-  const isRepeating = secondNum.length === 0 || Number(secondNum) > 1;
-  return { nextIndex: idx, isRepeating };
+  const secondVal = secondNum.length === 0 ? firstVal : Number(secondNum);
+  return { nextIndex: idx, maxRepeat: Math.max(firstVal, secondVal) };
 }
 
-/**
- * Checks whether a regex pattern is bounded and free of common catastrophic-backtracking
- * (ReDoS) constructs such as nested quantifiers, quantified alternations, overlapping
- * repeated wildcards (`.*.*`), and backreferences.
- */
-export function isSafeRegexPattern(pattern: string): boolean {
-  if (pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
-    return false;
-  }
-
-  const groupStack: QuantifierGroupState[] = [];
+function hasExcessiveBraceQuantifiers(pattern: string): boolean {
   let inCharClass = false;
-  let charClassStart = -1;
-  let lastWasQuantifier = false;
-  let lastWildcardQuantified = false;
+  let repeatProduct = 1;
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
     if (ch === undefined) {
       break;
     }
-
     if (ch === '\\') {
-      const escaped = pattern[i + 1];
-      if (escaped === undefined) {
-        return false;
-      }
-      if (!inCharClass && ((escaped >= '1' && escaped <= '9') || escaped === 'k')) {
-        return false;
-      }
       i += 1;
-      lastWasQuantifier = false;
-      lastWildcardQuantified = false;
       continue;
     }
-
     if (inCharClass) {
-      if (ch === ']' && i > charClassStart + 1) {
+      if (ch === ']') {
         inCharClass = false;
       }
       continue;
     }
-
     if (ch === '[') {
       inCharClass = true;
-      charClassStart = pattern[i + 1] === '^' ? i + 1 : i;
-      lastWasQuantifier = false;
-      lastWildcardQuantified = false;
       continue;
     }
-
-    if (ch === '(') {
-      groupStack.push({ hasQuantifier: false, hasAlternation: false });
-      lastWasQuantifier = false;
-      lastWildcardQuantified = false;
-      continue;
-    }
-
-    if (ch === '|') {
-      const top = groupStack[groupStack.length - 1];
-      if (top !== undefined) {
-        top.hasAlternation = true;
-      }
-      lastWasQuantifier = false;
-      lastWildcardQuantified = false;
-      continue;
-    }
-
-    if (ch === ')') {
-      const popped = groupStack.pop();
-      const nextCh = pattern[i + 1];
-      let outerRepeating = false;
-      let outerQuantified = false;
-
-      if (nextCh === '+' || nextCh === '*') {
-        outerRepeating = true;
-        outerQuantified = true;
-      } else if (nextCh === '?') {
-        outerQuantified = true;
-      } else if (nextCh === '{') {
-        const parsedBrace = parseBraceQuantifier(pattern, i + 1);
-        if (parsedBrace !== undefined) {
-          outerQuantified = true;
-          outerRepeating = parsedBrace.isRepeating;
-        }
-      }
-
-      if (popped !== undefined) {
-        if (outerRepeating && (popped.hasQuantifier || popped.hasAlternation)) {
-          return false;
-        }
-        const parent = groupStack[groupStack.length - 1];
-        if (parent !== undefined && (popped.hasQuantifier || outerQuantified)) {
-          parent.hasQuantifier = true;
-        }
-      }
-
-      lastWasQuantifier = false;
-      lastWildcardQuantified = false;
-      continue;
-    }
-
-    if (ch === '+' || ch === '*' || ch === '?') {
-      if (lastWasQuantifier) {
-        return false;
-      }
-      const prev = pattern[i - 1];
-      const next = pattern[i + 1];
-      const isWildcard = prev === '.' && (i < 2 || pattern[i - 2] !== '\\');
-      if (isWildcard && (ch === '*' || ch === '+')) {
-        if (lastWildcardQuantified) {
-          return false;
-        }
-        lastWildcardQuantified = true;
-      } else {
-        lastWildcardQuantified = false;
-      }
-
-      const top = groupStack[groupStack.length - 1];
-      if (top !== undefined) {
-        top.hasQuantifier = true;
-      }
-
-      // Skip optional lazy '?' modifier so 'a+?' does not trigger chained-quantifier rejection.
-      if ((ch === '+' || ch === '*') && next === '?') {
-        i += 1;
-      }
-      lastWasQuantifier = true;
-      continue;
-    }
-
     if (ch === '{') {
-      const parsedBrace = parseBraceQuantifier(pattern, i);
-      if (parsedBrace !== undefined) {
-        if (lastWasQuantifier) {
-          return false;
+      const parsed = parseBraceQuantifier(pattern, i);
+      if (parsed !== undefined) {
+        if (parsed.maxRepeat > MAX_REGEX_BRACE_COUNT) {
+          return true;
         }
-        const prev = pattern[i - 1];
-        const isWildcard = prev === '.' && (i < 2 || pattern[i - 2] !== '\\');
-        if (isWildcard && parsedBrace.isRepeating && lastWildcardQuantified) {
-          return false;
+        if (parsed.maxRepeat > 1) {
+          repeatProduct *= parsed.maxRepeat;
+          if (repeatProduct > MAX_REGEX_BRACE_PRODUCT) {
+            return true;
+          }
         }
-        lastWildcardQuantified = isWildcard && parsedBrace.isRepeating;
-
-        const top = groupStack[groupStack.length - 1];
-        if (top !== undefined) {
-          top.hasQuantifier = true;
-        }
-        i = parsedBrace.nextIndex;
-        if (pattern[i + 1] === '?') {
-          i += 1;
-        }
-        lastWasQuantifier = true;
-        continue;
+        i = parsed.nextIndex;
       }
     }
-
-    // Allow harmless trailing '?' on an immediately preceding wildcard? Above handled; any literal resets wildcard streak.
-    if (ch === '.') {
-      const next = pattern[i + 1];
-      if (next !== '*' && next !== '+' && next !== '{') {
-        lastWildcardQuantified = false;
-      }
-    } else {
-      lastWildcardQuantified = false;
-    }
-    lastWasQuantifier = false;
   }
 
-  return true;
+  return false;
 }
 
-function getCompiledRegex(pattern: string, caseSensitive: boolean): RegExp | null {
+/**
+ * Checks whether a regex pattern is bounded, free of excessive NFA repetition expansion,
+ * and valid under Google's linear-time RE2 syntax (which inherently disallows backtracking
+ * constructs such as backreferences and lookarounds).
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+  if (pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    return false;
+  }
+  if (hasExcessiveBraceQuantifiers(pattern)) {
+    return false;
+  }
+  try {
+    RE2JS.compile(pattern, RE2JS.CASE_INSENSITIVE);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getCompiledRegex(pattern: string, caseSensitive: boolean): RE2JS | null {
+  if (pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    return null;
+  }
+
   const cacheKey = `${caseSensitive ? '1' : '0'}:${pattern}`;
   if (REGEX_CACHE.has(cacheKey)) {
     return REGEX_CACHE.get(cacheKey) ?? null;
   }
 
-  let compiled: RegExp | null = null;
-  if (isSafeRegexPattern(pattern)) {
+  let compiled: RE2JS | null = null;
+  if (!hasExcessiveBraceQuantifiers(pattern)) {
     try {
-      compiled = new RegExp(pattern, caseSensitive ? '' : 'i');
+      compiled = RE2JS.compile(pattern, caseSensitive ? 0 : RE2JS.CASE_INSENSITIVE);
     } catch {
       compiled = null;
     }
@@ -755,7 +648,7 @@ function evaluatePositiveOperator(
         const text = String(candidate);
         const bounded =
           text.length > MAX_REGEX_INPUT_LENGTH ? text.slice(0, MAX_REGEX_INPUT_LENGTH) : text;
-        return compiled.test(bounded);
+        return compiled.matcher(bounded).find();
       });
     }
 

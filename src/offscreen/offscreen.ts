@@ -489,18 +489,40 @@ export function registerOffscreenMessageListener(
   controller: OffscreenAudioController,
   runtimeOnMessage: typeof chrome.runtime.onMessage,
   expectedExtensionId?: string,
+  expectedExtensionBaseUrl?: string,
 ): () => void {
   const listener = (
     message: unknown,
     sender: chrome.runtime.MessageSender,
     sendResponse: (response: ExtensionResponse) => void,
   ): boolean => {
-    const runtimeId =
-      expectedExtensionId ??
-      (globalThis.chrome as { readonly runtime?: { readonly id?: string } } | undefined)?.runtime
-        ?.id;
-    const senderId = (sender as chrome.runtime.MessageSender | undefined)?.id;
-    if (senderId !== undefined && senderId !== runtimeId) {
+    const maybeRuntime = (
+      globalThis.chrome as
+        | {
+            readonly runtime?: { readonly id?: string; readonly getURL?: (path: string) => string };
+          }
+        | undefined
+    )?.runtime;
+    const runtimeId = expectedExtensionId ?? maybeRuntime?.id;
+    const baseUrl =
+      expectedExtensionBaseUrl ??
+      (typeof maybeRuntime?.getURL === 'function' ? maybeRuntime.getURL('') : '');
+    const maybeSender = sender as chrome.runtime.MessageSender | undefined;
+    if (
+      typeof runtimeId !== 'string' ||
+      runtimeId.trim().length === 0 ||
+      maybeSender?.id !== runtimeId
+    ) {
+      return false;
+    }
+    if (baseUrl.length > 0) {
+      if (typeof maybeSender.url !== 'string' || !maybeSender.url.startsWith(baseUrl)) {
+        return false;
+      }
+      if (maybeSender.tab?.url !== undefined && !maybeSender.tab.url.startsWith(baseUrl)) {
+        return false;
+      }
+    } else if (maybeSender.tab !== undefined) {
       return false;
     }
 

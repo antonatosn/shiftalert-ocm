@@ -20,8 +20,8 @@ import type {
 import { HighlightText } from '../components/HighlightText.js';
 import {
   buildIncidentWebUrl,
+  describeExternalLink,
   formatEscalationLabel,
-  formatProxyModeTag,
   getChromeApi,
   getOwnRecordValue,
   openExtensionOptionsPage,
@@ -200,7 +200,7 @@ function formatUtcShort(isoString: string | undefined): string {
   }
   const ms = Date.parse(isoString);
   if (Number.isNaN(ms)) {
-    return isoString;
+    return '--:--';
   }
   return new Date(ms).toISOString().slice(11, 19);
 }
@@ -768,8 +768,6 @@ export function SidePanelApp({
 
   const isSyncing =
     isInitialLoading || (runtimeState?.watchdog.isPolling ?? false) || fetchingDetailsId !== null;
-  const proxyTag =
-    runtimeState !== null ? formatProxyModeTag(runtimeState.config.proxyConfig) : 'SYS';
 
   return (
     <div
@@ -783,9 +781,6 @@ export function SidePanelApp({
       >
         <span className="font-semibold">Incident Workspace</span>
         <div className="flex items-center gap-2.5">
-          <span className="font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
-            {proxyTag}
-          </span>
           <button
             type="button"
             onClick={() => {
@@ -917,24 +912,39 @@ export function SidePanelApp({
                   </div>
                   {tabMatch.runbooks.length > 0 ? (
                     <div className="space-y-1">
-                      {tabMatch.runbooks.map((rb) => (
-                        <a
-                          key={rb.url}
-                          href={rb.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center justify-between py-0.5 text-xs hover:underline"
-                          style={{ color: 'var(--ext-fg)' }}
-                        >
-                          <span className="truncate">{rb.label}</span>
-                          <span
-                            className="font-mono-ops shrink-0"
-                            style={{ color: 'var(--ext-muted)' }}
+                      {tabMatch.runbooks.map((rb) => {
+                        const linkInfo = describeExternalLink(
+                          rb.url,
+                          runtimeState?.config.apiBaseUrl,
+                        );
+                        return (
+                          <a
+                            key={rb.url}
+                            href={rb.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={
+                              linkInfo.isCrossOrigin
+                                ? `External destination (${linkInfo.hostname}): ${rb.url}`
+                                : rb.url
+                            }
+                            className="flex items-center justify-between gap-2 py-0.5 text-xs hover:underline"
+                            style={{ color: 'var(--ext-fg)' }}
                           >
-                            ↗
-                          </span>
-                        </a>
-                      ))}
+                            <span className="truncate">{rb.label}</span>
+                            <span
+                              className="font-mono-ops shrink-0"
+                              style={{
+                                color: linkInfo.isCrossOrigin
+                                  ? 'var(--ext-warn)'
+                                  : 'var(--ext-muted)',
+                              }}
+                            >
+                              {linkInfo.hostname.length > 0 ? `${linkInfo.hostname} ` : ''}↗
+                            </span>
+                          </a>
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="text-xs" style={{ color: 'var(--ext-muted)' }}>
@@ -1075,28 +1085,45 @@ export function SidePanelApp({
                         Resolve
                       </button>
                     )}
-                    {runtimeState !== null && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const url = buildIncidentWebUrl(
-                            selectedItem.record.incident,
-                            runtimeState.config.incidentWebUrlTemplate,
-                            runtimeState.config.apiBaseUrl,
-                          );
-                          if (url !== undefined) {
-                            openUrl(url);
-                          }
-                        }}
-                        className="px-2 py-1 rounded-[4px] border text-xs cursor-pointer bg-transparent"
-                        style={{
-                          borderColor: 'var(--ext-hairline)',
-                          color: 'var(--ext-fg-2)',
-                        }}
-                      >
-                        Open Incident ↗
-                      </button>
-                    )}
+                    {runtimeState !== null &&
+                      (() => {
+                        const resolvedUrl = buildIncidentWebUrl(
+                          selectedItem.record.incident,
+                          runtimeState.config.incidentWebUrlTemplate,
+                          runtimeState.config.apiBaseUrl,
+                        );
+                        const linkInfo =
+                          resolvedUrl !== undefined
+                            ? describeExternalLink(resolvedUrl, runtimeState.config.apiBaseUrl)
+                            : null;
+                        return (
+                          <button
+                            type="button"
+                            title={
+                              resolvedUrl !== undefined
+                                ? linkInfo?.isCrossOrigin === true
+                                  ? `External link (${linkInfo.hostname}): ${resolvedUrl}`
+                                  : resolvedUrl
+                                : 'No incident web URL available'
+                            }
+                            onClick={() => {
+                              if (resolvedUrl !== undefined) {
+                                openUrl(resolvedUrl);
+                              }
+                            }}
+                            className="px-2 py-1 rounded-[4px] border text-xs cursor-pointer bg-transparent"
+                            style={{
+                              borderColor: 'var(--ext-hairline)',
+                              color:
+                                linkInfo?.isCrossOrigin === true
+                                  ? 'var(--ext-warn)'
+                                  : 'var(--ext-fg-2)',
+                            }}
+                          >
+                            Open Incident ↗
+                          </button>
+                        );
+                      })()}
                     <button
                       type="button"
                       onClick={() => {
@@ -1116,24 +1143,39 @@ export function SidePanelApp({
                       <div className="text-xs font-mono-ops" style={{ color: 'var(--ext-muted)' }}>
                         INCIDENT RUNBOOKS
                       </div>
-                      {selectedRunbooks.map((rb) => (
-                        <a
-                          key={rb.url}
-                          href={rb.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center justify-between text-xs hover:underline"
-                          style={{ color: 'var(--ext-fg)' }}
-                        >
-                          <span className="truncate">{rb.label}</span>
-                          <span
-                            className="font-mono-ops shrink-0"
-                            style={{ color: 'var(--ext-muted)' }}
+                      {selectedRunbooks.map((rb) => {
+                        const linkInfo = describeExternalLink(
+                          rb.url,
+                          runtimeState?.config.apiBaseUrl,
+                        );
+                        return (
+                          <a
+                            key={rb.url}
+                            href={rb.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={
+                              linkInfo.isCrossOrigin
+                                ? `External destination (${linkInfo.hostname}): ${rb.url}`
+                                : rb.url
+                            }
+                            className="flex items-center justify-between gap-2 text-xs hover:underline"
+                            style={{ color: 'var(--ext-fg)' }}
                           >
-                            ↗
-                          </span>
-                        </a>
-                      ))}
+                            <span className="truncate">{rb.label}</span>
+                            <span
+                              className="font-mono-ops shrink-0"
+                              style={{
+                                color: linkInfo.isCrossOrigin
+                                  ? 'var(--ext-warn)'
+                                  : 'var(--ext-muted)',
+                              }}
+                            >
+                              {linkInfo.hostname.length > 0 ? `${linkInfo.hostname} ` : ''}↗
+                            </span>
+                          </a>
+                        );
+                      })}
                     </div>
                   )}
                 </section>

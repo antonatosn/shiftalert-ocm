@@ -25,6 +25,22 @@ import {
 
 export const INCIDENT_NOTIFICATION_PREFIX = 'ocm-incident:';
 export const WATCHDOG_NOTIFICATION_ID = 'ocm-watchdog-alert';
+export const MAX_NOTIFICATION_TITLE_LENGTH = 120;
+export const MAX_NOTIFICATION_MESSAGE_LENGTH = 250;
+
+// eslint-disable-next-line no-control-regex
+const NOTIFICATION_CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]+/g;
+
+/**
+ * Strips ASCII control characters, collapses whitespace, and bounds notification text length.
+ */
+export function sanitizeNotificationText(raw: string, maxLength: number): string {
+  const cleaned = raw.replace(NOTIFICATION_CONTROL_CHAR_REGEX, ' ').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
 
 const OFFSCREEN_PAGE_PATH = 'src/offscreen/offscreen.html';
 const ALERT_WINDOW_PATH = 'src/ui/alert/alert.html';
@@ -448,12 +464,17 @@ export function createAlertManager(
 
   const notifyWatchdogError = async (watchdog: WatchdogState): Promise<void> => {
     const isAuth = watchdog.status === 'auth_error';
-    const title = isAuth ? 'ShiftAlert — Monitoring Auth Error' : 'ShiftAlert — Monitoring Offline';
-    const message =
+    const title = sanitizeNotificationText(
+      isAuth ? 'ShiftAlert — Monitoring Auth Error' : 'ShiftAlert — Monitoring Offline',
+      MAX_NOTIFICATION_TITLE_LENGTH,
+    );
+    const message = sanitizeNotificationText(
       watchdog.lastErrorMessage ??
-      (isAuth
-        ? 'API key authentication failed (401/403). Update credentials in Options.'
-        : 'Repeated polling failures detected. Monitoring may be disconnected.');
+        (isAuth
+          ? 'API key authentication failed (401/403). Update credentials in Options.'
+          : 'Repeated polling failures detected. Monitoring may be disconnected.'),
+      MAX_NOTIFICATION_MESSAGE_LENGTH,
+    );
 
     await adapters.notifications.create(WATCHDOG_NOTIFICATION_ID, {
       type: 'basic',
@@ -594,11 +615,13 @@ export function createAlertManager(
         await adapters.notifications.create(notifId, {
           type: 'basic',
           iconUrl: adapters.runtime.getURL('icons/icon-128.png'),
-          title: `[P${String(event.priority)}] ${idTag} — ${event.incident.summary}`,
-          message: formatNotificationContextMessage(
-            event.incident,
-            event.reason,
-            config.teamAliases,
+          title: sanitizeNotificationText(
+            `[P${String(event.priority)}] ${idTag} — ${event.incident.summary}`,
+            MAX_NOTIFICATION_TITLE_LENGTH,
+          ),
+          message: sanitizeNotificationText(
+            formatNotificationContextMessage(event.incident, event.reason, config.teamAliases),
+            MAX_NOTIFICATION_MESSAGE_LENGTH,
           ),
           priority: event.priority <= 2 ? 2 : event.priority === 3 ? 1 : 0,
           requireInteraction: event.priority <= 2 || policy.siren,

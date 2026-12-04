@@ -80,27 +80,33 @@ describe('Secret redaction utilities', () => {
     expect(redacted['self']).toBe('[CIRCULAR]');
   });
 
-  it('builds redacted diagnostics export with zero secret leakage', () => {
+  it('builds redacted diagnostics export with zero secret leakage and skips prototype keys', () => {
     const config = {
       ...createDefaultConfig(),
       apiKeyName: 'oncall-reader-prod',
     };
     const secrets = {
       apiKeyPassword: 'prod-api-secret-xyz',
-      proxyPassword: 'corp-proxy-secret-abc',
-      reverseProxyHeaders: { 'X-Internal-Auth': 'gw-secret-999' },
       apiOrigin: 'https://ocm.example.com',
-      proxyTarget: '',
     };
+
+    const protoObj = JSON.parse('{"__proto__":{"polluted":true},"ok":"yes"}') as Record<
+      string,
+      unknown
+    >;
+    const cleanedProto = redactObject(protoObj) as Record<string, unknown>;
+    expect(Object.hasOwn(cleanedProto, '__proto__')).toBe(false);
+    expect(cleanedProto['ok']).toBe('yes');
 
     const report = buildRedactedDiagnosticsExport(
       {
         config,
         secrets,
+        extraSecrets: ['extra-draft-token-777'],
         watchdog: {
           ...createDefaultWatchdogState(),
           lastErrorMessage:
-            'Failed using Basic cHJvZC1hcGk= and gw-secret-999 against https://user:corp-proxy-secret-abc@proxy.internal',
+            'Failed using Basic cHJvZC1hcGk= and extra-draft-token-777 against https://user:prod-api-secret-xyz@ocm.example.com',
         },
         notificationHealth: createDefaultNotificationHealth(),
         pollLogs: [
@@ -108,7 +114,6 @@ describe('Secret redaction utilities', () => {
             id: 'log-1',
             timestamp: '2026-11-29T16:40:00.000Z',
             endpoint: '/incidentquery/v2',
-            proxyMode: 'scoped',
             httpStatus: 401,
             latencyMs: 120,
             incidentCount: 0,
@@ -124,15 +129,12 @@ describe('Secret redaction utilities', () => {
 
     const serialized = JSON.stringify(report);
     expect(serialized).not.toContain('prod-api-secret-xyz');
-    expect(serialized).not.toContain('corp-proxy-secret-abc');
-    expect(serialized).not.toContain('gw-secret-999');
+    expect(serialized).not.toContain('extra-draft-token-777');
     expect(serialized).not.toContain('oncall-reader-prod');
     expect((report.config as Record<string, unknown>)['apiKeyName']).toBe(REDACTED_VALUE);
     expect(report.exportedAt).toBe('2026-11-29T16:45:00.000Z');
     expect(report.secretsSummary).toEqual({
       apiKeyPasswordConfigured: true,
-      proxyPasswordConfigured: true,
-      reverseProxyHeaderNames: ['X-Internal-Auth'],
     });
   });
 
@@ -166,8 +168,6 @@ describe('Secret redaction utilities', () => {
     });
     expect(minimalExport.secretsSummary).toEqual({
       apiKeyPasswordConfigured: false,
-      proxyPasswordConfigured: false,
-      reverseProxyHeaderNames: [],
     });
     expect(minimalExport.notificationHealth).toBeUndefined();
     expect(minimalExport.incidentCounts).toBeUndefined();

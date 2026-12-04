@@ -16,7 +16,7 @@ import {
 function createSampleRuntimeState(): ExtensionRuntimeState {
   return {
     config: createDefaultConfig(),
-    hasSecrets: { apiKeyPassword: true, proxyPassword: false },
+    hasSecrets: { apiKeyPassword: true },
     incidentsById: {},
     watchdog: createDefaultWatchdogState(),
     notificationHealth: createDefaultNotificationHealth(),
@@ -104,11 +104,16 @@ describe('runtime-client', () => {
       ok: true,
       type: 'UPDATE_CONFIG',
       config: sampleState.config,
-      proxyConflict: 'controlled_by_this_extension',
+      hasSecrets: { apiKeyPassword: false },
     });
     expect(
-      (await sendExtensionRequest({ type: 'UPDATE_CONFIG', config: sampleState.config })).ok,
-    ).toBe(true);
+      await sendExtensionRequest({ type: 'UPDATE_CONFIG', config: sampleState.config }),
+    ).toEqual({
+      ok: true,
+      type: 'UPDATE_CONFIG',
+      config: sampleState.config,
+      hasSecrets: { apiKeyPassword: false },
+    });
 
     sendMessage.mockResolvedValueOnce({ ok: true, type: 'UPDATE_SECRETS' });
     expect((await sendExtensionRequest({ type: 'UPDATE_SECRETS', secrets: {} })).ok).toBe(true);
@@ -121,7 +126,6 @@ describe('runtime-client', () => {
         latencyMs: 42,
         httpStatus: 200,
         endpoint: '/incidentquery/v2',
-        proxyMode: 'system',
         message: 'Connected',
       },
     });
@@ -273,14 +277,25 @@ describe('runtime-client', () => {
     });
 
     sendMessage.mockResolvedValueOnce({
-      ok: false,
-      error: 'Proxy auth failed',
-      code: 'proxy_auth',
+      ok: true,
+      type: 'EXPORT_DIAGNOSTICS',
+      diagnosticsJson: '{"exportedAt":"2026-12-04T00:00:00.000Z"}',
     });
-    expect(await sendExtensionRequest({ type: 'TEST_PROXY' })).toEqual({
+    expect(await sendExtensionRequest({ type: 'EXPORT_DIAGNOSTICS' })).toEqual({
+      ok: true,
+      type: 'EXPORT_DIAGNOSTICS',
+      diagnosticsJson: '{"exportedAt":"2026-12-04T00:00:00.000Z"}',
+    });
+
+    sendMessage.mockResolvedValueOnce({
       ok: false,
-      error: 'Proxy auth failed',
-      code: 'proxy_auth',
+      error: 'Auth failed',
+      code: 'auth',
+    });
+    expect(await sendExtensionRequest({ type: 'TEST_CONNECTION' })).toEqual({
+      ok: false,
+      error: 'Auth failed',
+      code: 'auth',
     });
 
     // Missing required fields on specific response types
@@ -301,6 +316,7 @@ describe('runtime-client', () => {
       ['SYNC_GROUPS', { type: 'SYNC_GROUPS' }],
       ['RESOLVE_GROUP', { type: 'RESOLVE_GROUP', query: 'payments-sre' }],
       ['SYNC_USERS', { type: 'SYNC_USERS' }],
+      ['EXPORT_DIAGNOSTICS', { type: 'EXPORT_DIAGNOSTICS' }],
     ] as const) {
       sendMessage.mockResolvedValueOnce({ ok: true, type: badType });
       expect((await sendExtensionRequest(req)).ok).toBe(false);
