@@ -4,10 +4,12 @@ import { redactString } from '../shared/redact.js';
 import {
   buildEffectiveTeamAliases,
   buildIncidentUpdatePayload,
+  diagnoseIncidentTransitionConflict,
   getOwnRecordValue,
   isSafeRecordKey,
   normalizeApiOrigin,
   resolveCurrentUserId,
+  stripRedundantStateFromUpdatePayload,
 } from '../shared/schemas.js';
 import type { StorageRepository } from '../shared/storage.js';
 import type {
@@ -1066,18 +1068,22 @@ export function createPollerController(params: {
       throw new Error(built.error);
     }
 
+    const requestPayload = stripRedundantStateFromUpdatePayload(
+      built.payload,
+      existing.incident.state,
+    );
     const extraSecrets = collectSecretValues(config, secrets);
 
     try {
-      const apiResult = await apiClient.updateIncident(config, secrets, incidentId, built.payload);
+      const apiResult = await apiClient.updateIncident(config, secrets, incidentId, requestPayload);
       const patchedIncident: Incident =
         apiResult !== null
           ? { ...existing.incident, ...apiResult }
           : {
               ...existing.incident,
-              ...(built.payload.state !== undefined ? { state: built.payload.state } : {}),
-              ...(built.payload.team !== undefined ? { team: built.payload.team } : {}),
-              ...(built.payload.owner !== undefined ? { owner: built.payload.owner } : {}),
+              ...(requestPayload.state !== undefined ? { state: requestPayload.state } : {}),
+              ...(requestPayload.team !== undefined ? { team: requestPayload.team } : {}),
+              ...(requestPayload.owner !== undefined ? { owner: requestPayload.owner } : {}),
               lastChanged: nowIso,
             };
 
@@ -1086,8 +1092,8 @@ export function createPollerController(params: {
           ? 'resolved'
           : 'acknowledged';
       const localAckedBy =
-        built.payload.owner !== undefined && built.payload.owner !== '-'
-          ? built.payload.owner
+        requestPayload.owner !== undefined && requestPayload.owner !== '-'
+          ? requestPayload.owner
           : fallbackAckedBy;
 
       await storage.clearHttpCache();
@@ -1103,13 +1109,90 @@ export function createPollerController(params: {
     } catch (err: unknown) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const redacted = redactString(rawMsg, extraSecrets);
-      const errMessage = redacted.startsWith('IBM OCM update failed:')
+      let errMessage = redacted.startsWith('IBM OCM update failed:')
         ? redacted
         : `IBM OCM update failed: ${redacted}`;
 
+      let latestIncident: Incident | null = null;
+      if (err instanceof OcmApiError && err.httpStatus === 409) {
+        try {
+          latestIncident = await apiClient.fetchIncidentById(config, secrets, incidentId);
+        } catch {
+          latestIncident = null;
+        }
+
+        if (latestIncident !== null) {
+          const latestOwner = latestIncident.owner.trim();
+          const hasLatestOwner = latestOwner.length > 0 && latestOwner !== '-';
+          const reconciledBy = hasLatestOwner ? latestOwner : fallbackAckedBy;
+
+          if (latestIncident.state === 'resolved' || latestIncident.state === 'closed') {
+            const syncedIncident = latestIncident;
+            await storage.clearHttpCache();
+            const state = await updateIncidentTriage(incidentId, (rec, _cfg, iso) => ({
+              ...rec,
+              incident: syncedIncident,
+              triageBucket: 'resolved',
+              localAckedAt: rec.localAckedAt ?? iso,
+              localAckedBy: rec.localAckedBy ?? reconciledBy,
+              snoozedUntil: null,
+            }));
+            return {
+              state,
+              ibmUpdated: false,
+              warning: redactString(
+                `Incident is already ${syncedIncident.state} on IBM OCM — synced locally.`,
+                extraSecrets,
+              ),
+            };
+          }
+
+          if (
+            latestIncident.state === 'inProgress' ||
+            (requestPayload.state !== undefined && latestIncident.state === requestPayload.state)
+          ) {
+            const syncedIncident = latestIncident;
+            const ownerNote = hasLatestOwner ? ` (owner: ${latestOwner})` : '';
+            await storage.clearHttpCache();
+            const state = await updateIncidentTriage(incidentId, (rec, _cfg, iso) => ({
+              ...rec,
+              incident: syncedIncident,
+              triageBucket: 'acknowledged',
+              localAckedAt: rec.localAckedAt ?? iso,
+              localAckedBy: reconciledBy,
+              snoozedUntil: null,
+            }));
+            return {
+              state,
+              ibmUpdated: false,
+              warning: redactString(
+                `Incident is already ${syncedIncident.state} on IBM OCM${ownerNote} — synced locally.`,
+                extraSecrets,
+              ),
+            };
+          }
+        }
+
+        const snapshot = latestIncident ?? existing.incident;
+        const teamSummary =
+          snapshot.team !== '-' || requestPayload.team !== undefined
+            ? `, team=${snapshot.team}`
+            : '';
+        const contextSummary = `(current: state=${snapshot.state}, owner=${snapshot.owner}${teamSummary}; sent: ${JSON.stringify(requestPayload)})`;
+        const hint = diagnoseIncidentTransitionConflict(requestPayload, snapshot);
+        errMessage = redactString(
+          hint !== null
+            ? `${errMessage} ${contextSummary}. ${hint}`
+            : `${errMessage} ${contextSummary}`,
+          extraSecrets,
+        );
+      }
+
       if (config.ackBehavior.silenceLocallyOnApiError) {
+        const syncedOnFallback = latestIncident;
         const state = await updateIncidentTriage(incidentId, (rec, _cfg, iso) => ({
           ...rec,
+          ...(syncedOnFallback !== null ? { incident: syncedOnFallback } : {}),
           triageBucket: 'acknowledged',
           localAckedAt: rec.localAckedAt ?? iso,
           localAckedBy: fallbackAckedBy,
@@ -1120,6 +1203,20 @@ export function createPollerController(params: {
           ibmUpdated: false,
           warning: `Silenced locally, but ${errMessage}`,
         };
+      }
+
+      if (latestIncident !== null) {
+        const currentMap = await storage.getIncidentsById();
+        const currentRec = getOwnRecordValue(currentMap, incidentId);
+        if (currentRec !== undefined) {
+          await storage.saveIncidentsById({
+            ...currentMap,
+            [incidentId]: {
+              ...currentRec,
+              incident: latestIncident,
+            },
+          });
+        }
       }
 
       if (err instanceof OcmApiError) {

@@ -1573,4 +1573,157 @@ describe('poller', () => {
     await expect(h.poller.ackIncident('toString')).rejects.toThrow('not found');
     await expect(h.poller.addIncidentNote('constructor', 'note')).rejects.toThrow('does not exist');
   });
+
+  it('reconciles HTTP 409 ACK conflicts against live IBM OCM state, diagnoses missing-owner transitions, and strips redundant same-state updates', async () => {
+    const incId = '42345678-1234-1111-8000-1234567890ab';
+    const baseInc = makeIncident({
+      id: incId,
+      displayId: 'INC-4091',
+      state: 'assignedToTeam',
+      owner: '-',
+      team: 'payments-sre',
+    });
+
+    let liveIncident: Incident = baseInc;
+    let postStatus: 200 | 409 = 409;
+    let lastPostedBody: Record<string, unknown> | undefined;
+
+    const fetchMock = vi.fn<HttpClient['fetch']>((url, init) => {
+      if (url.includes(`/incimgmt/v1/${incId}`)) {
+        const bodyText = typeof init?.body === 'string' ? init.body : '{}';
+        lastPostedBody = JSON.parse(bodyText) as Record<string, unknown>;
+        if (postStatus === 409) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: 'Unable to update incident due to bad transition request',
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...liveIncident,
+              ...(typeof lastPostedBody['owner'] === 'string'
+                ? { owner: lastPostedBody['owner'] }
+                : {}),
+              ...(typeof lastPostedBody['team'] === 'string'
+                ? { team: lastPostedBody['team'] }
+                : {}),
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes(`/incidentquery/v1/${incId}`)) {
+        return Promise.resolve(new Response(JSON.stringify(liveIncident), { status: 200 }));
+      }
+      return Promise.resolve(new Response('[]', { status: 200 }));
+    });
+
+    const h = createPollerHarness(fetchMock);
+    const baseCfg = {
+      ...createDefaultConfig(),
+      apiBaseUrl: 'https://ocm.example.com/api',
+      apiKeyName: 'john.doe@example.com',
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update' as const,
+        targetState: 'inProgress' as const,
+        ownerAction: 'keep' as const,
+        silenceLocallyOnApiError: false,
+      },
+    };
+    await h.storage.saveConfig(baseCfg);
+    await h.storage.saveSecrets({
+      apiKeyPassword: 'secret-409-pw',
+      apiOrigin: 'https://ocm.example.com',
+    });
+
+    const seedTriggered = async (incident: Incident): Promise<void> => {
+      await h.storage.saveIncidentsById({
+        [incId]: {
+          incident,
+          triageBucket: 'triggered',
+          localAckedAt: null,
+          snoozedUntil: null,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastAlertedAt: '2026-11-29T10:00:00.000Z',
+          notes: [],
+        },
+      });
+      await h.storage.setHttpCache({
+        queryKey: 'k1',
+        etag: '"etag-409"',
+        cachedAt: '2026-11-29T10:00:00.000Z',
+      });
+    };
+
+    // 1. 409 when incident is still assignedToTeam with owner '-' -> refreshes server metadata and throws actionable diagnostic
+    liveIncident = { ...baseInc, team: 'core-sre' };
+    await seedTriggered(baseInc);
+    await expect(h.poller.ackIncident(incId)).rejects.toThrow(
+      /current: state=assignedToTeam, owner=-, team=core-sre; sent: \{"state":"inProgress"\}.*requires an owner to enter inProgress/i,
+    );
+    const afterRealConflict = (await h.storage.getIncidentsById())[incId];
+    expect(afterRealConflict?.triageBucket).toBe('triggered');
+    expect(afterRealConflict?.incident.team).toBe('core-sre');
+
+    // 2. 409 when IBM OCM already resolved the incident -> reconciles locally to 'resolved', clears ETag cache, returns clear warning
+    liveIncident = { ...baseInc, state: 'resolved', owner: 'jane.doe@example.com' };
+    await seedTriggered(baseInc);
+    const resolvedSync = await h.poller.ackIncident(incId);
+    expect(resolvedSync.ibmUpdated).toBe(false);
+    expect(resolvedSync.warning).toBe('Incident is already resolved on IBM OCM — synced locally.');
+    expect(resolvedSync.state.incidentsById[incId]?.triageBucket).toBe('resolved');
+    expect(resolvedSync.state.incidentsById[incId]?.incident.state).toBe('resolved');
+    expect(await h.storage.getHttpCache()).toBeNull();
+
+    // 3. 409 when IBM OCM already moved the incident to inProgress -> reconciles locally to 'acknowledged' with server owner
+    liveIncident = { ...baseInc, state: 'inProgress', owner: 'jane.doe@example.com' };
+    await seedTriggered(baseInc);
+    const inProgressSync = await h.poller.ackIncident(incId);
+    expect(inProgressSync.ibmUpdated).toBe(false);
+    expect(inProgressSync.warning).toBe(
+      'Incident is already inProgress on IBM OCM (owner: jane.doe@example.com) — synced locally.',
+    );
+    expect(inProgressSync.state.incidentsById[incId]?.triageBucket).toBe('acknowledged');
+    expect(inProgressSync.state.incidentsById[incId]?.localAckedBy).toBe('jane.doe@example.com');
+
+    // 4. 409 real conflict with silenceLocallyOnApiError: true silences locally and carries diagnostic hint
+    liveIncident = { ...baseInc, state: 'assignedToTeam', owner: '-', team: 'payments-sre' };
+    await seedTriggered(baseInc);
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...baseCfg.ackBehavior,
+        silenceLocallyOnApiError: true,
+      },
+    });
+    const fallbackRes = await h.poller.ackIncident(incId);
+    expect(fallbackRes.ibmUpdated).toBe(false);
+    expect(fallbackRes.state.incidentsById[incId]?.triageBucket).toBe('acknowledged');
+    expect(fallbackRes.warning).toContain('Silenced locally, but IBM OCM update failed:');
+    expect(fallbackRes.warning).toContain('requires an owner to enter inProgress');
+
+    // 5. Same-state reassignment strips redundant 'state' from payload before POST
+    postStatus = 200;
+    liveIncident = { ...baseInc, state: 'assignedToIndividual', owner: 'john.doe@example.com' };
+    await seedTriggered(liveIncident);
+    await h.poller.updateConfig({
+      ...baseCfg,
+      ackBehavior: {
+        ...createDefaultAckBehavior(),
+        mode: 'ibm_update',
+        targetState: 'assignedToIndividual',
+        ownerAction: 'assign',
+        owner: 'jane.doe@example.com',
+      },
+    });
+    const sameStateRes = await h.poller.ackIncident(incId);
+    expect(sameStateRes.ibmUpdated).toBe(true);
+    expect(lastPostedBody).toEqual({ owner: 'jane.doe@example.com' });
+  });
 });

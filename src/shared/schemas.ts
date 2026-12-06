@@ -967,6 +967,199 @@ export function buildIncidentUpdatePayload(
   };
 }
 
+export type AckTransitionWarningCode =
+  | 'missing_owner_for_state'
+  | 'clear_owner_for_state'
+  | 'owner_with_team_state'
+  | 'clear_team_for_team_state'
+  | 'missing_team_for_team_state'
+  | 'assignment_with_on_hold'
+  | 'on_hold_precondition'
+  | 'assignment_with_terminal_state'
+  | 'assignment_with_unassigned';
+
+export interface AckTransitionWarning {
+  readonly code: AckTransitionWarningCode;
+  readonly message: string;
+}
+
+/**
+ * Checks an `AckBehaviorConfig` against IBM On-Call Manager's `POST /api/incimgmt/v1/{id}`
+ * state-transition rules and returns actionable warnings for combinations that can fail with HTTP 409.
+ */
+export function getAckBehaviorTransitionWarnings(
+  ackBehavior: Readonly<z.infer<typeof AckBehaviorConfigSchema>>,
+): readonly AckTransitionWarning[] {
+  if (ackBehavior.mode !== 'ibm_update') {
+    return [];
+  }
+
+  const warnings: AckTransitionWarning[] = [];
+  switch (ackBehavior.targetState) {
+    case 'inProgress':
+    case 'assignedToIndividual': {
+      if (ackBehavior.ownerAction === 'keep') {
+        warnings.push({
+          code: 'missing_owner_for_state',
+          message: `IBM OCM requires an owner to enter ${ackBehavior.targetState}. For unassigned or team-queue incidents (owner "-"), select "Assign to current user" or "Assign to specific user" to avoid HTTP 409 Bad state transition.`,
+        });
+      } else if (ackBehavior.ownerAction === 'clear') {
+        warnings.push({
+          code: 'clear_owner_for_state',
+          message: `Clearing owner ("-") while transitioning to ${ackBehavior.targetState} is rejected by IBM OCM (HTTP 409).`,
+        });
+      }
+      break;
+    }
+    case 'assignedToTeam': {
+      if (ackBehavior.ownerAction === 'current_user' || ackBehavior.ownerAction === 'assign') {
+        warnings.push({
+          code: 'owner_with_team_state',
+          message:
+            'Assigning an individual owner together with state assignedToTeam can be rejected by IBM OCM (HTTP 409); leave owner unset or clear it ("-").',
+        });
+      }
+      if (ackBehavior.teamAction === 'clear') {
+        warnings.push({
+          code: 'clear_team_for_team_state',
+          message:
+            'Clearing group ("-") while transitioning to assignedToTeam is rejected by IBM OCM (HTTP 409).',
+        });
+      } else if (ackBehavior.teamAction === 'keep') {
+        warnings.push({
+          code: 'missing_team_for_team_state',
+          message:
+            'Moving an unassigned incident to assignedToTeam requires a group ID; select "Assign to group" if incidents may have no team.',
+        });
+      }
+      break;
+    }
+    case 'onHold': {
+      if (ackBehavior.ownerAction !== 'keep' || ackBehavior.teamAction !== 'keep') {
+        warnings.push({
+          code: 'assignment_with_on_hold',
+          message:
+            'IBM OCM rejects owner/group changes in the same request as state onHold (HTTP 409). Leave group and owner unchanged.',
+        });
+      }
+      warnings.push({
+        code: 'on_hold_precondition',
+        message:
+          'IBM OCM only allows transitioning to onHold from an inProgress incident (otherwise returns HTTP 409).',
+      });
+      break;
+    }
+    case 'resolved':
+    case 'closed': {
+      if (ackBehavior.ownerAction !== 'keep' || ackBehavior.teamAction !== 'keep') {
+        warnings.push({
+          code: 'assignment_with_terminal_state',
+          message: `IBM OCM may reject owner/group changes in the same request as state ${ackBehavior.targetState} (HTTP 409). Leave group and owner unchanged.`,
+        });
+      }
+      break;
+    }
+    case 'unassigned': {
+      if (
+        ackBehavior.ownerAction === 'assign' ||
+        ackBehavior.ownerAction === 'current_user' ||
+        ackBehavior.teamAction === 'assign'
+      ) {
+        warnings.push({
+          code: 'assignment_with_unassigned',
+          message:
+            'Assigning a group or owner while setting state to unassigned conflicts with IBM OCM state rules (HTTP 409).',
+        });
+      }
+      break;
+    }
+    case 'keep':
+      break;
+  }
+
+  return warnings;
+}
+
+/**
+ * Strips a redundant `state` property when updating `owner`/`team` on an incident
+ * already in that same IBM OCM state (avoids HTTP 409 no-op state transition errors).
+ */
+export function stripRedundantStateFromUpdatePayload(
+  payload: Readonly<z.infer<typeof IncidentUpdatePayloadSchema>>,
+  currentState: z.infer<typeof IncidentStateSchema>,
+): z.infer<typeof IncidentUpdatePayloadSchema> {
+  if (
+    payload.state !== undefined &&
+    payload.state === currentState &&
+    payload.resolutionCode === undefined &&
+    (payload.owner !== undefined || payload.team !== undefined)
+  ) {
+    const next: { owner?: string; team?: string } = {};
+    if (payload.owner !== undefined) {
+      next.owner = payload.owner;
+    }
+    if (payload.team !== undefined) {
+      next.team = payload.team;
+    }
+    return IncidentUpdatePayloadSchema.parse(next);
+  }
+  return payload;
+}
+
+/**
+ * Returns a specific remediation hint when an IBM OCM `POST /api/incimgmt/v1/{id}` request
+ * fails with HTTP 409 Conflict against a known current incident state/owner/team.
+ */
+export function diagnoseIncidentTransitionConflict(
+  payload: Readonly<z.infer<typeof IncidentUpdatePayloadSchema>>,
+  current: Readonly<{
+    state: z.infer<typeof IncidentStateSchema>;
+    owner: string;
+    team: string;
+  }>,
+): string | null {
+  const hasCurrentOwner = current.owner.trim().length > 0 && current.owner.trim() !== '-';
+  const hasCurrentTeam = current.team.trim().length > 0 && current.team.trim() !== '-';
+  const targetState = payload.state;
+
+  if (targetState === 'inProgress' || targetState === 'assignedToIndividual') {
+    if (payload.owner === '-' || (payload.owner === undefined && !hasCurrentOwner)) {
+      return `IBM OCM requires an owner to enter ${targetState} (current owner is "-"). Set Owner assignment in Options -> Alerts & Audio.`;
+    }
+  } else if (targetState === 'assignedToTeam') {
+    if (payload.owner !== undefined && payload.owner !== '-') {
+      return 'IBM OCM rejects assigning an individual owner together with state assignedToTeam.';
+    }
+    if (payload.team === '-' || (payload.team === undefined && !hasCurrentTeam)) {
+      return 'IBM OCM requires a group (team) to enter assignedToTeam (current team is "-"). Set Group assignment in Options -> Alerts & Audio.';
+    }
+  } else if (targetState === 'onHold') {
+    if (payload.owner !== undefined || payload.team !== undefined) {
+      return 'IBM OCM rejects owner/group changes together with state onHold. Leave group and owner unchanged in Options -> Alerts & Audio.';
+    }
+    if (current.state !== 'inProgress') {
+      return `IBM OCM only allows transitioning to onHold from inProgress (current state is ${current.state}).`;
+    }
+  } else if (targetState === 'resolved' || targetState === 'closed') {
+    if (payload.owner !== undefined || payload.team !== undefined) {
+      return `IBM OCM may reject owner/group changes together with state ${targetState}. Leave group and owner unchanged in Options -> Alerts & Audio.`;
+    }
+  } else if (targetState === 'unassigned') {
+    if (
+      (payload.owner !== undefined && payload.owner !== '-') ||
+      (payload.team !== undefined && payload.team !== '-')
+    ) {
+      return 'IBM OCM rejects assigning an owner or group while transitioning to unassigned.';
+    }
+  }
+
+  if (targetState !== undefined && current.state === targetState) {
+    return `Incident is already in state ${current.state} on IBM OCM.`;
+  }
+
+  return null;
+}
+
 export const ExtensionConfigSchema = z.object({
   apiBaseUrl: OptionalSecureApiUrlSchema,
   apiKeyName: z.string().max(512).default(''),

@@ -158,7 +158,10 @@ export function AlertApp({
     }
   }
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<{
+    readonly incidentId: string;
+    readonly message: string;
+  } | null>(null);
   const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [silencing, setSilencing] = useState<boolean>(false);
@@ -280,7 +283,7 @@ export function AlertApp({
         handleClose();
       }
     } else if (!response.ok) {
-      setAckError(response.error);
+      setAckError({ incidentId, message: response.error });
     }
   };
 
@@ -334,6 +337,10 @@ export function AlertApp({
   };
 
   const sirenPlaying = runtimeState?.watchdog.sirenPlaying ?? false;
+  const visibleAckError =
+    ackError !== null && criticalItems.some((item) => item.id === ackError.incidentId)
+      ? ackError.message
+      : null;
 
   return (
     <div
@@ -398,7 +405,7 @@ export function AlertApp({
       )}
 
       <AckFeedbackBanner
-        error={ackError}
+        error={visibleAckError}
         warning={ackWarning}
         onDismissError={() => {
           setAckError(null);

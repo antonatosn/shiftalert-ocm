@@ -7,6 +7,7 @@ import {
 import {
   buildIncidentUpdatePayload,
   defaultSoundProfileForPriority,
+  getAckBehaviorTransitionWarnings,
   inferUserFromApiKey,
   isLoopingSoundProfile,
   resolveCurrentUserId,
@@ -435,6 +436,11 @@ export function AlertsTab({
   const ackPayloadPreview = useMemo(
     () => buildIncidentUpdatePayload(config.ackBehavior, resolvedCurrentUser?.userId),
     [config.ackBehavior, resolvedCurrentUser],
+  );
+
+  const ackTransitionWarnings = useMemo(
+    () => getAckBehaviorTransitionWarnings(config.ackBehavior),
+    [config.ackBehavior],
   );
 
   const updateAckBehavior = (patch: Partial<AckBehaviorConfig>): void => {
@@ -1495,6 +1501,44 @@ export function AlertsTab({
                   ? `POST /api/incimgmt/v1/{id} → ${JSON.stringify(ackPayloadPreview.payload)}`
                   : ackPayloadPreview.error}
               </div>
+
+              {ackPayloadPreview.ok && ackTransitionWarnings.length > 0 && (
+                <div
+                  data-testid="ack-transition-warnings"
+                  role="status"
+                  className="p-2.5 rounded-[4px] border text-xs space-y-1.5"
+                  style={{
+                    background: 'var(--ext-warn-wash)',
+                    borderColor: 'var(--ext-warn)',
+                    color: 'var(--ext-warn)',
+                  }}
+                >
+                  {ackTransitionWarnings.map((warning) => (
+                    <p key={warning.code} className="leading-snug">
+                      {warning.message}
+                    </p>
+                  ))}
+                  {ackTransitionWarnings.some((w) => w.code === 'missing_owner_for_state') && (
+                    <div>
+                      <button
+                        type="button"
+                        data-testid="ack-quickfix-current-user"
+                        onClick={() => {
+                          updateAckBehavior({ ownerAction: 'current_user' });
+                        }}
+                        className="px-2 py-1 rounded-[4px] border text-xs font-medium cursor-pointer"
+                        style={{
+                          background: 'var(--ext-surface)',
+                          borderColor: 'var(--ext-warn)',
+                          color: 'var(--ext-fg)',
+                        }}
+                      >
+                        Use Current User as Owner
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* 5. Fallback Checkbox */}

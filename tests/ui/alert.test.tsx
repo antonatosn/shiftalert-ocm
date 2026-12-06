@@ -556,4 +556,79 @@ describe('AlertApp', () => {
     expect(screen.getByText(/INC-96101 · billing-kafka · toString/)).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it('clears stale ack-error-banner when background state update reconciles the incident out of criticalItems', async () => {
+    const user = userEvent.setup();
+    const baseState = createAlertState();
+    const p1Rec = baseState.incidentsById['inc-p1'];
+    expect(p1Rec).toBeDefined();
+    if (p1Rec === undefined) {
+      return;
+    }
+
+    const singleP1State = createAlertState({
+      incidentsById: { 'inc-p1': p1Rec },
+    });
+    const reconciledState = createAlertState({
+      sirenPlaying: false,
+      incidentsById: {
+        'inc-p1': {
+          ...p1Rec,
+          incident: { ...p1Rec.incident, state: 'resolved' },
+          triageBucket: 'resolved',
+          localAckedAt: new Date().toISOString(),
+        },
+      },
+    });
+
+    const storageListeners: ((changes: Record<string, unknown>, areaName: string) => void)[] = [];
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        onChanged: {
+          addListener: (fn: (changes: Record<string, unknown>, areaName: string) => void) => {
+            storageListeners.push(fn);
+          },
+          removeListener: vi.fn(),
+        },
+      },
+    };
+
+    const reqHandler = vi.fn((req: ExtensionRequest): Promise<ExtensionResponse> => {
+      if (req.type === 'FETCH_INCIDENT_DETAILS') {
+        return Promise.resolve({
+          ok: true,
+          type: 'FETCH_INCIDENT_DETAILS',
+          incidentId: req.incidentId,
+          events: [],
+          timeline: [],
+        });
+      }
+      if (req.type === 'ACK_INCIDENT') {
+        return Promise.resolve({
+          ok: false,
+          error: 'IBM OCM update failed: Bad state transition: Unable to update incident',
+          code: 'server',
+        });
+      }
+      return Promise.resolve({ ok: true, type: 'GET_STATE', state: reconciledState });
+    });
+
+    render(<AlertApp initialState={singleP1State} requestHandler={reqHandler} />);
+
+    // 1. Failed ACK shows red error banner while incident is still unacknowledged
+    await user.click(screen.getByRole('button', { name: 'Acknowledge INC-94821' }));
+    expect(screen.getByTestId('ack-error-banner')).toHaveTextContent('Bad state transition');
+
+    // 2. Background poll updates storage and resolves the incident -> count drops to 0 and stale error clears
+    act(() => {
+      for (const listener of storageListeners) {
+        listener({ incidentsById: { newValue: reconciledState.incidentsById } }, 'local');
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('All critical pages acknowledged')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('ack-error-banner')).not.toBeInTheDocument();
+  });
 });

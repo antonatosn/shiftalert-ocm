@@ -2045,11 +2045,19 @@ describe('Options Studio UI & Accessibility', () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId('ack-mode-local')).toBeChecked();
 
-    // Switch to ibm_update mode
+    // Switch to ibm_update mode -> shows payload preview and missing-owner HTTP 409 transition warning + quick-fix
     await user.click(screen.getByTestId('ack-mode-ibm'));
     expect(screen.getByTestId('ack-payload-preview')).toHaveTextContent(
       'POST /api/incimgmt/v1/{id} → {"state":"inProgress"}',
     );
+    expect(screen.getByTestId('ack-transition-warnings')).toHaveTextContent(
+      /IBM OCM requires an owner to enter inProgress/i,
+    );
+    await user.click(screen.getByTestId('ack-quickfix-current-user'));
+    expect(screen.getByTestId('ack-owner-action')).toHaveValue('current_user');
+    expect(screen.queryByTestId('ack-transition-warnings')).not.toBeInTheDocument();
+    // Reset ownerAction back to keep to continue testing resolved/team/owner flows
+    await user.selectOptions(screen.getByTestId('ack-owner-action'), 'keep');
 
     // Selecting resolved shows resolutionCode dropdown & updates payload
     await user.selectOptions(screen.getByTestId('ack-target-state'), 'resolved');
@@ -2115,6 +2123,7 @@ describe('Options Studio UI & Accessibility', () => {
     expect(screen.getByTestId('ack-payload-preview')).toHaveTextContent(
       'POST /api/incimgmt/v1/{id} → {"state":"inProgress","owner":"jane.doe@example.com","team":"a4f98e10-771b-11ef-9c21-0242ac12c210"}',
     );
+    expect(screen.queryByTestId('ack-transition-warnings')).not.toBeInTheDocument();
 
     const silenceCheckbox = screen.getByTestId('ack-silence-on-error');
     await user.click(silenceCheckbox);

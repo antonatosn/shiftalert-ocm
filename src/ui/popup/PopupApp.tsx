@@ -140,7 +140,10 @@ export function PopupApp({
     }
   }
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<{
+    readonly incidentId: string;
+    readonly message: string;
+  } | null>(null);
   const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -315,7 +318,7 @@ export function PopupApp({
           setAckWarning(response.warning);
         }
       } else if (!response.ok) {
-        setAckError(response.error);
+        setAckError({ incidentId, message: response.error });
       }
     },
     [sendReq],
@@ -692,7 +695,14 @@ export function PopupApp({
 
       {/* IBM ACK Error / Fallback Warning Strip */}
       <AckFeedbackBanner
-        error={ackError}
+        error={
+          ackError !== null &&
+          runtimeState !== null &&
+          getOwnRecordValue(runtimeState.incidentsById, ackError.incidentId)?.triageBucket ===
+            'triggered'
+            ? ackError.message
+            : null
+        }
         warning={ackWarning}
         onDismissError={() => {
           setAckError(null);

@@ -166,7 +166,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
         permissions: z.array(z.string()),
       })
       .parse(rawManifest);
-    expect(manifestJson.version).toBe('1.0.3');
+    expect(manifestJson.version).toBe('1.0.4');
     expect('host_permissions' in rawManifest).toBe(false);
     expect(manifestJson.permissions).not.toContain('proxy');
     expect(manifestJson.permissions).not.toContain('webRequest');
@@ -1810,7 +1810,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
     }
   });
 
-  test('enforces v1.0.3 security hardening (manifest 1.0.3, HTTPS API/Web URLs, service-worker diagnostics redaction, and constructor team safety)', async () => {
+  test('enforces v1.0.4 security hardening (manifest 1.0.4, HTTPS API/Web URLs, service-worker diagnostics redaction, and constructor team safety)', async () => {
     test.setTimeout(30_000);
     const pageErrorsBefore = pageErrors.length;
     const swErrorsBefore = serviceWorkerErrors.length;
@@ -1822,7 +1822,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
         permissions: z.array(z.string()),
       })
       .parse(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
-    expect(manifestJson.version).toBe('1.0.3');
+    expect(manifestJson.version).toBe('1.0.4');
     expect(manifestJson.permissions).not.toContain('proxy');
     expect(manifestJson.permissions).not.toContain('webRequest');
     expect(manifestJson.permissions).not.toContain('webRequestAuthProvider');
@@ -1846,7 +1846,7 @@ test.describe.serial('ShiftAlert for IBM On-Call Manager MV3 Extension E2E', () 
     const initialStateRes = await sendMessageFromExtensionPage(optionsPage, { type: 'GET_STATE' });
     const originalConfig = initialStateRes.state?.config;
     if (originalConfig === undefined) {
-      throw new Error('Expected initial runtime config for v1.0.3 security E2E test');
+      throw new Error('Expected initial runtime config for v1.0.4 security E2E test');
     }
 
     try {

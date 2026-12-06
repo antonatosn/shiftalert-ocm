@@ -19,6 +19,7 @@ import {
   createDefaultWatchdogState,
   defaultSoundProfileForPriority,
   deriveIncidentWebUrlTemplate,
+  diagnoseIncidentTransitionConflict,
   ErrorResponseSchema,
   EventSchema,
   EventsResponseSchema,
@@ -28,6 +29,7 @@ import {
   ExtensionRuntimeStateSchema,
   ExtensionSecretsPatchSchema,
   ExtensionSecretsSchema,
+  getAckBehaviorTransitionWarnings,
   GroupsListResponseSchema,
   GroupsSyncStatusSchema,
   HttpCacheEntrySchema,
@@ -63,6 +65,7 @@ import {
   RuleConditionSchema,
   RuleGroupSchema,
   SecureApiUrlSchema,
+  stripRedundantStateFromUpdatePayload,
   SOUND_PROFILE_CATALOG,
   TimelineEntrySchema,
   TimelineResponseSchema,
@@ -1295,5 +1298,176 @@ describe('Extension config, rules, notification health, and IPC schemas', () => 
     expect(isLoopingSoundProfile('p5_subtle')).toBe(false);
     expect(isLoopingSoundProfile('none')).toBe(false);
     expect(isLoopingFromTypes('siren_klaxon')).toBe(true);
+  });
+
+  it('lints IBM OCM ACK transition warnings, strips redundant state on same-state updates, and diagnoses 409 conflicts', () => {
+    const base = { ...createDefaultAckBehavior(), mode: 'ibm_update' as const };
+
+    // local_only produces no warnings
+    expect(getAckBehaviorTransitionWarnings(createDefaultAckBehavior())).toEqual([]);
+
+    // Default ibm_update (inProgress + ownerAction: keep) warns about missing owner
+    expect(getAckBehaviorTransitionWarnings(base).map((w) => w.code)).toEqual([
+      'missing_owner_for_state',
+    ]);
+    // Assigning owner clears warning
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        ownerAction: 'current_user',
+      }),
+    ).toEqual([]);
+    // Clearing owner on inProgress or assignedToIndividual warns
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'assignedToIndividual',
+        ownerAction: 'clear',
+      }).map((w) => w.code),
+    ).toEqual(['clear_owner_for_state']);
+
+    // assignedToTeam rules
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'assignedToTeam',
+        ownerAction: 'current_user',
+        teamAction: 'clear',
+      }).map((w) => w.code),
+    ).toEqual(['owner_with_team_state', 'clear_team_for_team_state']);
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'assignedToTeam',
+        ownerAction: 'keep',
+        teamAction: 'keep',
+      }).map((w) => w.code),
+    ).toEqual(['missing_team_for_team_state']);
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'assignedToTeam',
+        teamAction: 'assign',
+        teamId: 'team-1',
+        ownerAction: 'clear',
+      }),
+    ).toEqual([]);
+
+    // onHold & terminal states & unassigned & keep
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'onHold',
+        ownerAction: 'current_user',
+      }).map((w) => w.code),
+    ).toEqual(['assignment_with_on_hold', 'on_hold_precondition']);
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'resolved',
+        teamAction: 'assign',
+        teamId: 'team-1',
+      }).map((w) => w.code),
+    ).toEqual(['assignment_with_terminal_state']);
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'unassigned',
+        ownerAction: 'assign',
+        owner: 'john.doe@example.com',
+      }).map((w) => w.code),
+    ).toEqual(['assignment_with_unassigned']);
+    expect(
+      getAckBehaviorTransitionWarnings({
+        ...base,
+        targetState: 'keep',
+        ownerAction: 'current_user',
+      }),
+    ).toEqual([]);
+
+    // stripRedundantStateFromUpdatePayload
+    expect(
+      stripRedundantStateFromUpdatePayload(
+        { state: 'assignedToIndividual', owner: 'jane.doe@example.com' },
+        'assignedToIndividual',
+      ),
+    ).toEqual({ owner: 'jane.doe@example.com' });
+    expect(
+      stripRedundantStateFromUpdatePayload(
+        { state: 'assignedToTeam', team: 'team-2' },
+        'assignedToTeam',
+      ),
+    ).toEqual({ team: 'team-2' });
+    expect(
+      stripRedundantStateFromUpdatePayload(
+        { state: 'inProgress', owner: 'jane.doe@example.com' },
+        'assignedToTeam',
+      ),
+    ).toEqual({ state: 'inProgress', owner: 'jane.doe@example.com' });
+    expect(stripRedundantStateFromUpdatePayload({ state: 'inProgress' }, 'inProgress')).toEqual({
+      state: 'inProgress',
+    });
+    expect(
+      stripRedundantStateFromUpdatePayload(
+        { state: 'resolved', resolutionCode: 'rejected', team: '-' },
+        'resolved',
+      ),
+    ).toEqual({ state: 'resolved', resolutionCode: 'rejected', team: '-' });
+
+    // diagnoseIncidentTransitionConflict
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'inProgress' },
+        { state: 'assignedToTeam', owner: '-', team: 'payments-sre' },
+      ),
+    ).toContain('requires an owner to enter inProgress');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'assignedToTeam', owner: 'john.doe@example.com' },
+        { state: 'unassigned', owner: '-', team: '-' },
+      ),
+    ).toContain('rejects assigning an individual owner together with state assignedToTeam');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'assignedToTeam' },
+        { state: 'unassigned', owner: '-', team: '-' },
+      ),
+    ).toContain('requires a group (team) to enter assignedToTeam');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'onHold', owner: 'john.doe@example.com' },
+        { state: 'inProgress', owner: 'john.doe@example.com', team: 'payments-sre' },
+      ),
+    ).toContain('rejects owner/group changes together with state onHold');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'onHold' },
+        { state: 'assignedToTeam', owner: '-', team: 'payments-sre' },
+      ),
+    ).toContain('only allows transitioning to onHold from inProgress');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'resolved', owner: 'john.doe@example.com' },
+        { state: 'inProgress', owner: 'john.doe@example.com', team: 'payments-sre' },
+      ),
+    ).toContain('may reject owner/group changes together with state resolved');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'unassigned', team: 'payments-sre' },
+        { state: 'assignedToTeam', owner: '-', team: 'payments-sre' },
+      ),
+    ).toContain('rejects assigning an owner or group while transitioning to unassigned');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { state: 'assignedToIndividual', owner: 'john.doe@example.com' },
+        { state: 'assignedToIndividual', owner: 'john.doe@example.com', team: 'payments-sre' },
+      ),
+    ).toContain('already in state assignedToIndividual');
+    expect(
+      diagnoseIncidentTransitionConflict(
+        { owner: 'john.doe@example.com' },
+        { state: 'assignedToTeam', owner: '-', team: 'payments-sre' },
+      ),
+    ).toBeNull();
   });
 });

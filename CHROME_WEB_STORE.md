@@ -23,10 +23,10 @@ All files below have been verified for exact Chrome Web Store dimensions and col
 
 ## 1. Package Tab
 
-- **Upload file:** `shiftalert-v1.0.3.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
+- **Upload file:** `shiftalert-v1.0.4.zip` (generated from the contents of `dist/` with `manifest.json` at the archive root).
 - **Manifest Name:** `ShiftAlert for IBM On-Call Manager`
 - **Short Name:** `ShiftAlert`
-- **Version:** `1.0.3`
+- **Version:** `1.0.4`
 
 ### Rebuild & Repackage Command
 
@@ -40,7 +40,7 @@ pwsh -NoProfile -Command '
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $distRoot = (Resolve-Path "dist").Path
-$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.3.zip"
+$zipPath = Join-Path (Get-Location).Path "shiftalert-v1.0.4.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
@@ -68,7 +68,7 @@ Use [`.github/workflows/publish-cws.yml`](./.github/workflows/publish-cws.yml) t
   - **Release tag:** Push a tag matching `manifest.json` (auto-uploads and submits for review):
 
     ```bash
-    git tag v1.0.3 && git push origin v1.0.3
+    git tag v1.0.4 && git push origin v1.0.4
     ```
 
 ---
@@ -226,17 +226,15 @@ ShiftAlert connects to a user's own IBM On-Call Manager API endpoint configured 
   - Or choose **Unlisted** if you prefer link-only distribution.
 - **Pricing:** `Free`
 - **Geographic Distribution:** `All regions`
-- **Version 1.0.3 Release Notes (optional):**
+- **Version 1.0.4 Release Notes (optional):**
 
 ```text
-ShiftAlert for IBM On-Call Manager (v1.0.3):
-- Removed browser proxy management along with "proxy", "webRequest", and "webRequestAuthProvider" permissions — eliminating the broad "Read and change all your data on all websites" install warning (Chrome automatically uses your system/corporate proxy)
-- Security hardening (v1.0.3):
-  - Linear-time RE2 regex engine (re2js) for alert rules with schema enforcement on save and import
-  - Safe-by-default config import preserving server-side Ack behavior, currentUserId, sessionOnlySecrets, onDuty, lowUrgencyMuted, and volume, with separate opt-in diffs and suppress/filter impact warnings
-  - Fail-closed API origin credential binding with v1.0.1/v1.0.2 upgrade migration, clear-before-save ordering, and uniform host permission checks
-  - Streaming 5 MiB response size cap via ReadableStream reader, HTTP 303 POST ack compatibility under manual redirect blocking, and service-worker-backed diagnostics secret redaction
-  - Prototype-safe dictionary lookups across background and UI, strict onMessage sender verification, cross-origin runbook/incident destination warnings, and bounded notification text sanitization
+ShiftAlert for IBM On-Call Manager (v1.0.4):
+- Smarter IBM On-Call Manager Acknowledge (HTTP 409 conflict handling):
+  - Automatically reconciles HTTP 409 Bad state transition errors against live IBM OCM state — if an incident is already inProgress, resolved, or closed on IBM OCM, ShiftAlert syncs local state cleanly instead of displaying a failure banner
+  - Adds actionable state/owner diagnostics on real 409 transition rejections and strips redundant state properties on same-state owner/group updates
+  - Adds inline IBM OCM transition warnings (with a one-click "Use Current User as Owner" quick fix) in Options -> Alerts & Audio
+  - Automatically clears stale red acknowledge error banners across Alert Window, Popup, and Side Panel when background polls reconcile the incident
 ```
 
 ---
@@ -245,7 +243,7 @@ ShiftAlert for IBM On-Call Manager (v1.0.3):
 
 - [ ] Pay the one-time $5 Chrome Web Store developer registration fee (if new developer account).
 - [ ] Push `PRIVACY.md` to a public HTTPS URL and verify it loads without login.
-- [ ] Upload `shiftalert-v1.0.3.zip` under **Package**.
+- [ ] Upload `shiftalert-v1.0.4.zip` under **Package**.
 - [ ] Upload `store-assets/store-icon-128x128.png`, `store-assets/screenshot-1..4`, `store-assets/promo-small-440x280.png`, and `store-assets/promo-marquee-1400x560.png` under **Store listing**.
 - [ ] Paste the Description, Single Purpose, Permission Justifications, Data Disclosures, Privacy Policy URL, and Reviewer Testing Instructions.
 - [ ] Submit for review.

@@ -350,7 +350,10 @@ export function SidePanelApp({
     }
   }
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [ackError, setAckError] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<{
+    readonly incidentId: string;
+    readonly message: string;
+  } | null>(null);
   const [ackWarning, setAckWarning] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -694,7 +697,7 @@ export function SidePanelApp({
         setAckWarning(response.warning);
       }
     } else if (!response.ok) {
-      setAckError(response.error);
+      setAckError({ incidentId, message: response.error });
     }
   };
 
@@ -837,7 +840,14 @@ export function SidePanelApp({
       )}
 
       <AckFeedbackBanner
-        error={ackError}
+        error={
+          ackError !== null &&
+          runtimeState !== null &&
+          getOwnRecordValue(runtimeState.incidentsById, ackError.incidentId)?.triageBucket ===
+            'triggered'
+            ? ackError.message
+            : null
+        }
         warning={ackWarning}
         onDismissError={() => {
           setAckError(null);
