@@ -27,7 +27,7 @@
     "verify": "npm run typecheck && npm run lint && npm run format:check && npm run test:coverage && npm run build && npm run test:e2e"
   },
   "dependencies": {
-    "re2js": "^2.10.0",
+    "re2js": "^2.11.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zod": "^4.6.7"
